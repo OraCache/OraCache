@@ -1,0 +1,28 @@
+{
+  "revision": 1,
+  "partition_count": 2,
+  "regions": [
+    {"id": "region-a", "role": "master"},
+    {"id": "region-b", "role": "slave"}
+  ],
+  "nodes": [
+    {"id": "a-s0-1", "region": "region-a", "address": "a-s0-1:28091", "raft_address": "http://a-s0-1:28191/raft"},
+    {"id": "a-s0-2", "region": "region-a", "address": "a-s0-2:28091", "raft_address": "http://a-s0-2:28191/raft"},
+    {"id": "a-s0-3", "region": "region-a", "address": "a-s0-3:28091", "raft_address": "http://a-s0-3:28191/raft"},
+    {"id": "a-s1-1", "region": "region-a", "address": "a-s1-1:28091", "raft_address": "http://a-s1-1:28191/raft"},
+    {"id": "a-s1-2", "region": "region-a", "address": "a-s1-2:28091", "raft_address": "http://a-s1-2:28191/raft"},
+    {"id": "a-s1-3", "region": "region-a", "address": "a-s1-3:28091", "raft_address": "http://a-s1-3:28191/raft"},
+    {"id": "b-s0-1", "region": "region-b", "address": "b-s0-1:28091", "raft_address": "http://b-s0-1:28191/raft"},
+    {"id": "b-s0-2", "region": "region-b", "address": "b-s0-2:28091", "raft_address": "http://b-s0-2:28191/raft"},
+    {"id": "b-s0-3", "region": "region-b", "address": "b-s0-3:28091", "raft_address": "http://b-s0-3:28191/raft"},
+    {"id": "b-s1-1", "region": "region-b", "address": "b-s1-1:28091", "raft_address": "http://b-s1-1:28191/raft"},
+    {"id": "b-s1-2", "region": "region-b", "address": "b-s1-2:28091", "raft_address": "http://b-s1-2:28191/raft"},
+    {"id": "b-s1-3", "region": "region-b", "address": "b-s1-3:28091", "raft_address": "http://b-s1-3:28191/raft"}
+  ],
+  "partitions": [
+    {"partition_id": 0, "region": "region-a", "group_id": "region-a/shard-0/demo-1", "leader_node_id": "a-s0-1", "replica_node_ids": ["a-s0-1", "a-s0-2", "a-s0-3"]},
+    {"partition_id": 1, "region": "region-a", "group_id": "region-a/shard-1/demo-1", "leader_node_id": "a-s1-1", "replica_node_ids": ["a-s1-1", "a-s1-2", "a-s1-3"]},
+    {"partition_id": 0, "region": "region-b", "group_id": "region-b/shard-0/demo-1", "leader_node_id": "b-s0-1", "replica_node_ids": ["b-s0-1", "b-s0-2", "b-s0-3"]},
+    {"partition_id": 1, "region": "region-b", "group_id": "region-b/shard-1/demo-1", "leader_node_id": "b-s1-1", "replica_node_ids": ["b-s1-1", "b-s1-2", "b-s1-3"]}
+  ]
+}

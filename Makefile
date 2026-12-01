@@ -141,3 +141,19 @@ demo-stop-node:
 
 demo-down:
 	$(DEMO) --profile learner down -v
+
+.PHONY: two-shards-up two-shards-down test-e2e-two-shards
+TWO_SHARDS := docker compose -f compose.two-shards.yaml
+
+two-shards-up: DEMO := $(TWO_SHARDS)
+two-shards-up:
+	$(TWO_SHARDS) build cp-api
+	$(TWO_SHARDS) up -d --no-build --no-recreate
+	$(call demo-wait-route,api-gateway,write,.partition_count == 2 and ([.write_routes[] | select(.Region == "region-a")] | length == 2))
+	$(call demo-wait-route,api-gateway-b,local read,.partition_count == 2 and ([.read_routes[] | select(.Region == "region-b")] | length == 2))
+
+two-shards-down:
+	$(TWO_SHARDS) down -v
+
+test-e2e-two-shards:
+	cd integration/e2e && GOWORK=off go test -tags=e2e -count=1 -timeout=10m -v -run '^TestStaticTwoShards$$' .
