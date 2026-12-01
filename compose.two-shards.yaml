@@ -1,0 +1,134 @@
+name: oracache-two-shards-rf3
+
+x-app: &app
+  image: ${ORACACHE_CP_IMAGE:-oracache-two-shards-rf3:local}
+  pull_policy: never
+
+x-storage: &storage
+  <<: *app
+  depends_on: [cp-api]
+  ports: ["127.0.0.1::28091"]
+
+x-gateway: &gateway
+  <<: *app
+  depends_on: [cp-api]
+  entrypoint: [/api-gateway, --cp-addr=cp-api:28081, --listen=0.0.0.0:28080, --status-listen=0.0.0.0:9466, --poll-interval=1s]
+  ports: ["127.0.0.1::28080", "127.0.0.1::9466"]
+
+x-a-s0: &a-s0
+  <<: *storage
+  entrypoint:
+    - /storage-node
+    - --cp-addr=cp-api:28081
+    - --heartbeat-interval=1s
+    - --grpc-listen=0.0.0.0:28091
+    - --raft-listen=0.0.0.0:28191
+    - --region=region-a
+    - --shard-id=0
+    - --group-id=region-a/shard-0/demo-1
+    - --peer=1,a-s0-1,a-s0-1:28091,http://a-s0-1:28191/raft
+    - --peer=2,a-s0-2,a-s0-2:28091,http://a-s0-2:28191/raft
+    - --peer=3,a-s0-3,a-s0-3:28091,http://a-s0-3:28191/raft
+    - --replication-target-region=region-b
+
+x-a-s1: &a-s1
+  <<: *storage
+  entrypoint:
+    - /storage-node
+    - --cp-addr=cp-api:28081
+    - --heartbeat-interval=1s
+    - --grpc-listen=0.0.0.0:28091
+    - --raft-listen=0.0.0.0:28191
+    - --region=region-a
+    - --shard-id=1
+    - --group-id=region-a/shard-1/demo-1
+    - --peer=1,a-s1-1,a-s1-1:28091,http://a-s1-1:28191/raft
+    - --peer=2,a-s1-2,a-s1-2:28091,http://a-s1-2:28191/raft
+    - --peer=3,a-s1-3,a-s1-3:28091,http://a-s1-3:28191/raft
+    - --replication-target-region=region-b
+
+x-b-s0: &b-s0
+  <<: *storage
+  entrypoint:
+    - /storage-node
+    - --cp-addr=cp-api:28081
+    - --heartbeat-interval=1s
+    - --grpc-listen=0.0.0.0:28091
+    - --raft-listen=0.0.0.0:28191
+    - --region=region-b
+    - --shard-id=0
+    - --group-id=region-b/shard-0/demo-1
+    - --peer=1,b-s0-1,b-s0-1:28091,http://b-s0-1:28191/raft
+    - --peer=2,b-s0-2,b-s0-2:28091,http://b-s0-2:28191/raft
+    - --peer=3,b-s0-3,b-s0-3:28091,http://b-s0-3:28191/raft
+    - --replication-source-region=region-a
+    - --replication-source-group=region-a/shard-0/demo-1
+
+x-b-s1: &b-s1
+  <<: *storage
+  entrypoint:
+    - /storage-node
+    - --cp-addr=cp-api:28081
+    - --heartbeat-interval=1s
+    - --grpc-listen=0.0.0.0:28091
+    - --raft-listen=0.0.0.0:28191
+    - --region=region-b
+    - --shard-id=1
+    - --group-id=region-b/shard-1/demo-1
+    - --peer=1,b-s1-1,b-s1-1:28091,http://b-s1-1:28191/raft
+    - --peer=2,b-s1-2,b-s1-2:28091,http://b-s1-2:28191/raft
+    - --peer=3,b-s1-3,b-s1-3:28091,http://b-s1-3:28191/raft
+    - --replication-source-region=region-a
+    - --replication-source-group=region-a/shard-1/demo-1
+
+services:
+  cp-api:
+    <<: *app
+    build:
+      context: .
+      dockerfile: Dockerfile.cp
+    command: [/cp-api, --config=/cp-two-shards.json, --listen=0.0.0.0:28081]
+    volumes:
+      - ./configs/cp-two-shards.json:/cp-two-shards.json:ro
+  api-gateway:
+    <<: *gateway
+    command: [--region=region-a, --node-id=gw-a]
+  api-gateway-b:
+    <<: *gateway
+    command: [--region=region-b, --node-id=gw-b]
+  a-s0-1:
+    <<: *a-s0
+    command: [--node-id=a-s0-1, --peer-id=1]
+  a-s0-2:
+    <<: *a-s0
+    command: [--node-id=a-s0-2, --peer-id=2]
+  a-s0-3:
+    <<: *a-s0
+    command: [--node-id=a-s0-3, --peer-id=3]
+  a-s1-1:
+    <<: *a-s1
+    command: [--node-id=a-s1-1, --peer-id=1]
+  a-s1-2:
+    <<: *a-s1
+    command: [--node-id=a-s1-2, --peer-id=2]
+  a-s1-3:
+    <<: *a-s1
+    command: [--node-id=a-s1-3, --peer-id=3]
+  b-s0-1:
+    <<: *b-s0
+    command: [--node-id=b-s0-1, --peer-id=1]
+  b-s0-2:
+    <<: *b-s0
+    command: [--node-id=b-s0-2, --peer-id=2]
+  b-s0-3:
+    <<: *b-s0
+    command: [--node-id=b-s0-3, --peer-id=3]
+  b-s1-1:
+    <<: *b-s1
+    command: [--node-id=b-s1-1, --peer-id=1]
+  b-s1-2:
+    <<: *b-s1
+    command: [--node-id=b-s1-2, --peer-id=2]
+  b-s1-3:
+    <<: *b-s1
+    command: [--node-id=b-s1-3, --peer-id=3]

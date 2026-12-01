@@ -39,10 +39,18 @@ func (p *peerFlags) Set(v string) error {
 
 func main() {
 	var peers peerFlags
-	cfg := node.Config{ShardID: 0}
+	var cfg node.Config
 	var readMode string
 	flag.StringVar(&cfg.NodeID, "node-id", "", "Control Plane node ID, e.g. node-1")
 	flag.StringVar(&cfg.Region, "region", "region-a", "region ID")
+	flag.Func("shard-id", "logical shard ID (partition_id in the Control Plane config; default 0)", func(value string) error {
+		id, err := strconv.ParseUint(value, 10, 32)
+		if err != nil {
+			return err
+		}
+		cfg.ShardID = uint32(id)
+		return nil
+	})
 	flag.StringVar(&cfg.GroupID, "group-id", "region-a/shard-0/poc-1", "Raft group incarnation ID; identical on all members")
 	flag.Uint64Var(&cfg.PeerID, "peer-id", 0, "this member's Raft ID")
 	flag.BoolVar(&cfg.Join, "join", false, "join an existing group with a NEW peer ID; wait for AddLearner instead of bootstrapping")
