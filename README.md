@@ -54,6 +54,8 @@ go run ./cmd/oracache membership get --group-id="$GROUP" --region=region-a
 
 Отдельный Compose-проект: один Control Plane, два Gateway и четыре Raft-группы по три голосующие ноды. Записи идут в A, каждый шард асинхронно реплицируется в свой шард B (`A/0 → B/0`, `A/1 → B/1`). Один процесс `storage-node` обслуживает один шард; `--shard-id` по умолчанию равен `0`.
 
+Используем термины из [глоссария](docs/GLOSSARY.md#4-распределённая-архитектура): номер шарда (`shard_id`) общий для A и B, а `group_id` у каждой региональной Raft-группы свой. В существующем конфиге и API Control Plane `partition_id` — старое имя номера шарда; `partition_count` — число шардов. Например, `--shard-id=1` соответствует назначению с `"partition_id": 1`.
+
 ```sh
 make two-shards-up
 docker compose -f compose.two-shards.yaml port api-gateway 28080   # Gateway A

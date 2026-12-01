@@ -43,7 +43,7 @@ func main() {
 	var readMode string
 	flag.StringVar(&cfg.NodeID, "node-id", "", "Control Plane node ID, e.g. node-1")
 	flag.StringVar(&cfg.Region, "region", "region-a", "region ID")
-	flag.Func("shard-id", "partition ID served by this node (default 0)", func(value string) error {
+	flag.Func("shard-id", "logical shard ID (partition_id in the Control Plane config; default 0)", func(value string) error {
 		id, err := strconv.ParseUint(value, 10, 32)
 		if err != nil {
 			return err
