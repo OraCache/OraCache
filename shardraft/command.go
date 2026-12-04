@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"unicode/utf8"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	rpb "github.com/OraCache/oracache/gen/replication/v1"
@@ -23,6 +24,11 @@ const (
 	opReadOutbox
 	opAckOutbox
 	opReplicate
+	opPutIdempotent
+	opDeleteIdempotent
+	opBatchPutIdempotent
+	opEnableIdempotency
+	opExpireIdempotency
 )
 
 // A versioned 18-byte header precedes the unmodified protobuf request:
@@ -47,7 +53,7 @@ func decodeCommand(data []byte) (operation, requestID, []byte, error) {
 		return 0, id, nil, fmt.Errorf("invalid command header")
 	}
 	op := operation(data[1])
-	if op != opPut && op != opDelete && op != opBatchPut && op != opAckOutbox && op != opReplicate {
+	if op != opPut && op != opDelete && op != opBatchPut && op != opAckOutbox && op != opReplicate && !op.protectedWrite() && !op.maintenance() {
 		return 0, id, nil, fmt.Errorf("invalid replicated operation %d", op)
 	}
 	copy(id[:], data[2:commandHeader])
@@ -76,6 +82,12 @@ func decodeRequest(op operation, data []byte) (proto.Message, error) {
 		message = &rpb.AckOutboxRequest{}
 	case opReplicate:
 		message = &rpb.ReplicateRequest{}
+	case opPutIdempotent:
+		message = &pb.PutIdempotentRequest{}
+	case opDeleteIdempotent:
+		message = &pb.DeleteIdempotentRequest{}
+	case opBatchPutIdempotent:
+		message = &pb.BatchPutIdempotentRequest{}
 	default:
 		return nil, fmt.Errorf("unknown operation")
 	}
@@ -108,6 +120,23 @@ func validateRequest(message proto.Message) error {
 				return bad()
 			}
 			prev = v.Rev
+		}
+	case *pb.PutIdempotentRequest:
+		if !validIdempotencyKey(r.IdempotencyKey) || r.Put.GetKey() == "" {
+			return invalidIdempotentRequest()
+		}
+	case *pb.DeleteIdempotentRequest:
+		if !validIdempotencyKey(r.IdempotencyKey) || r.Delete.GetKey() == "" {
+			return invalidIdempotentRequest()
+		}
+	case *pb.BatchPutIdempotentRequest:
+		if !validIdempotencyKey(r.IdempotencyKey) || len(r.Items) == 0 || len(r.Items) > maxBatch {
+			return invalidIdempotentRequest()
+		}
+		for _, item := range r.Items {
+			if item.GetKey() == "" {
+				return invalidIdempotentRequest()
+			}
 		}
 	case *pb.GetRequest:
 		if r.Key == "" {
@@ -143,6 +172,14 @@ func validateRequest(message proto.Message) error {
 		return bad()
 	}
 	return nil
+}
+
+func validIdempotencyKey(key string) bool {
+	return len(key) > 0 && len(key) <= 128 && utf8.ValidString(key)
+}
+
+func invalidIdempotentRequest() error {
+	return status.Error(codes.InvalidArgument, "idempotency_key must contain 1..128 UTF-8 bytes and the mutation must contain 1..1000 nonempty keys")
 }
 
 // execute is called only by the owner loop, never by transport or client goroutines.

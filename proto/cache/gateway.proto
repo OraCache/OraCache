@@ -43,6 +43,12 @@ service CacheGateway {
   // То же пачкой.
   rpc BatchGet(BatchGetRequest) returns (BatchGetResponse);
   rpc BatchPut(BatchPutRequest) returns (BatchPutResponse);
+
+  // Idempotency keys identify one mutation in the current master Partition's
+  // Raft Group. Use 1..128 bytes and reuse the exact mutation on retry.
+  rpc PutIdempotent(PutIdempotentRequest) returns (PutResponse);
+  rpc DeleteIdempotent(DeleteIdempotentRequest) returns (DeleteResponse);
+  rpc BatchPutIdempotent(BatchPutIdempotentRequest) returns (BatchPutResponse);
 }
 
 // ============================================================
@@ -184,7 +190,25 @@ message BatchPutRequest {
   repeated PutRequest items = 1;    // не больше 1000
 }
 
+message PutIdempotentRequest {
+  string idempotency_key = 1;
+  PutRequest put = 2;
+}
+
+message DeleteIdempotentRequest {
+  string idempotency_key = 1;
+  DeleteRequest delete = 2;
+}
+
+// One key for 1..1000 ordered items in the same Partition. Admission
+// failure applies no items. An admitted batch returns one result per item.
+message BatchPutIdempotentRequest {
+  string idempotency_key = 1;
+  repeated PutRequest items = 2;
+}
+
 message BatchPutResponse {
+
   repeated PutResponse items = 1;   // статус по каждой записи; не «всё или ничего»
 }
 

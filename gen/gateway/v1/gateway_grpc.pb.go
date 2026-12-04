@@ -39,11 +39,14 @@ import (
 const _ = grpc.SupportPackageIsVersion8
 
 const (
-	CacheGateway_Get_FullMethodName      = "/gateway.v1.CacheGateway/Get"
-	CacheGateway_Put_FullMethodName      = "/gateway.v1.CacheGateway/Put"
-	CacheGateway_Delete_FullMethodName   = "/gateway.v1.CacheGateway/Delete"
-	CacheGateway_BatchGet_FullMethodName = "/gateway.v1.CacheGateway/BatchGet"
-	CacheGateway_BatchPut_FullMethodName = "/gateway.v1.CacheGateway/BatchPut"
+	CacheGateway_Get_FullMethodName                = "/gateway.v1.CacheGateway/Get"
+	CacheGateway_Put_FullMethodName                = "/gateway.v1.CacheGateway/Put"
+	CacheGateway_Delete_FullMethodName             = "/gateway.v1.CacheGateway/Delete"
+	CacheGateway_BatchGet_FullMethodName           = "/gateway.v1.CacheGateway/BatchGet"
+	CacheGateway_BatchPut_FullMethodName           = "/gateway.v1.CacheGateway/BatchPut"
+	CacheGateway_PutIdempotent_FullMethodName      = "/gateway.v1.CacheGateway/PutIdempotent"
+	CacheGateway_DeleteIdempotent_FullMethodName   = "/gateway.v1.CacheGateway/DeleteIdempotent"
+	CacheGateway_BatchPutIdempotent_FullMethodName = "/gateway.v1.CacheGateway/BatchPutIdempotent"
 )
 
 // CacheGatewayClient is the client API for CacheGateway service.
@@ -63,6 +66,11 @@ type CacheGatewayClient interface {
 	// То же пачкой.
 	BatchGet(ctx context.Context, in *BatchGetRequest, opts ...grpc.CallOption) (*BatchGetResponse, error)
 	BatchPut(ctx context.Context, in *BatchPutRequest, opts ...grpc.CallOption) (*BatchPutResponse, error)
+	// Idempotency keys identify one mutation in the current master Partition's
+	// Raft Group. Use 1..128 bytes and reuse the exact mutation on retry.
+	PutIdempotent(ctx context.Context, in *PutIdempotentRequest, opts ...grpc.CallOption) (*PutResponse, error)
+	DeleteIdempotent(ctx context.Context, in *DeleteIdempotentRequest, opts ...grpc.CallOption) (*DeleteResponse, error)
+	BatchPutIdempotent(ctx context.Context, in *BatchPutIdempotentRequest, opts ...grpc.CallOption) (*BatchPutResponse, error)
 }
 
 type cacheGatewayClient struct {
@@ -123,6 +131,36 @@ func (c *cacheGatewayClient) BatchPut(ctx context.Context, in *BatchPutRequest, 
 	return out, nil
 }
 
+func (c *cacheGatewayClient) PutIdempotent(ctx context.Context, in *PutIdempotentRequest, opts ...grpc.CallOption) (*PutResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PutResponse)
+	err := c.cc.Invoke(ctx, CacheGateway_PutIdempotent_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cacheGatewayClient) DeleteIdempotent(ctx context.Context, in *DeleteIdempotentRequest, opts ...grpc.CallOption) (*DeleteResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DeleteResponse)
+	err := c.cc.Invoke(ctx, CacheGateway_DeleteIdempotent_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cacheGatewayClient) BatchPutIdempotent(ctx context.Context, in *BatchPutIdempotentRequest, opts ...grpc.CallOption) (*BatchPutResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(BatchPutResponse)
+	err := c.cc.Invoke(ctx, CacheGateway_BatchPutIdempotent_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // CacheGatewayServer is the server API for CacheGateway service.
 // All implementations must embed UnimplementedCacheGatewayServer
 // for forward compatibility
@@ -140,6 +178,11 @@ type CacheGatewayServer interface {
 	// То же пачкой.
 	BatchGet(context.Context, *BatchGetRequest) (*BatchGetResponse, error)
 	BatchPut(context.Context, *BatchPutRequest) (*BatchPutResponse, error)
+	// Idempotency keys identify one mutation in the current master Partition's
+	// Raft Group. Use 1..128 bytes and reuse the exact mutation on retry.
+	PutIdempotent(context.Context, *PutIdempotentRequest) (*PutResponse, error)
+	DeleteIdempotent(context.Context, *DeleteIdempotentRequest) (*DeleteResponse, error)
+	BatchPutIdempotent(context.Context, *BatchPutIdempotentRequest) (*BatchPutResponse, error)
 	mustEmbedUnimplementedCacheGatewayServer()
 }
 
@@ -161,6 +204,15 @@ func (UnimplementedCacheGatewayServer) BatchGet(context.Context, *BatchGetReques
 }
 func (UnimplementedCacheGatewayServer) BatchPut(context.Context, *BatchPutRequest) (*BatchPutResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method BatchPut not implemented")
+}
+func (UnimplementedCacheGatewayServer) PutIdempotent(context.Context, *PutIdempotentRequest) (*PutResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method PutIdempotent not implemented")
+}
+func (UnimplementedCacheGatewayServer) DeleteIdempotent(context.Context, *DeleteIdempotentRequest) (*DeleteResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method DeleteIdempotent not implemented")
+}
+func (UnimplementedCacheGatewayServer) BatchPutIdempotent(context.Context, *BatchPutIdempotentRequest) (*BatchPutResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method BatchPutIdempotent not implemented")
 }
 func (UnimplementedCacheGatewayServer) mustEmbedUnimplementedCacheGatewayServer() {}
 
@@ -265,6 +317,60 @@ func _CacheGateway_BatchPut_Handler(srv interface{}, ctx context.Context, dec fu
 	return interceptor(ctx, in, info, handler)
 }
 
+func _CacheGateway_PutIdempotent_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PutIdempotentRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CacheGatewayServer).PutIdempotent(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CacheGateway_PutIdempotent_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CacheGatewayServer).PutIdempotent(ctx, req.(*PutIdempotentRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _CacheGateway_DeleteIdempotent_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteIdempotentRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CacheGatewayServer).DeleteIdempotent(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CacheGateway_DeleteIdempotent_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CacheGatewayServer).DeleteIdempotent(ctx, req.(*DeleteIdempotentRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _CacheGateway_BatchPutIdempotent_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(BatchPutIdempotentRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CacheGatewayServer).BatchPutIdempotent(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CacheGateway_BatchPutIdempotent_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CacheGatewayServer).BatchPutIdempotent(ctx, req.(*BatchPutIdempotentRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // CacheGateway_ServiceDesc is the grpc.ServiceDesc for CacheGateway service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -291,6 +397,18 @@ var CacheGateway_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "BatchPut",
 			Handler:    _CacheGateway_BatchPut_Handler,
+		},
+		{
+			MethodName: "PutIdempotent",
+			Handler:    _CacheGateway_PutIdempotent_Handler,
+		},
+		{
+			MethodName: "DeleteIdempotent",
+			Handler:    _CacheGateway_DeleteIdempotent_Handler,
+		},
+		{
+			MethodName: "BatchPutIdempotent",
+			Handler:    _CacheGateway_BatchPutIdempotent_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

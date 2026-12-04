@@ -23,11 +23,13 @@ type result struct {
 	err        error
 }
 type request struct {
-	ctx    context.Context
-	op     operation
-	data   []byte
-	reply  chan result
-	change *MembershipChange
+	ctx        context.Context
+	op         operation
+	data       []byte
+	reply      chan result
+	change     *MembershipChange
+	capability bool
+	proof      *idempotencyProof
 }
 type pendingRequest struct {
 	request
@@ -47,8 +49,9 @@ type delivery struct {
 }
 
 type heartbeatSnapshot struct {
-	status     Status
-	membership Membership
+	status                Status
+	membership            Membership
+	hasIdempotencyRecords bool
 }
 
 // Instance owns one peer and one cache. All Raft and cache calls are serialized
@@ -74,19 +77,23 @@ type Instance struct {
 	membershipEvents chan struct{}
 	known            atomic.Value // immutable map used by concurrent Step calls
 	// Fields below belong exclusively to Run.
-	pending       map[requestID]*pendingRequest
-	sequence      uint64
-	applied       uint64
-	snapshotIndex uint64
-	lastIndex     uint64
-	conf          raftpb.ConfState
-	configIndex   uint64
-	removed       map[uint64]bool
-	operations    map[string]membershipRecord
-	proposing     *MembershipChange
-	proposalTerm  uint64
-	workerCtx     context.Context
-	workers       sync.WaitGroup
+	pending            map[requestID]*pendingRequest
+	sequence           uint64
+	applied            uint64
+	snapshotIndex      uint64
+	lastIndex          uint64
+	conf               raftpb.ConfState
+	configIndex        uint64
+	removed            map[uint64]bool
+	operations         map[string]membershipRecord
+	proposing          *MembershipChange
+	proposalTerm       uint64
+	idempotencyEnabled bool
+	idempotencyClock   uint64
+	enableIndex        uint64
+	clockAnchor        time.Time
+	workerCtx          context.Context
+	workers            sync.WaitGroup
 }
 
 // NewInstance bootstraps a group, or prepares an empty joining member.
@@ -96,6 +103,14 @@ func NewInstance(cfg Config, cache StateMachine, transport Transport) (*Instance
 	cfg, err := cfg.normalized()
 	if err != nil {
 		return nil, err
+	}
+	if cfg.IdempotencyPolicy != "" {
+		if _, ok := cache.(idempotencyStateMachine); !ok {
+			return nil, fmt.Errorf("idempotency_v1 requires a compatible state machine")
+		}
+		if _, ok := transport.(idempotencyProber); !ok {
+			return nil, fmt.Errorf("idempotency_v1 requires capability probes")
+		}
 	}
 	if cache == nil || transport == nil {
 		return nil, fmt.Errorf("cache and transport are required")
@@ -113,7 +128,7 @@ func NewInstance(cfg Config, cache StateMachine, transport Transport) (*Instance
 		return nil, err
 	}
 	n := &Instance{
-		cfg: cfg, cache: cache, transport: transport, raw: raw, storage: storage,
+		cfg: cfg, cache: cache, transport: transport, raw: raw, storage: storage, clockAnchor: time.Now(),
 		peers: make(map[uint64]Peer), requests: make(chan request),
 		incoming: make(chan raftpb.Message, 64), deliveries: make(chan delivery, 64),
 		outbound: make(map[uint64]chan outgoing), stop: make(chan struct{}), done: make(chan struct{}),
@@ -166,7 +181,7 @@ func (n *Instance) HeartbeatState() (Status, Membership) {
 
 func (n *Instance) snapshot(running bool, lastError string) *Status {
 	s := n.raw.BasicStatus()
-	return &Status{
+	return &Status{IdempotencyEnabled: n.idempotencyEnabled,
 		RegionID: n.cfg.RegionID, ShardID: n.cfg.ShardID, GroupID: n.cfg.GroupID, PeerID: n.cfg.PeerID,
 		Role: s.RaftState.String(), Term: s.Term, LeaderID: s.Lead,
 		CommitIndex: s.Commit, AppliedIndex: n.applied, SnapshotIndex: n.snapshotIndex, LastIndex: n.lastIndex,
@@ -178,6 +193,9 @@ func (n *Instance) snapshot(running bool, lastError string) *Status {
 
 func (n *Instance) publish(running bool, lastError string) {
 	next := &heartbeatSnapshot{status: *n.snapshot(running, lastError)}
+	if n.idempotencyEnabled {
+		next.hasIdempotencyRecords = n.cache.(idempotencyStateMachine).HasIdempotencyRecords()
+	}
 	previous := n.heartbeat.Load()
 	if previous != nil {
 		next.membership = previous.membership
@@ -235,6 +253,11 @@ func (n *Instance) Run(ctx context.Context) (runErr error) {
 		close(n.done)
 		n.mu.Unlock()
 	}()
+	if n.cfg.IdempotencyPolicy != "" {
+		if prober, ok := n.transport.(idempotencyProber); ok {
+			n.workers.Go(func() { n.maintainIdempotency(workerCtx, prober) })
+		}
+	}
 	ticker := time.NewTicker(n.cfg.TickInterval)
 	defer ticker.Stop()
 	for {
@@ -376,6 +399,10 @@ func (n *Instance) accept(r request) {
 		r.reply <- result{err: &NotLeaderError{LeaderID: s.Lead, Address: n.peers[s.Lead].Address, Term: s.Term}}
 		return
 	}
+	if r.op.protectedWrite() && !n.idempotencyEnabled {
+		r.reply <- result{err: status.Error(codes.Unimplemented, "idempotency_v1 is disabled for this Raft Group")}
+		return
+	}
 	if n.sequence == math.MaxUint64 {
 		r.reply <- result{err: status.Error(codes.ResourceExhausted, "proposal sequence exhausted")}
 		return
@@ -385,7 +412,7 @@ func (n *Instance) accept(r request) {
 	binary.BigEndian.PutUint64(id[:8], n.cfg.PeerID)
 	binary.BigEndian.PutUint64(id[8:], n.sequence)
 	n.pending[id] = &pendingRequest{request: r}
-	if read || r.change != nil {
+	if read || r.change != nil || r.op.maintenance() {
 		n.pending[id].readStarted = time.Now()
 		n.raw.ReadIndex(id[:])
 	} else if err := n.raw.Propose(encodeCommand(r.op, id, r.data)); err != nil {
@@ -413,6 +440,10 @@ func (n *Instance) completeReads() {
 		}
 		if p.change != nil {
 			n.proposeMembership(id, p)
+			continue
+		}
+		if p.op.maintenance() {
+			n.proposeIdempotency(id, p)
 			continue
 		}
 		message, err := decodeRequest(p.op, p.data)
@@ -524,12 +555,8 @@ func (n *Instance) processReady() error {
 					if err != nil {
 						return err
 					}
-					message, err := decodeRequest(op, payload)
-					if err != nil {
-						return fmt.Errorf("decode committed request: %w", err)
-					}
 					started := time.Now()
-					response, err := n.execute(message)
+					response, err := n.applyCommand(op, payload)
 					n.observe(StageApply, started)
 					if !expectedApplicationError(err) {
 						return fmt.Errorf("apply entry %d: %w", entry.Index, err)

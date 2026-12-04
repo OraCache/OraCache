@@ -21,12 +21,17 @@ func (n *Instance) call(ctx context.Context, op operation, message proto.Message
 	if err := validateRequest(message); err != nil {
 		return nil, err
 	}
+	if op.protectedWrite() {
+		if err := n.validatePartition(message); err != nil {
+			return nil, err
+		}
+	}
 	if proto.Size(message) > n.cfg.MaxCommandBytes-commandHeader {
 		return nil, status.Error(codes.ResourceExhausted, "request exceeds command-size limit")
 	}
 	data, err := proto.Marshal(message)
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return nil, status.Error(codes.InvalidArgument, "invalid protobuf request")
 	}
 	ctx, cancel := context.WithTimeout(ctx, n.cfg.RequestTimeout)
 	defer cancel()
@@ -115,4 +120,41 @@ func (s *gatewayServer) BatchGet(ctx context.Context, r *pb.BatchGetRequest) (*p
 }
 func (s *gatewayServer) BatchPut(ctx context.Context, r *pb.BatchPutRequest) (*pb.BatchPutResponse, error) {
 	return s.client.BatchPut(ctx, r)
+}
+
+// PutIdempotent submits one protected mutation to the leader.
+func (n *Instance) PutIdempotent(ctx context.Context, r *pb.PutIdempotentRequest, opts ...grpc.CallOption) (*pb.PutResponse, error) {
+	out, err := n.call(ctx, opPutIdempotent, r, opts)
+	if err != nil {
+		return nil, err
+	}
+	return out.(*pb.PutResponse), nil
+}
+
+// DeleteIdempotent submits one protected deletion to the leader.
+func (n *Instance) DeleteIdempotent(ctx context.Context, r *pb.DeleteIdempotentRequest, opts ...grpc.CallOption) (*pb.DeleteResponse, error) {
+	out, err := n.call(ctx, opDeleteIdempotent, r, opts)
+	if err != nil {
+		return nil, err
+	}
+	return out.(*pb.DeleteResponse), nil
+}
+
+// BatchPutIdempotent submits an ordered Partition-local batch.
+func (n *Instance) BatchPutIdempotent(ctx context.Context, r *pb.BatchPutIdempotentRequest, opts ...grpc.CallOption) (*pb.BatchPutResponse, error) {
+	out, err := n.call(ctx, opBatchPutIdempotent, r, opts)
+	if err != nil {
+		return nil, err
+	}
+	return out.(*pb.BatchPutResponse), nil
+}
+
+func (s *gatewayServer) PutIdempotent(ctx context.Context, r *pb.PutIdempotentRequest) (*pb.PutResponse, error) {
+	return s.client.PutIdempotent(ctx, r)
+}
+func (s *gatewayServer) DeleteIdempotent(ctx context.Context, r *pb.DeleteIdempotentRequest) (*pb.DeleteResponse, error) {
+	return s.client.DeleteIdempotent(ctx, r)
+}
+func (s *gatewayServer) BatchPutIdempotent(ctx context.Context, r *pb.BatchPutIdempotentRequest) (*pb.BatchPutResponse, error) {
+	return s.client.BatchPutIdempotent(ctx, r)
 }

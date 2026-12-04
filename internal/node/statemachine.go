@@ -11,6 +11,7 @@ import (
 	"github.com/OraCache/oracache/internal/replication"
 	"github.com/OraCache/oracache/internal/store"
 	"github.com/OraCache/oracache/shardraft"
+	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -28,9 +29,12 @@ import (
 // reused, but not dense per key. expected_rev follows the protobuf contract
 // (0 means "key must not exist").
 type StateMachine struct {
-	s             *store.Store
-	replication   *replication.State
-	outboxPending atomic.Int64
+	s                  *store.Store
+	replication        *replication.State
+	outboxPending      atomic.Int64
+	idempotency        map[string]idempotencyRecord
+	idempotencyBytes   int64
+	idempotencyMetrics *prometheus.CounterVec
 }
 
 var _ shardraft.StateMachine = (*StateMachine)(nil)
@@ -88,6 +92,11 @@ func (m *StateMachine) Put(_ context.Context, r *pb.PutRequest, _ ...grpc.CallOp
 	}
 }
 
+func (m *StateMachine) putTooLarge(r *pb.PutRequest) bool {
+	cfg := m.s.Config()
+	return len(r.Data) > cfg.MaxValueBytes || int64(len(r.Key))+int64(len(r.Data))+96 > cfg.MaxBytes
+}
+
 func (m *StateMachine) Delete(_ context.Context, r *pb.DeleteRequest, _ ...grpc.CallOption) (*pb.DeleteResponse, error) {
 	if r.GetKey() == "" {
 		return nil, errEmptyKey
@@ -108,7 +117,8 @@ func (m *StateMachine) Delete(_ context.Context, r *pb.DeleteRequest, _ ...grpc.
 type stateCheckpoint struct {
 	Format      int
 	Store       json.RawMessage
-	Replication json.RawMessage
+	Replication json.RawMessage              `json:",omitempty"`
+	Idempotency map[string]idempotencyRecord `json:",omitempty"`
 }
 
 func (m *StateMachine) Checkpoint() ([]byte, error) {
@@ -116,34 +126,57 @@ func (m *StateMachine) Checkpoint() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !m.replication.Configured() {
+	if !m.replication.Configured() && len(m.idempotency) == 0 {
 		return data, nil
 	}
-	replicationData, err := m.replication.Checkpoint()
-	if err != nil {
-		return nil, err
+	checkpoint := stateCheckpoint{Format: 2, Store: data}
+	if m.replication.Configured() {
+		checkpoint.Replication, err = m.replication.Checkpoint()
+		if err != nil {
+			return nil, err
+		}
 	}
-	return json.Marshal(stateCheckpoint{Format: 2, Store: data, Replication: replicationData})
+	if len(m.idempotency) != 0 {
+		checkpoint.Format, checkpoint.Idempotency = 3, m.idempotency
+	}
+	return json.Marshal(checkpoint)
 }
 
 func (m *StateMachine) Restore(data []byte) error {
-	if !m.replication.Configured() {
-		return m.s.Restore(data)
-	}
 	var c stateCheckpoint
 	if err := json.Unmarshal(data, &c); err != nil {
 		return err
 	}
-	if c.Format != 2 {
+	switch c.Format {
+	case 1:
+		c.Store = data
+	case 2, 3:
+	default:
 		return fmt.Errorf("node: unsupported checkpoint format %d", c.Format)
 	}
-	restored, err := m.replication.Restored(c.Replication)
-	if err != nil {
-		return err
+	restored := m.replication
+	if len(c.Replication) != 0 {
+		var err error
+		restored, err = m.replication.Restored(c.Replication)
+		if err != nil {
+			return err
+		}
+	} else if c.Format != 1 && m.replication.Configured() {
+		return errors.New("node: missing replication checkpoint")
+	} else if c.Format == 1 && m.replication.Configured() {
+		restored = m.replication.Empty()
+	}
+	var bytes int64
+	for id, record := range c.Idempotency {
+		if len(id) != 64 || record.Expires == 0 || len(record.Response) == 0 || len(record.Response) > 15*1000 {
+			return errors.New("node: invalid idempotency checkpoint record")
+		}
+		bytes += recordCost(len(record.Response))
 	}
 	if err := m.s.Restore(c.Store); err != nil {
 		return err
 	}
+	m.idempotency, m.idempotencyBytes = c.Idempotency, bytes
 	m.replication = restored
 	m.outboxPending.Store(int64(restored.Pending()))
 	return nil

@@ -12,6 +12,7 @@ import (
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	membershipv1 "github.com/OraCache/oracache/gen/membership/v1"
+	"github.com/OraCache/oracache/sdk"
 	"github.com/alecthomas/kong"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -28,6 +29,11 @@ var errHelp = errors.New("help displayed")
 type revisionCommand struct {
 	Key string `arg:"" help:"Nonempty cache key."`
 	Rev uint64 `help:"Revision (0: latest for get, all for delete)."`
+}
+
+type writeOptions struct {
+	IdempotencyKey *string `help:"Reuse a saved logical mutation ID; enables protected writes."`
+	MaxAttempts    *int    `help:"Enable protected writes with 1..10 attempts (SDK default: 3)."`
 }
 
 type membershipTarget struct {
@@ -69,11 +75,19 @@ type arguments struct {
 	Timeout time.Duration   `default:"5s" help:"Positive RPC timeout."`
 	Get     revisionCommand `cmd:"" help:"Read the latest or a specific revision."`
 	Put     struct {
-		Key         string  `arg:"" help:"Nonempty cache key."`
-		Value       string  `arg:"" help:"Literal bytes, @path for a file, @- for stdin, @@text for literal @text."`
+		Key   string `arg:"" help:"Nonempty cache key."`
+		Value string `arg:"" help:"Literal bytes, @path for a file, @- for stdin, @@text for literal @text."`
+		writeOptions
 		ExpectedRev *uint64 `help:"Conditional write: omitted is unconditional; 0 is create only."`
 	} `cmd:"" help:"Write a value and return its assigned revision."`
-	Delete     revisionCommand    `cmd:"" help:"Delete one revision or all revisions."`
+	Delete struct {
+		revisionCommand
+		writeOptions
+	} `cmd:"" help:"Delete one revision or all revisions."`
+	BatchPut struct {
+		Value string `arg:"" help:"BatchPutRequest protobuf JSON, @path, or @- for stdin."`
+		writeOptions
+	} `cmd:"" help:"Write a protected ordered batch in one Partition."`
 	Membership membershipCommands `cmd:"" help:"Manage a Raft group."`
 }
 
@@ -123,7 +137,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	case "delete":
 		key = opts.Delete.Key
 	}
-	if command != "membership" && key == "" {
+	if command != "membership" && command != "batch-put" && key == "" {
 		return errors.New("KEY must be nonempty")
 	}
 	endpoint := os.Getenv("ORACACHE_ENDPOINT")
@@ -131,13 +145,28 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return errors.New("ORACACHE_ENDPOINT is required (host:port, plaintext gRPC)")
 	}
 	var data []byte
-	if command == "put" {
+	var batch pb.BatchPutRequest
+	var write writeOptions
+	switch command {
+	case "delete":
+		write = opts.Delete.writeOptions
+	case "batch-put":
+		write = opts.BatchPut.writeOptions
+		data, err = readPayload(opts.BatchPut.Value, stdin, 16<<20)
+		if err != nil {
+			return err
+		}
+		if err := protojson.Unmarshal(data, &batch); err != nil {
+			return fmt.Errorf("decode batch: %w", err)
+		}
+	case "put":
+		write = opts.Put.writeOptions
 		data, err = payload(opts.Put.Value, stdin)
 		if err != nil {
 			return err
 		}
 	}
-	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableServiceConfig(), grpc.WithDisableRetry())
 	if err != nil {
 		return err
 	}
@@ -149,13 +178,53 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return runMembership(ctx, membershipv1.NewMembershipAdminClient(conn), &opts.Membership, parsed.Command(), stdout)
 	}
 	var response proto.Message
-	switch command {
-	case "get":
-		response, err = client.Get(ctx, &pb.GetRequest{Key: key, Rev: opts.Get.Rev})
-	case "delete":
-		response, err = client.Delete(ctx, &pb.DeleteRequest{Key: key, Rev: opts.Delete.Rev})
-	case "put":
-		response, err = client.Put(ctx, &pb.PutRequest{Key: key, Data: data, ExpectedRev: opts.Put.ExpectedRev})
+	if command == "batch-put" || write.IdempotencyKey != nil || write.MaxAttempts != nil {
+		retry := sdk.Options{TotalTimeout: min(opts.Timeout, 4*time.Minute)}
+		if write.MaxAttempts != nil {
+			if *write.MaxAttempts < 1 || *write.MaxAttempts > 10 {
+				return errors.New("max-attempts must be between 1 and 10")
+			}
+			retry.MaxAttempts = *write.MaxAttempts
+		}
+		protected, err := sdk.New(client, retry)
+		if err != nil {
+			return err
+		}
+		var id string
+		if write.IdempotencyKey == nil {
+			id, err = sdk.NewIdempotencyKey()
+			if err != nil {
+				return err
+			}
+		} else {
+			id = *write.IdempotencyKey
+			if id == "" {
+				return errors.New("idempotency-key must be nonempty")
+			}
+		}
+		if _, err := fmt.Fprintf(stderr, "idempotency_key=%q\n", id); err != nil {
+			return err
+		}
+		switch command {
+		case "put":
+			response, err = protected.Put(ctx, &pb.PutRequest{Key: key, Data: data, ExpectedRev: opts.Put.ExpectedRev}, id)
+		case "delete":
+			response, err = protected.Delete(ctx, &pb.DeleteRequest{Key: key, Rev: opts.Delete.Rev}, id)
+		case "batch-put":
+			response, err = protected.BatchPut(ctx, &batch, id)
+		}
+		if err != nil {
+			return err
+		}
+	} else {
+		switch command {
+		case "get":
+			response, err = client.Get(ctx, &pb.GetRequest{Key: key, Rev: opts.Get.Rev})
+		case "delete":
+			response, err = client.Delete(ctx, &pb.DeleteRequest{Key: key, Rev: opts.Delete.Rev})
+		case "put":
+			response, err = client.Put(ctx, &pb.PutRequest{Key: key, Data: data, ExpectedRev: opts.Put.ExpectedRev})
+		}
 	}
 	if err != nil {
 		return err
@@ -222,6 +291,10 @@ func runMembership(ctx context.Context, client membershipv1.MembershipAdminClien
 }
 
 func payload(value string, stdin io.Reader) ([]byte, error) {
+	return readPayload(value, stdin, maxPayload)
+}
+
+func readPayload(value string, stdin io.Reader, limit int) ([]byte, error) {
 	var reader io.Reader
 	switch {
 	case strings.HasPrefix(value, "@@"):
@@ -238,12 +311,12 @@ func payload(value string, stdin io.Reader) ([]byte, error) {
 	default:
 		reader = strings.NewReader(value)
 	}
-	data, err := io.ReadAll(io.LimitReader(reader, maxPayload+1))
+	data, err := io.ReadAll(io.LimitReader(reader, int64(limit)+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > maxPayload {
-		return nil, fmt.Errorf("payload exceeds %d bytes", maxPayload)
+	if len(data) > limit {
+		return nil, fmt.Errorf("payload exceeds %d bytes", limit)
 	}
 	return data, nil
 }

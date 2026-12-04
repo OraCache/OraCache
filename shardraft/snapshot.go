@@ -9,11 +9,13 @@ import (
 // The cache checkpoint stays opaque. A length-prefixed metadata envelope avoids
 // base64-encoding the cache a second time and retains peer URLs after compaction.
 type snapshotMetadata struct {
-	Version    int
-	Index      uint64
-	Peers      map[uint64]Peer
-	Removed    map[uint64]bool
-	Operations map[string]membershipRecord
+	Version           int
+	Index             uint64
+	Peers             map[uint64]Peer
+	Removed           map[uint64]bool
+	Operations        map[string]membershipRecord
+	IdempotencyPolicy string `json:",omitempty"`
+	IdempotencyClock  uint64 `json:",omitempty"`
 }
 
 func (n *Instance) makeSnapshot() ([]byte, error) {
@@ -21,7 +23,11 @@ func (n *Instance) makeSnapshot() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	meta, err := json.Marshal(snapshotMetadata{Version: 1, Index: n.configIndex, Peers: n.peers, Removed: n.removed, Operations: n.operations})
+	metadata := snapshotMetadata{Version: 1, Index: n.configIndex, Peers: n.peers, Removed: n.removed, Operations: n.operations}
+	if n.idempotencyEnabled {
+		metadata.Version, metadata.IdempotencyPolicy, metadata.IdempotencyClock = 2, n.cfg.IdempotencyPolicy, n.idempotencyClock
+	}
+	meta, err := json.Marshal(metadata)
 	if err != nil {
 		return nil, err
 	}
@@ -46,8 +52,11 @@ func (n *Instance) restoreSnapshot(data []byte) error {
 	if err := json.Unmarshal(data[4:4+size], &meta); err != nil {
 		return err
 	}
-	if meta.Version != 1 || meta.Peers == nil || meta.Removed == nil || meta.Operations == nil {
+	if (meta.Version != 1 && meta.Version != 2) || meta.Peers == nil || meta.Removed == nil || meta.Operations == nil {
 		return fmt.Errorf("invalid snapshot metadata")
+	}
+	if meta.Version == 2 && (meta.IdempotencyPolicy == "" || meta.IdempotencyPolicy != n.cfg.IdempotencyPolicy) {
+		return fmt.Errorf("snapshot requires matching idempotency_v1 settings")
 	}
 	if err := n.cache.Restore(data[4+size:]); err != nil {
 		return err
@@ -61,5 +70,6 @@ func (n *Instance) restoreSnapshot(data []byte) error {
 		}
 	}
 	n.removed, n.operations, n.configIndex = meta.Removed, meta.Operations, meta.Index
+	n.idempotencyEnabled, n.idempotencyClock, n.enableIndex = meta.Version == 2, meta.IdempotencyClock, 0
 	return nil
 }

@@ -91,11 +91,19 @@ func (s *State) Configured() bool {
 // Pending returns the number of entries not yet acknowledged on the source.
 func (s *State) Pending() int { return len(s.data.Outbox) }
 
-func (s *State) CanWrite() error {
+func (s *State) CanWrite() error { return s.CanWriteN(1) }
+
+// Empty returns fresh replication state with the same stream identity.
+func (s *State) Empty() *State {
+	return &State{data: stateData{Identity: s.data.Identity}}
+}
+
+// CanWriteN checks a replicated reservation for up to count outbox events.
+func (s *State) CanWriteN(count int) error {
 	if s.Config().SourceRegion != "" {
 		return status.Error(codes.FailedPrecondition, "replica region rejects client writes")
 	}
-	if s.Config().TargetRegion != "" && (len(s.data.Outbox) >= s.Config().OutboxLimit || s.data.NextID == math.MaxUint64) {
+	if s.Config().TargetRegion != "" && (count > s.Config().OutboxLimit-len(s.data.Outbox) || uint64(count) > math.MaxUint64-s.data.NextID) {
 		return status.Error(codes.ResourceExhausted, "replication outbox is full or sequence exhausted")
 	}
 	return nil
