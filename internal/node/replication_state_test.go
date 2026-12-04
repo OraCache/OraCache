@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"testing"
@@ -191,16 +192,24 @@ func TestSourceCheckpointIncludesQueueAndCounter(t *testing.T) {
 	_, _ = m.Put(ctx, &pb.PutRequest{Key: "k", Data: []byte("one")})
 	_, _ = m.Put(ctx, &pb.PutRequest{Key: "other", Data: []byte("two")})
 	_, _ = m.AckOutbox(&rpb.AckOutboxRequest{Id: 1})
-	data, err := m.Checkpoint()
-	if err != nil {
+	encode := m.CaptureCheckpoint()
+	if _, err := m.AckOutbox(&rpb.AckOutboxRequest{Id: 2}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := m.Delete(ctx, &pb.DeleteRequest{Key: "other"}); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := encode(ctx, &buf); err != nil {
+		t.Fatal(err)
+	}
+	data := buf.Bytes()
 	restored := replicationMachine(t, true, 10)
 	if err := restored.Restore(data); err != nil {
 		t.Fatal(err)
 	}
 	next, _ := restored.ReadOutbox()
-	if next.Entry.GetId() != 2 || next.Entry.Key != "other" {
+	if next.Entry.GetId() != 2 || next.Entry.Key != "other" || len(next.Entry.Versions) != 1 || next.Entry.Versions[0].Rev != 2 || string(next.Entry.Versions[0].Data) != "two" {
 		t.Fatal(next)
 	}
 	_, _ = restored.Put(ctx, &pb.PutRequest{Key: "new"})
