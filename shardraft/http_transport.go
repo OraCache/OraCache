@@ -80,7 +80,7 @@ func (t *HTTPTransport) Send(ctx context.Context, group string, to uint64, data 
 		return err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("X-Oracache-Raft-Group", group)
+	req.Header.Set(raftGroupHeader, group)
 	response, err := t.client.Do(req)
 	if err != nil {
 		return err
@@ -97,6 +97,10 @@ func (t *HTTPTransport) Send(ctx context.Context, group string, to uint64, data 
 // It does not create or own a listener. Incoming payloads are size-limited.
 func (n *Instance) RaftHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.Header.Get(raftGroupHeader) != "" {
+			n.serveIdempotencyCapability(w, r)
+			return
+		}
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
@@ -109,7 +113,7 @@ func (n *Instance) RaftHandler() http.Handler {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), n.cfg.SendTimeout)
 		defer cancel()
-		if err := n.Step(ctx, r.Header.Get("X-Oracache-Raft-Group"), data); err != nil {
+		if err := n.Step(ctx, r.Header.Get(raftGroupHeader), data); err != nil {
 			code := http.StatusServiceUnavailable
 			if status.Code(err) == codes.InvalidArgument {
 				code = http.StatusBadRequest

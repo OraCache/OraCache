@@ -62,6 +62,8 @@ func main() {
 	flag.StringVar(&cfg.Replication.SourceRegion, "replication-source-region", "", "accept incoming replication only from this region; reject client writes")
 	flag.StringVar(&cfg.Replication.SourceGroupID, "replication-source-group", "", "exact source Raft group incarnation ID")
 	flag.IntVar(&cfg.Replication.OutboxLimit, "replication-outbox-limit", 0, "pending changes allowed before rejecting writes (0: 10000)")
+	flag.BoolVar(&cfg.Idempotency.Enabled, "idempotency-v1", false, "opt this member into Raft Group idempotency_v1")
+	flag.Int64Var(&cfg.Idempotency.MaxBytes, "idempotency-max-bytes", 0, "replicated idempotency registry budget (0: 8 MiB)")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, "unexpected positional arguments")

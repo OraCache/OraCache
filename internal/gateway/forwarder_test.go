@@ -281,3 +281,36 @@ func TestForwarderTimeoutIsHardCapAndCallerDeadlineStillApplies(t *testing.T) {
 		t.Fatalf("caller deadline not honored, took %v", d)
 	}
 }
+
+func TestProtectedBatchRejectsDifferentPartitionsBeforeDial(t *testing.T) {
+	cfg := forwarderConfig()
+	cfg.PartitionCount = 2
+	second := cfg.Partitions[0]
+	second.PartitionID = 1
+	cfg.Partitions = append(cfg.Partitions, second)
+	router, err := gateway.NewRouter("r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := router.Apply(cfg); err != nil {
+		t.Fatal(err)
+	}
+	f := &gateway.Forwarder{Router: router, Dial: func(string) (pb.CacheGatewayClient, error) {
+		t.Fatal("cross-Partition batch reached a storage node")
+		return nil, nil
+	}}
+	a, b := "a", "b"
+	for aPartition, _ := router.Partition(a); ; {
+		bPartition, _ := router.Partition(b)
+		if aPartition != bPartition {
+			break
+		}
+		b += "b"
+	}
+	_, err = f.BatchPut(t.Context(), &pb.BatchPutRequest{
+		IdempotencyKey: new("cross"), Items: []*pb.PutRequest{{Key: a}, {Key: b}},
+	})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("cross-Partition batch = %v", err)
+	}
+}

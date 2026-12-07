@@ -21,19 +21,25 @@ func (n *Instance) call(ctx context.Context, op operation, message proto.Message
 	if err := validateRequest(message); err != nil {
 		return nil, err
 	}
+	idempotent := HasIdempotencyKey(message)
+	if idempotent {
+		if err := n.validatePartition(message); err != nil {
+			return nil, err
+		}
+	}
 	if proto.Size(message) > n.cfg.MaxCommandBytes-commandHeader {
 		return nil, status.Error(codes.ResourceExhausted, "request exceeds command-size limit")
 	}
 	data, err := proto.Marshal(message)
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return nil, status.Error(codes.InvalidArgument, "invalid protobuf request")
 	}
 	ctx, cancel := context.WithTimeout(ctx, n.cfg.RequestTimeout)
 	defer cancel()
 	if !n.Status().Running {
 		return nil, unavailable("instance is not running")
 	}
-	r := request{ctx: ctx, op: op, data: data, reply: make(chan result, 1)}
+	r := request{ctx: ctx, op: op, data: data, idempotent: idempotent, reply: make(chan result, 1)}
 	select {
 	case n.requests <- r:
 	case <-ctx.Done():
