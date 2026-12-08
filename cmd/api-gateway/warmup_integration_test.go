@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -34,8 +33,13 @@ import (
 const warmupPayload = 8 << 10
 
 // TestFileWarmup performs the same load over the real two-region data path.
-// Set ORACACHE_WARMUP_BENCH_MIB for larger loads. TempDir owns every data file.
+// Set ORACACHE_WARMUP_BENCH_MIB for larger loads and ORACACHE_WARMUP_NETWORK
+// for asymmetric WAN links. TempDir owns every data file.
 func TestFileWarmup(t *testing.T) {
+	network, err := warmupNetworkFor(os.Getenv("ORACACHE_WARMUP_NETWORK"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	rows := 96
 	batchRows, outboxLimit := 10, 32
 	if value := os.Getenv("ORACACHE_WARMUP_BENCH_MIB"); value != "" {
@@ -46,6 +50,12 @@ func TestFileWarmup(t *testing.T) {
 		rows = mib * (1 << 20) / warmupPayload
 		batchRows, outboxLimit = 100, 512
 	}
+	if network.name != "" {
+		outboxLimit = 128
+		t.Logf("network=%s source_a_rtt_ms=%d source_a_mbps=%d source_b_rtt_ms=%d source_b_mbps=%d outbox_rtt_ms=%d outbox_mbps=%d",
+			network.name, network.from[0].rtt.Milliseconds(), network.from[0].mbps,
+			network.from[1].rtt.Milliseconds(), network.from[1].mbps, network.outbox.rtt.Milliseconds(), network.outbox.mbps)
+	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "dump.ndjson")
 	size := writeWarmupDump(t, path, rows)
@@ -54,8 +64,15 @@ func TestFileWarmup(t *testing.T) {
 	t.Run("BatchPut", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 		defer cancel()
-		cluster := newWarmupCluster(t, ctx, budget, outboxLimit)
+		cluster := newWarmupCluster(t, ctx, budget, outboxLimit, network.outbox)
 		a := cluster.start(t, 0, "", "")
+		var b *node.Node
+		if network.name != "" {
+			b = cluster.start(t, 1, "", "")
+			waitRaftScenario(t, ctx, "B ready before WAN import", func() bool {
+				return b.Status().Ready
+			})
+		}
 		waitRaftScenario(t, ctx, "master write route", func() bool {
 			if cluster.poller.Refresh(ctx) != nil {
 				return false
@@ -63,10 +80,25 @@ func TestFileWarmup(t *testing.T) {
 			_, err := cluster.poller.Router.WriteLeader(0)
 			return err == nil
 		})
-		input, err := os.Open(path)
+		var server *httptest.Server
+		var sourceDownload time.Duration
+		if network.name != "" {
+			server = serveWarmupObject(path, network.from[0])
+			defer server.Close()
+			sourceDownload = measureWarmupDownload(t, ctx, server, size)
+		}
+		var source io.ReadCloser
+		started := time.Now()
+		var err error
+		if server == nil {
+			source, err = os.Open(path)
+		} else {
+			source, err = readWarmupObject(ctx, server)
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
+		input := &warmupObservedInput{ReadCloser: source}
 		defer input.Close()
 		type batchResult struct {
 			stats warmup.Stats
@@ -75,7 +107,6 @@ func TestFileWarmup(t *testing.T) {
 		}
 		finished := make(chan struct{})
 		var ingested batchResult
-		started := time.Now()
 		go func() {
 			defer close(finished)
 			stats, err := warmup.Batch(ctx, input, cluster.client, warmup.BatchOptions{Partitions: 1, Rows: batchRows})
@@ -87,43 +118,53 @@ func TestFileWarmup(t *testing.T) {
 		}()
 		// Hold B until A fills its outbox so every run exercises admission
 		// failure, partial BatchPut and recovery while streaming the dump.
-		waitRaftScenario(t, ctx, "outbox full while B is stopped", func() bool {
-			return a.Store().Stats().Keys == outboxLimit
-		})
-		overload := time.Since(started)
-		b := cluster.start(t, 1, "", "")
-		first, replicated := waitForWarmupRows(t, ctx, b, rows)
+		var overload time.Duration
+		if b == nil {
+			waitRaftScenario(t, ctx, "outbox full while B is stopped", func() bool {
+				return a.Store().Stats().Keys == outboxLimit
+			})
+			overload = time.Since(started)
+			b = cluster.start(t, 1, "", "")
+		}
+		first, replicated := waitForWarmupRows(t, ctx, b, rows, finished, func() error { return ingested.err })
 		<-finished
-		if ingested.err != nil || ingested.stats.Rows != int64(rows) || ingested.stats.Retries == 0 {
+		if ingested.err != nil || ingested.stats.Rows != int64(rows) ||
+			(network.name == "" && ingested.stats.Retries == 0) || input.bytes != size || input.end.IsZero() {
 			t.Fatalf("batch import result: %+v, %v", ingested.stats, ingested.err)
 		}
 		if a.Store().Stats().Keys != rows {
 			t.Fatal("master discarded imported keys")
 		}
+		if network.name != "" && replicated.Sub(first) < time.Duration(rows-2)*network.outbox.rtt {
+			t.Fatal("outbox replication bypassed the WAN delay")
+		}
 		checkWarmupValues(t, a, rows)
 		checkWarmupValues(t, b, rows)
-		t.Logf("warmup mode=batch rows=%d payload_bytes=%d dump_bytes=%d retries=%d replay_rows=%d overload_s=%.6f a_applied_s=%.6f b_first_s=%.6f b_applied_s=%.6f b_transfer_s=%.6f",
+		t.Logf("warmup mode=batch rows=%d payload_bytes=%d dump_bytes=%d retries=%d replay_rows=%d overload_s=%.6f source_http_s=%.6f source_read_s=%.6f a_applied_s=%.6f b_first_s=%.6f b_applied_s=%.6f b_transfer_s=%.6f",
 			rows, ingested.stats.PayloadBytes, size, ingested.stats.Retries, ingested.stats.Existing,
-			overload.Seconds(), ingested.at.Sub(started).Seconds(), first.Sub(started).Seconds(),
+			overload.Seconds(), sourceDownload.Seconds(), input.end.Sub(started).Seconds(),
+			ingested.at.Sub(started).Seconds(), first.Sub(started).Seconds(),
 			replicated.Sub(started).Seconds(), replicated.Sub(first).Seconds())
 	})
 
 	t.Run("Snapshot", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 		defer cancel()
-		cluster := newWarmupCluster(t, ctx, budget, outboxLimit)
+		cluster := newWarmupCluster(t, ctx, budget, outboxLimit, network.outbox)
 		source := filepath.Join(dir, "store.snapshot")
 		digest, encoded, buildTime := buildWarmupFile(t, path, source, budget)
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			http.ServeFile(w, r, source)
-		}))
-		defer server.Close()
-		var replica *node.Node
+		var members [2]*node.Node
+		allStarted := time.Now()
 		for i, region := range []string{"a", "b"} {
+			server := serveWarmupObject(source, network.from[i])
+			defer server.Close()
 			target := filepath.Join(dir, region+".snapshot")
 			started := time.Now()
 			downloadWarmupFile(t, ctx, server, target, encoded)
 			downloaded := time.Now()
+			if downloaded.Sub(started) < network.from[i].rtt+network.from[i].transmit(encoded) {
+				t.Fatal("snapshot download bypassed the WAN link")
+			}
 			member := cluster.start(t, i, target, digest)
 			restored := time.Now()
 			waitRaftScenario(t, ctx, region+" bootstrap and Raft readiness", func() bool {
@@ -131,16 +172,17 @@ func TestFileWarmup(t *testing.T) {
 				return state.Ready && state.SnapshotIndex > 0
 			})
 			ready := time.Now()
-			checkWarmupValues(t, member, rows)
-			if i == 1 {
-				replica = member
-			}
+			members[i] = member
 			if err := os.Remove(target); err != nil {
 				t.Fatal(err)
 			}
 			t.Logf("warmup mode=snapshot region=%s rows=%d payload_bytes=%d dump_bytes=%d snapshot_bytes=%d build_s=%.6f transfer_s=%.6f restore_s=%.6f raft_ready_s=%.6f total_s=%.6f",
 				region, rows, rows*warmupPayload, size, encoded, buildTime.Seconds(), downloaded.Sub(started).Seconds(),
 				restored.Sub(downloaded).Seconds(), ready.Sub(restored).Seconds(), ready.Sub(started).Seconds())
+		}
+		t.Logf("warmup mode=snapshot_total regions_sequential_s=%.6f", time.Since(allStarted).Seconds()+buildTime.Seconds())
+		for _, member := range members {
+			checkWarmupValues(t, member, rows)
 		}
 		waitRaftScenario(t, ctx, "write route after snapshot bootstrap", func() bool {
 			if cluster.poller.Refresh(ctx) != nil {
@@ -154,8 +196,8 @@ func TestFileWarmup(t *testing.T) {
 			t.Fatalf("write after snapshot bootstrap: %v, %v", update, err)
 		}
 		waitRaftScenario(t, ctx, "new write reaches B without replaying the seed", func() bool {
-			current := replica.Store().Peek(warmupKey(0), 0)
-			seed := replica.Store().Peek(warmupKey(0), 1)
+			current := members[1].Store().Peek(warmupKey(0), 0)
+			seed := members[1].Store().Peek(warmupKey(0), 1)
 			return current.Version.Rev == update.GetRev() && string(current.Version.Data) == "live delta" &&
 				seed.Status == store.GetHit && len(seed.Version.Data) == warmupPayload
 		})
@@ -169,7 +211,7 @@ type warmupCluster struct {
 	client  pb.CacheGatewayClient
 }
 
-func newWarmupCluster(t *testing.T, ctx context.Context, maxBytes int64, outboxLimit int) *warmupCluster {
+func newWarmupCluster(t *testing.T, ctx context.Context, maxBytes int64, outboxLimit int, outbox warmupLink) *warmupCluster {
 	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	memory := statestore.NewMemory()
@@ -184,6 +226,12 @@ func newWarmupCluster(t *testing.T, ctx context.Context, maxBytes int64, outboxL
 	for i, region := range []string{"a", "b"} {
 		client, raft := raftTestListener(t), raftTestListener(t)
 		peer := node.Peer{ID: 1, NodeID: region + "-1", ClientAddr: client.Addr().String(), RaftURL: "http://" + raft.Addr().String() + "/raft"}
+		if i == 1 && outbox.rtt > 0 {
+			proxy := raftTestListener(t)
+			server := serveWarmupReplicationLink(proxy, raftTestClient(t, client), outbox)
+			t.Cleanup(server.Stop)
+			peer.ClientAddr = proxy.Addr().String()
+		}
 		config.Nodes = append(config.Nodes, cpconfig.Node{ID: peer.NodeID, Region: region, Address: peer.ClientAddr})
 		config.Partitions = append(config.Partitions, cpconfig.PartitionAssignment{Region: region, LeaderNodeID: peer.NodeID, ReplicaNodeIDs: []string{peer.NodeID}})
 		cluster.regions[i] = node.Config{Region: region, GroupID: region + "/0/warmup", PeerID: peer.ID, NodeID: peer.NodeID, Peers: []node.Peer{peer},
@@ -226,7 +274,7 @@ func (c *warmupCluster) start(t *testing.T, index int, path, digest string) *nod
 	return member
 }
 
-func waitForWarmupRows(t *testing.T, ctx context.Context, member *node.Node, rows int) (time.Time, time.Time) {
+func waitForWarmupRows(t *testing.T, ctx context.Context, member *node.Node, rows int, finished <-chan struct{}, importError func() error) (time.Time, time.Time) {
 	t.Helper()
 	ticker := time.NewTicker(2 * time.Millisecond)
 	defer ticker.Stop()
@@ -235,6 +283,11 @@ func waitForWarmupRows(t *testing.T, ctx context.Context, member *node.Node, row
 		select {
 		case <-ctx.Done():
 			t.Fatalf("replica reached %d/%d rows", member.Store().Stats().Keys, rows)
+		case <-finished:
+			if err := importError(); err != nil {
+				t.Fatalf("import stopped after B received %d/%d rows: %v", member.Store().Stats().Keys, rows, err)
+			}
+			finished = nil
 		case <-ticker.C:
 			count := member.Store().Stats().Keys
 			now := time.Now()
@@ -314,25 +367,33 @@ func buildWarmupFile(t *testing.T, input, target string, budget int64) (string, 
 
 func downloadWarmupFile(t *testing.T, ctx context.Context, server *httptest.Server, path string, size int64) {
 	t.Helper()
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+	body, err := readWarmupObject(ctx, server)
 	if err != nil {
 		t.Fatal(err)
 	}
-	response, err := server.Client().Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("snapshot source: %s", response.Status)
-	}
+	defer body.Close()
 	file, err := os.Create(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, err := io.Copy(file, io.LimitReader(response.Body, size+1))
+	n, err := io.Copy(file, io.LimitReader(body, size+1))
 	closeErr := file.Close()
 	if err != nil || closeErr != nil || n != size {
 		t.Fatalf("downloaded %d/%d bytes: copy=%v close=%v", n, size, err, closeErr)
 	}
+}
+
+func measureWarmupDownload(t *testing.T, ctx context.Context, server *httptest.Server, size int64) time.Duration {
+	t.Helper()
+	started := time.Now()
+	body, err := readWarmupObject(ctx, server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer body.Close()
+	n, err := io.Copy(io.Discard, io.LimitReader(body, size+1))
+	if err != nil || n != size {
+		t.Fatalf("downloaded %d/%d dump bytes: %v", n, size, err)
+	}
+	return time.Since(started)
 }

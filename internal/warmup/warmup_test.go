@@ -53,12 +53,14 @@ func TestBatchPutsHaveOnePartitionAndResumeAfterPartialAdmission(t *testing.T) {
 }
 
 type warmupGateway struct {
-	keys    map[string][]byte
-	refused bool
+	keys       map[string][]byte
+	refused    bool
+	maxNewRows int
 }
 
 func (g *warmupGateway) BatchPut(_ context.Context, req *pb.BatchPutRequest, _ ...grpc.CallOption) (*pb.BatchPutResponse, error) {
 	out := &pb.BatchPutResponse{}
+	written := 0
 	for _, item := range req.Items {
 		if item.ExpectedRev == nil || *item.ExpectedRev != 0 || partition.Of(req.Items[0].Key, 2) != partition.Of(item.Key, 2) {
 			return nil, status.Error(codes.InvalidArgument, "unexpected batch")
@@ -66,7 +68,11 @@ func (g *warmupGateway) BatchPut(_ context.Context, req *pb.BatchPutRequest, _ .
 		if _, ok := g.keys[item.Key]; ok {
 			out.Items = append(out.Items, &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_CONFLICT, Rev: 1})
 		} else {
+			if g.maxNewRows > 0 && written == g.maxNewRows {
+				return nil, status.Error(codes.ResourceExhausted, "outbox has only one free slot")
+			}
 			g.keys[item.Key] = item.Data
+			written++
 			out.Items = append(out.Items, &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_OK, Rev: 1})
 		}
 		if !g.refused {
@@ -75,6 +81,28 @@ func (g *warmupGateway) BatchPut(_ context.Context, req *pb.BatchPutRequest, _ .
 		}
 	}
 	return out, nil
+}
+
+func TestBatchSplitsWhenOutboxNeverFreesEnoughSlotsForAWholeBatch(t *testing.T) {
+	client := &warmupGateway{keys: make(map[string][]byte), refused: true, maxNewRows: 1}
+	var input strings.Builder
+	const rows = 24
+	inserted := 0
+	for i := 0; inserted < rows; i++ {
+		key := fmt.Sprintf("profile-%d", i)
+		if partition.Of(key, 2) != 0 {
+			continue
+		}
+		fmt.Fprintf(&input, "{\"key\":%q,\"data\":\"YQ==\"}\n", key)
+		inserted++
+	}
+	stats, err := Batch(t.Context(), strings.NewReader(input.String()), client, BatchOptions{Partitions: 2, Rows: rows})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Rows != rows || len(client.keys) != rows || stats.Existing == 0 {
+		t.Fatalf("stats=%+v keys=%d", stats, len(client.keys))
+	}
 }
 
 func (g *warmupGateway) BatchGet(_ context.Context, req *pb.BatchGetRequest, _ ...grpc.CallOption) (*pb.BatchGetResponse, error) {

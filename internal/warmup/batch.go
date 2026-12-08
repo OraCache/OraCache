@@ -93,10 +93,26 @@ func (b *batch) send(ctx context.Context, client BatchClient, stats *Stats) erro
 		if err == nil {
 			return b.verify(ctx, client, response.GetItems(), stats)
 		}
-		switch status.Code(err) {
+		code := status.Code(err)
+		switch code {
 		case codes.ResourceExhausted, codes.Unavailable, codes.DeadlineExceeded:
 		default:
 			return fmt.Errorf("BatchPut from line %d: %w", b.lines[0], err)
+		}
+		if code == codes.ResourceExhausted && attempt > 0 && len(b.items) > 1 {
+			// A slow replica can free fewer outbox slots than a full batch
+			// needs between attempts. Keep progress in smaller chunks.
+			mid := len(b.items) / 2
+			for _, part := range []batch{
+				{items: b.items[:mid], lines: b.lines[:mid]},
+				{items: b.items[mid:], lines: b.lines[mid:]},
+			} {
+				stats.Retries++
+				if err := part.send(ctx, client, stats); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
 		if attempt == 11 {
 			return fmt.Errorf("BatchPut from line %d after retry budget: %w", b.lines[0], err)
