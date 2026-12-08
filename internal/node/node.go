@@ -30,6 +30,7 @@ import (
 	"github.com/OraCache/oracache/internal/cpmetrics"
 	"github.com/OraCache/oracache/internal/replication"
 	"github.com/OraCache/oracache/internal/store"
+	"github.com/OraCache/oracache/internal/warmup"
 	"github.com/OraCache/oracache/shardraft"
 	"go.etcd.io/raft/v3"
 	"google.golang.org/grpc"
@@ -70,6 +71,9 @@ type Config struct {
 
 	Store       store.Config
 	Replication replication.Config
+	// An operator-pinned Store checkpoint for the sole voter of a new group.
+	BootstrapSnapshot       string
+	BootstrapSnapshotSHA256 string
 
 	// Zero values select shardraft defaults.
 	TickInterval     time.Duration
@@ -113,6 +117,12 @@ func New(cfg Config) (*Node, error) {
 	if cfg.Replication.TargetRegion != "" && cfg.CPAddr == "" {
 		return nil, errors.New("node: outgoing replication requires Control Plane discovery")
 	}
+	if cfg.BootstrapSnapshot != "" && (cfg.Join || len(cfg.Peers) != 1) {
+		return nil, errors.New("node: bootstrap snapshot requires a new single-voter group")
+	}
+	if (cfg.BootstrapSnapshot == "") != (cfg.BootstrapSnapshotSHA256 == "") {
+		return nil, errors.New("node: bootstrap snapshot and SHA-256 must be set together")
+	}
 	replState, err := replication.NewState(replication.StateOptions{
 		Region: cfg.Region, ShardID: cfg.ShardID, GroupID: cfg.GroupID,
 		Config: cfg.Replication,
@@ -145,6 +155,24 @@ func New(cfg Config) (*Node, error) {
 	if n.store, err = store.New(cfg.Store); err != nil {
 		return nil, err
 	}
+	if cfg.BootstrapSnapshot != "" {
+		wireLimit := cfg.MaxRaftWireBytes
+		if wireLimit == 0 {
+			wireLimit = shardraft.DefaultMaxWireBytes
+		}
+		// Leave room for the Raft wire envelope and the initial membership and
+		// replication metadata around the Store checkpoint.
+		data, err := warmup.ReadSnapshot(cfg.BootstrapSnapshot, cfg.BootstrapSnapshotSHA256, wireLimit-warmup.SnapshotEnvelopeReserve)
+		if err != nil {
+			return nil, fmt.Errorf("node: load bootstrap snapshot: %w", err)
+		}
+		if err := n.store.Restore(data); err != nil {
+			return nil, fmt.Errorf("node: restore bootstrap snapshot: %w", err)
+		}
+		if stats := n.store.Stats(); stats.Keys == 0 || stats.Bytes > n.store.Config().MaxBytes {
+			return nil, errors.New("node: bootstrap snapshot must contain data within the Store budget")
+		}
+	}
 	n.httpCli = &http.Client{Timeout: 2 * time.Second}
 	transport, err := shardraft.NewHTTPTransport(addrs, n.httpCli)
 	if err != nil {
@@ -162,8 +190,9 @@ func New(cfg Config) (*Node, error) {
 		PeerID: cfg.PeerID, Peers: raftPeers, Join: cfg.Join, ReadMode: cfg.ReadMode,
 		TickInterval: cfg.TickInterval, ElectionTicks: cfg.ElectionTicks,
 		RequestTimeout: cfg.RequestTimeout, SnapshotEntries: cfg.SnapshotEntries, MaxWireBytes: cfg.MaxRaftWireBytes,
-		Observer: raftMetrics,
-		Logger:   &raft.DefaultLogger{Logger: log.New(io.Discard, "", 0)},
+		SnapshotOnBootstrap: cfg.BootstrapSnapshot != "",
+		Observer:            raftMetrics,
+		Logger:              &raft.DefaultLogger{Logger: log.New(io.Discard, "", 0)},
 	}, sm, transport)
 	if err != nil {
 		return nil, err

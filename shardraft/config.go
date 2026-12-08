@@ -78,8 +78,11 @@ type Config struct {
 	// SnapshotEntries triggers an in-memory checkpoint and log compaction.
 	// Zero selects the default (1000 applied entries).
 	SnapshotEntries uint64
-	Logger          raft.Logger
-	Observer        Observer
+	// SnapshotOnBootstrap checkpoints a prepared state machine before the first
+	// learner joins a fresh, single-voter group.
+	SnapshotOnBootstrap bool
+	Logger              raft.Logger
+	Observer            Observer
 }
 
 func (c Config) normalized() (Config, error) {
@@ -107,6 +110,9 @@ func (c Config) normalized() (Config, error) {
 	}
 	if !seen[c.PeerID] {
 		return c, fmt.Errorf("local peer must belong to the initial configuration")
+	}
+	if c.SnapshotOnBootstrap && (c.Join || len(c.Peers) != 1) {
+		return c, fmt.Errorf("bootstrap snapshot requires a new single-voter group")
 	}
 	if c.TickInterval == 0 {
 		c.TickInterval = 100 * time.Millisecond

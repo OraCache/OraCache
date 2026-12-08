@@ -28,6 +28,8 @@
 
 # Gateway и Data Plane.
 /internal/gateway/ @pluplohapy @petruekhin
+/internal/warmup/ @pluplohapy @petruekhin
+/cmd/oracache-warmup/ @pluplohapy @petruekhin
 
 # Legacy-контур.
 /internal/cache/ @petruekhin

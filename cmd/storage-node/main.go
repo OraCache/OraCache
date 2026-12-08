@@ -46,6 +46,8 @@ func main() {
 	flag.StringVar(&cfg.GroupID, "group-id", "region-a/shard-0/poc-1", "Raft group incarnation ID; identical on all members")
 	flag.Uint64Var(&cfg.PeerID, "peer-id", 0, "this member's Raft ID")
 	flag.BoolVar(&cfg.Join, "join", false, "join an existing group with a NEW peer ID; wait for AddLearner instead of bootstrapping")
+	flag.StringVar(&cfg.BootstrapSnapshot, "bootstrap-snapshot", "", "Store checkpoint file for a new single-voter Raft group")
+	flag.StringVar(&cfg.BootstrapSnapshotSHA256, "bootstrap-snapshot-sha256", "", "expected SHA-256 of the checkpoint from the warmup importer")
 	flag.Var(&peers, "peer", "group member id,node-id,client-address,raft-url (repeat for every member, including this one)")
 	flag.StringVar(&cfg.GRPCAddr, "grpc-listen", "127.0.0.1:28091", "client gRPC listen address")
 	flag.StringVar(&cfg.RaftAddr, "raft-listen", "127.0.0.1:28191", "Raft HTTP transport listen address")

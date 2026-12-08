@@ -13,6 +13,7 @@ $(GOTESTSUM):
 
 build:
 	go build -o bin/oracache ./cmd/oracache
+	go build -o bin/oracache-warmup ./cmd/oracache-warmup
 	go build -o bin/gateway ./cmd/gateway
 	go build -o bin/storage-node ./cmd/storage-node
 	go build -o bin/cp-api ./cmd/cp-api

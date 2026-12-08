@@ -91,7 +91,8 @@ type Instance struct {
 
 // NewInstance bootstraps a group, or prepares an empty joining member.
 // Every initial peer must receive the same group identity and peer list.
-// The cache must be empty. No goroutines or network listeners are started here.
+// The cache must be empty unless SnapshotOnBootstrap is set for a fresh seed.
+// No goroutines or network listeners are started here.
 func NewInstance(cfg Config, cache StateMachine, transport Transport) (*Instance, error) {
 	cfg, err := cfg.normalized()
 	if err != nil {
@@ -561,7 +562,8 @@ func (n *Instance) processReady() error {
 		// A new member rejects a snapshot whose ConfState does not include it.
 		// Once compaction has happened, refresh the snapshot on every membership
 		// change instead of waiting for another SnapshotEntries writes.
-		if n.applied-n.snapshotIndex >= n.cfg.SnapshotEntries || (n.snapshotIndex > 0 && n.configIndex > n.snapshotIndex) {
+		firstSnapshot := n.cfg.SnapshotOnBootstrap && n.snapshotIndex == 0 && n.configIndex > 0
+		if firstSnapshot || n.applied-n.snapshotIndex >= n.cfg.SnapshotEntries || (n.snapshotIndex > 0 && n.configIndex > n.snapshotIndex) {
 			started := time.Now()
 			data, err := n.makeSnapshot()
 			n.observe(StageCheckpoint, started)

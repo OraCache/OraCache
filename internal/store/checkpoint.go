@@ -61,18 +61,18 @@ func (s *Store) Restore(data []byte) error {
 	entries := make(map[string]*entry, len(c.Keys))
 	lru := list.New()
 	var used int64
-	for _, k := range c.Keys {
+	for i, k := range c.Keys {
 		if k.Key == "" || entries[k.Key] != nil {
 			return fmt.Errorf("store: checkpoint has an empty or duplicate key")
 		}
 		if n := len(k.Versions); n == 0 || n > s.cfg.MaxVersions {
-			return fmt.Errorf("store: checkpoint key %q has %d versions", k.Key, n)
+			return fmt.Errorf("store: checkpoint entry %d has %d versions", i+1, n)
 		}
 		e := &entry{key: k.Key}
 		var prev uint64
 		for _, v := range k.Versions {
 			if v.Rev <= prev || v.Rev > c.Seq || len(v.Data) > s.cfg.MaxValueBytes {
-				return fmt.Errorf("store: checkpoint key %q has an invalid version", k.Key)
+				return fmt.Errorf("store: checkpoint entry %d has an invalid version", i+1)
 			}
 			prev = v.Rev
 			e.versions = append(e.versions, Version{Rev: v.Rev, Data: clone(v.Data)})
