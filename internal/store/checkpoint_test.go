@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"testing"
+
+	"github.com/OraCache/oracache/internal/partition"
 )
 
 func TestCheckpointRestorePreservesEverything(t *testing.T) {
@@ -74,5 +76,62 @@ func TestRestoreRejectsBadCheckpointsAndKeepsState(t *testing.T) {
 	after, _ := s.Checkpoint()
 	if !bytes.Equal(good, after) {
 		t.Fatal("failed restore modified the store")
+	}
+}
+
+func TestWriteCheckpointRoundTripsThroughRestore(t *testing.T) {
+	src := newStore(t, Config{})
+	put(t, src, "a", "one", nil)
+	put(t, src, "b", "two", nil)
+	put(t, src, "a", "three", nil)
+	var data bytes.Buffer
+
+	if err := src.WriteCheckpoint(&data); err != nil {
+		t.Fatal(err)
+	}
+
+	dst := newStore(t, Config{})
+	if err := dst.Restore(data.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	want, err := src.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := dst.Checkpoint()
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("checkpoint round trip failed: %v", err)
+	}
+}
+
+func TestRestorePartitionRejectsForeignKeysWithoutChangingState(t *testing.T) {
+	const key = "some-key"
+	const partitionCount = 2
+	otherPartition := (partition.Of(key, partitionCount) + 1) % partitionCount
+	src := newStore(t, Config{})
+	put(t, src, key, "seed", nil)
+	data, err := src.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := newStore(t, Config{})
+	put(t, dst, "preserved", "data", nil)
+
+	err = dst.RestorePartition(data, otherPartition, partitionCount, 1)
+
+	if err == nil || dst.Peek("preserved", 0).Status != GetHit || dst.Peek(key, 0).Status != GetMiss {
+		t.Fatalf("restore accepted a foreign key or changed existing data: %v", err)
+	}
+}
+
+func TestRestorePartitionRejectsRowCountMismatch(t *testing.T) {
+	dst := newStore(t, Config{})
+	empty, err := dst.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := dst.RestorePartition(empty, 0, 1, 1); err == nil {
+		t.Fatal("restore accepted empty data for a nonempty partition")
 	}
 }

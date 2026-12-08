@@ -8,8 +8,8 @@
 с полями `key` и `data` в Base64.
 
 ```sh
-./bin/oracache-warmup -mode=batch-put -file=dump.ndjson -gateway=127.0.0.1:38080
-./bin/oracache-warmup -mode=snapshot -file=dump.ndjson -snapshot=seed.snapshot
+./bin/oracache-warmup -mode=batch-put -file=dump.ndjson -gateway=127.0.0.1:38080 -partitions=128
+./bin/oracache-warmup -mode=snapshot -file=dump.ndjson -output-dir=./warmup-bundle
 ```
 
 Формат файла, восстановление, ограничения и методика измерений описаны

@@ -40,18 +40,28 @@ type batch struct {
 // batch only inserts missing keys and verifies conflicts by revision and value.
 func Batch(ctx context.Context, in io.Reader, client BatchClient, opts BatchOptions) (Stats, error) {
 	var stats Stats
+	err := scanBatches(ctx, in, opts, func(b *batch) error { return b.send(ctx, client, &stats) })
+	return stats, err
+}
+
+func scanBatches(ctx context.Context, in io.Reader, opts BatchOptions, send func(*batch) error) error {
 	if opts.Partitions == 0 || opts.Partitions > partition.DefaultCount || opts.Rows < 1 || opts.Rows > 1000 {
-		return stats, fmt.Errorf("want 1..%d partitions and 1..1000 rows per batch", partition.DefaultCount)
+		return fmt.Errorf("want 1..%d partitions and 1..1000 rows per batch", partition.DefaultCount)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	batches := make([]batch, opts.Partitions)
+	sent := false
 	flush := func(b *batch) error {
 		if len(b.items) == 0 {
 			return nil
 		}
-		if err := b.send(ctx, client, &stats); err != nil {
+		if err := send(b); err != nil {
 			return err
 		}
 		*b = batch{}
+		sent = true
 		return nil
 	}
 	err := scan(in, store.DefaultMaxValueBytes, func(line int64, row record) error {
@@ -71,17 +81,17 @@ func Batch(ctx context.Context, in io.Reader, client BatchClient, opts BatchOpti
 		return nil
 	})
 	if err != nil {
-		return stats, err
+		return err
 	}
 	for i := range batches {
 		if err := flush(&batches[i]); err != nil {
-			return stats, err
+			return err
 		}
 	}
-	if stats.Rows == 0 {
-		return stats, fmt.Errorf("dump contains no records")
+	if !sent {
+		return fmt.Errorf("dump contains no records")
 	}
-	return stats, nil
+	return nil
 }
 
 func (b *batch) send(ctx context.Context, client BatchClient, stats *Stats) error {

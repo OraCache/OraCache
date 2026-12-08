@@ -26,6 +26,14 @@ type record struct {
 }
 
 func scan(in io.Reader, maxValueBytes int, consume func(int64, record) error) error {
+	return scanRaw(in, maxValueBytes, func(line int64, row record, _ []byte) error {
+		return consume(line, row)
+	})
+}
+
+// scanRaw supplies the original, validated JSON line. The buffer belongs to the
+// scanner and is valid only during the callback.
+func scanRaw(in io.Reader, maxValueBytes int, consume func(int64, record, []byte) error) error {
 	scanner := bufio.NewScanner(in)
 	// JSON may encode each key byte as an escape and data as base64.
 	scanner.Buffer(make([]byte, 4096), 6*maxKeyBytes+2*maxValueBytes+1024)
@@ -43,7 +51,7 @@ func scan(in io.Reader, maxValueBytes int, consume func(int64, record) error) er
 			len(row.Key) == 0 || len(row.Key) > maxKeyBytes || len(row.Data) > maxValueBytes {
 			return fmt.Errorf("line %d: want a valid key and base64 data within size limits", line)
 		}
-		if err := consume(line, row); err != nil {
+		if err := consume(line, row, raw); err != nil {
 			return err
 		}
 	}

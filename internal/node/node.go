@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -74,32 +75,37 @@ type Config struct {
 	// An operator-pinned Store checkpoint for the sole voter of a new group.
 	BootstrapSnapshot       string
 	BootstrapSnapshotSHA256 string
+	// A local manifest and the pinned generation for partitioned bootstrap.
+	BootstrapManifest   string
+	BootstrapGeneration string
 
 	// Zero values select shardraft defaults.
-	TickInterval     time.Duration
-	ElectionTicks    int
-	RequestTimeout   time.Duration
-	SnapshotEntries  uint64
-	MaxRaftWireBytes int64
+	TickInterval        time.Duration
+	ElectionTicks       int
+	RequestTimeout      time.Duration
+	SnapshotEntries     uint64
+	MaxRaftWireBytes    int64
+	SnapshotSendTimeout time.Duration
 
 	Logger *slog.Logger
 }
 
 // Node is one storage-node module. Create with New, run with Run.
 type Node struct {
-	cfg     Config
-	log     *slog.Logger
-	store   *store.Store
-	inst    *shardraft.Instance
-	grpcLis net.Listener
-	raftLis net.Listener
-	httpSrv *http.Server
-	grpcSrv *grpc.Server
-	agent   *cpagent.Agent
-	cpConn  *grpc.ClientConn
-	httpCli *http.Client
-	once    sync.Once
-	sender  *replication.Sender
+	cfg                     Config
+	log                     *slog.Logger
+	store                   *store.Store
+	inst                    *shardraft.Instance
+	grpcLis                 net.Listener
+	raftLis                 net.Listener
+	httpSrv                 *http.Server
+	grpcSrv                 *grpc.Server
+	agent                   *cpagent.Agent
+	cpConn                  *grpc.ClientConn
+	httpCli                 *http.Client
+	once                    sync.Once
+	sender                  *replication.Sender
+	bootstrapPartitionCount uint32
 }
 
 // New validates the configuration, binds the listeners and builds the store and
@@ -117,11 +123,18 @@ func New(cfg Config) (*Node, error) {
 	if cfg.Replication.TargetRegion != "" && cfg.CPAddr == "" {
 		return nil, errors.New("node: outgoing replication requires Control Plane discovery")
 	}
-	if cfg.BootstrapSnapshot != "" && (cfg.Join || len(cfg.Peers) != 1) {
+	bootstrap := cfg.BootstrapManifest != "" || cfg.BootstrapSnapshot != ""
+	if bootstrap && (cfg.Join || len(cfg.Peers) != 1) {
 		return nil, errors.New("node: bootstrap snapshot requires a new single-voter group")
 	}
 	if (cfg.BootstrapSnapshot == "") != (cfg.BootstrapSnapshotSHA256 == "") {
 		return nil, errors.New("node: bootstrap snapshot and SHA-256 must be set together")
+	}
+	if (cfg.BootstrapManifest == "") != (cfg.BootstrapGeneration == "") || (cfg.BootstrapManifest != "" && cfg.BootstrapSnapshot != "") {
+		return nil, errors.New("node: provide a manifest with its generation, or a standalone snapshot with its SHA-256")
+	}
+	if strings.HasPrefix(cfg.GroupID, warmup.GroupIDPrefix) && !cfg.Join && cfg.BootstrapManifest == "" {
+		return nil, errors.New("node: a warmup Raft group requires the manifest on its first voter")
 	}
 	replState, err := replication.NewState(replication.StateOptions{
 		Region: cfg.Region, ShardID: cfg.ShardID, GroupID: cfg.GroupID,
@@ -155,25 +168,12 @@ func New(cfg Config) (*Node, error) {
 	if n.store, err = store.New(cfg.Store); err != nil {
 		return nil, err
 	}
-	if cfg.BootstrapSnapshot != "" {
-		wireLimit := cfg.MaxRaftWireBytes
-		if wireLimit == 0 {
-			wireLimit = shardraft.DefaultMaxWireBytes
-		}
-		// Leave room for the Raft wire envelope and the initial membership and
-		// replication metadata around the Store checkpoint.
-		data, err := warmup.ReadSnapshot(cfg.BootstrapSnapshot, cfg.BootstrapSnapshotSHA256, wireLimit-warmup.SnapshotEnvelopeReserve)
-		if err != nil {
-			return nil, fmt.Errorf("node: load bootstrap snapshot: %w", err)
-		}
-		if err := n.store.Restore(data); err != nil {
+	if bootstrap {
+		if err := n.restoreBootstrap(); err != nil {
 			return nil, fmt.Errorf("node: restore bootstrap snapshot: %w", err)
 		}
-		if stats := n.store.Stats(); stats.Keys == 0 || stats.Bytes > n.store.Config().MaxBytes {
-			return nil, errors.New("node: bootstrap snapshot must contain data within the Store budget")
-		}
 	}
-	n.httpCli = &http.Client{Timeout: 2 * time.Second}
+	n.httpCli = &http.Client{Timeout: max(2*time.Second, cfg.SnapshotSendTimeout)}
 	transport, err := shardraft.NewHTTPTransport(addrs, n.httpCli)
 	if err != nil {
 		return nil, err
@@ -190,7 +190,8 @@ func New(cfg Config) (*Node, error) {
 		PeerID: cfg.PeerID, Peers: raftPeers, Join: cfg.Join, ReadMode: cfg.ReadMode,
 		TickInterval: cfg.TickInterval, ElectionTicks: cfg.ElectionTicks,
 		RequestTimeout: cfg.RequestTimeout, SnapshotEntries: cfg.SnapshotEntries, MaxWireBytes: cfg.MaxRaftWireBytes,
-		SnapshotOnBootstrap: cfg.BootstrapSnapshot != "",
+		SnapshotOnBootstrap: bootstrap,
+		SnapshotSendTimeout: cfg.SnapshotSendTimeout,
 		Observer:            raftMetrics,
 		Logger:              &raft.DefaultLogger{Logger: log.New(io.Discard, "", 0)},
 	}, sm, transport)
@@ -263,6 +264,12 @@ func New(cfg Config) (*Node, error) {
 			return nil, err
 		}
 	}
+	if cfg.BootstrapManifest != "" {
+		if err := n.claimBootstrap(); err != nil {
+			n.shutdown()
+			return nil, fmt.Errorf("node: claim cold bootstrap: %w", err)
+		}
+	}
 	return n, nil
 }
 
@@ -322,13 +329,18 @@ func (n *Node) requireMasterForWrites(ctx context.Context, req any, info *grpc.U
 // PartitionStatuses implements cpagent.StatusProvider with the actual status.
 func (n *Node) PartitionStatuses(context.Context) ([]*controlplanev1.PartitionStatus, error) {
 	s, m := n.inst.HeartbeatState()
+	ready := s.Ready && s.Running
+	if n.agent != nil {
+		config := n.agent.Config()
+		ready = ready && config != nil && (n.bootstrapPartitionCount == 0 || n.bootstrapPartitionCount == config.PartitionCount)
+	}
 	ps := &controlplanev1.PartitionStatus{
 		PartitionId:  s.ShardID,
 		Role:         protoRole(s.Role),
 		Term:         s.Term,
 		CommitIndex:  s.CommitIndex,
 		AppliedIndex: s.AppliedIndex,
-		Ready:        s.Ready && s.Running && (n.agent == nil || n.agent.Config() != nil),
+		Ready:        ready,
 	}
 	if s.LeaderID != 0 {
 		for _, member := range m.Members {

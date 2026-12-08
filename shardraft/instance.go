@@ -329,7 +329,11 @@ func (n *Instance) sendLoop(ctx context.Context, peer uint64, queue <-chan outgo
 		case <-ctx.Done():
 			return
 		case m := <-queue:
-			attempt, cancel := context.WithTimeout(ctx, n.cfg.SendTimeout)
+			timeout := n.cfg.SendTimeout
+			if m.snapshot {
+				timeout = n.cfg.SnapshotSendTimeout
+			}
+			attempt, cancel := context.WithTimeout(ctx, timeout)
 			err := n.transport.Send(attempt, n.cfg.GroupID, peer, m.data)
 			cancel()
 			if err != nil && ctx.Err() == nil && n.cfg.Observer != nil {

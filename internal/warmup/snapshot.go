@@ -18,6 +18,27 @@ const SnapshotEnvelopeReserve = 2 << 20
 // Snapshot builds the Store checkpoint for a fresh group. Any duplicate input
 // key or eviction aborts the build so the snapshot contains the entire dump.
 func Snapshot(ctx context.Context, in io.Reader, cfg store.Config) ([]byte, Stats, error) {
+	dst, stats, err := snapshotStore(ctx, in, cfg)
+	if err != nil {
+		return nil, stats, err
+	}
+	if stats.Rows == 0 {
+		return nil, stats, fmt.Errorf("dump contains no records")
+	}
+	data, err := dst.Checkpoint()
+	if err != nil {
+		return nil, stats, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, stats, err
+	}
+	if int64(len(data)) > shardraft.DefaultMaxWireBytes-SnapshotEnvelopeReserve {
+		return nil, stats, fmt.Errorf("snapshot exceeds the default Raft wire limit")
+	}
+	return data, stats, nil
+}
+
+func snapshotStore(ctx context.Context, in io.Reader, cfg store.Config) (*store.Store, Stats, error) {
 	var stats Stats
 	dst, err := store.New(cfg)
 	if err != nil {
@@ -45,20 +66,7 @@ func Snapshot(ctx context.Context, in io.Reader, cfg store.Config) ([]byte, Stat
 	if err != nil {
 		return nil, stats, err
 	}
-	if stats.Rows == 0 {
-		return nil, stats, fmt.Errorf("dump contains no records")
-	}
-	data, err := dst.Checkpoint()
-	if err != nil {
-		return nil, stats, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, stats, err
-	}
-	if int64(len(data)) > shardraft.DefaultMaxWireBytes-SnapshotEnvelopeReserve {
-		return nil, stats, fmt.Errorf("snapshot exceeds the default Raft wire limit")
-	}
-	return data, stats, nil
+	return dst, stats, nil
 }
 
 // ReadSnapshot loads a regular local file within the wire budget and verifies

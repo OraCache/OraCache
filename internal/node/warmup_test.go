@@ -3,6 +3,7 @@ package node_test
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,12 +13,88 @@ import (
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	"github.com/OraCache/oracache/internal/node"
+	"github.com/OraCache/oracache/internal/partition"
 	"github.com/OraCache/oracache/internal/store"
 	"github.com/OraCache/oracache/internal/warmup"
 	"github.com/OraCache/oracache/shardraft"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
+
+func TestBundleSeedRejectsWrongPartitionEvenWithMatchingSHA256(t *testing.T) {
+	keys := [2]string{}
+	for i := 0; keys[0] == "" || keys[1] == ""; i++ {
+		key := fmt.Sprintf("seed-%d", i)
+		keys[partition.Of(key, 2)] = key
+	}
+	dump := fmt.Sprintf("{\"key\":%q,\"data\":\"eA==\"}\n{\"key\":%q,\"data\":\"eQ==\"}\n", keys[0], keys[1])
+	dir := filepath.Join(t.TempDir(), "bundle")
+	manifest, _, err := warmup.BuildBundle(t.Context(), strings.NewReader(dump), dir, 2, store.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong := manifest.Partitions[0]
+	data, err := os.ReadFile(filepath.Join(dir, wrong.File))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := &manifest.Partitions[1]
+	entry.Size, entry.SHA256 = wrong.Size, wrong.SHA256
+	if err := os.WriteFile(filepath.Join(dir, entry.File), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	manifest.Generation = ""
+	canonical, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest.Generation = fmt.Sprintf("%x", sha256.Sum256(canonical))
+	metadata, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, warmup.ManifestFilename)
+	if err := os.WriteFile(path, metadata, 0600); err != nil {
+		t.Fatal(err)
+	}
+	grpcLis, raftLis := storageListen(t), storageListen(t)
+	peer := node.Peer{ID: 1, NodeID: "seed", ClientAddr: grpcLis.Addr().String(), RaftURL: "http://" + raftLis.Addr().String() + "/raft"}
+	cfg := node.Config{
+		Region: "a", ShardID: 1, GroupID: warmup.GroupID(manifest.Generation, "a", 1),
+		NodeID: peer.NodeID, PeerID: peer.ID, Peers: []node.Peer{peer}, GRPCListener: grpcLis, RaftListener: raftLis,
+		BootstrapManifest: path, BootstrapGeneration: manifest.Generation,
+	}
+	if _, err := node.New(cfg); err == nil {
+		t.Fatalf("bootstrap must reject a checkpoint with keys in the wrong partition, got %v", err)
+	}
+}
+
+func TestBundleSeedCanOnlyStartOnceOnItsVolume(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "bundle")
+	manifest, _, err := warmup.BuildBundle(t.Context(), strings.NewReader("{\"key\":\"seed\",\"data\":\"eA==\"}\n"), dir, 1, store.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := node.Peer{ID: 1, NodeID: "seed", ClientAddr: "127.0.0.1:28091", RaftURL: "http://127.0.0.1:28191/raft"}
+	cfg := node.Config{
+		Region: "a", GroupID: warmup.GroupID(manifest.Generation, "a", 0), NodeID: peer.NodeID, PeerID: 1, Peers: []node.Peer{peer},
+		GRPCAddr: "127.0.0.1:0", RaftAddr: "127.0.0.1:0", BootstrapManifest: filepath.Join(dir, warmup.ManifestFilename), BootstrapGeneration: manifest.Generation,
+	}
+	first, err := node.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Close()
+	if second, err := node.New(cfg); err == nil {
+		second.Close()
+		t.Fatal("an already claimed group accepted the initial snapshot a second time")
+	}
+	cfg.BootstrapManifest, cfg.BootstrapGeneration = "", ""
+	if second, err := node.New(cfg); err == nil {
+		second.Close()
+		t.Fatal("a group ID reserved for a manifest accepted a fresh empty Store")
+	}
+}
 
 func TestFreshSnapshotSeedTransfersDataToAnEmptyLearner(t *testing.T) {
 	checkpoint, _, err := warmup.Snapshot(t.Context(), strings.NewReader("{\"key\":\"seeded\",\"data\":\"eA==\"}\n"), store.Config{})
