@@ -1,0 +1,319 @@
+package shardraft
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"time"
+
+	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// SnapshotImage is an immutable image of a state machine at one applied index.
+// WriteImage may be called any number of times, also concurrently, and must
+// produce exactly Size bytes without touching live state.
+type SnapshotImage interface {
+	Size() (int64, error)
+	WriteImage(ctx context.Context, w io.Writer) error
+}
+
+// imageStateMachine is the optional streaming checkpoint of a StateMachine.
+// CaptureImage runs on the owner between applies. ReadImage runs off the owner
+// and must not touch live state; RestoreImage installs a read image atomically
+// on the owner. A machine without these methods keeps the Checkpoint path.
+type imageStateMachine interface {
+	CaptureImage() SnapshotImage
+	ReadImage(ctx context.Context, r io.Reader, size int64) (SnapshotImage, error)
+	RestoreImage(SnapshotImage) error
+}
+
+// SnapshotTransport streams a snapshot image next to its metadata-only
+// raftpb.MsgSnap. The receiving side calls Instance.ReceiveSnapshot with a body
+// of u32 big-endian message length, the message and the image, exactly length
+// bytes in total. A Transport without it receives a self-contained MsgSnap.
+type SnapshotTransport interface {
+	Transport
+	SendSnapshot(ctx context.Context, group string, to uint64, message []byte, image SnapshotImage) error
+}
+
+// imageRef is the placeholder in snapshot metadata. The bytes are not in Data.
+type imageRef struct{ ID string }
+
+// publishedImage is the immutable source for the snapshot held in Storage.
+type publishedImage struct {
+	id    string
+	index uint64
+	term  uint64
+	conf  raftpb.ConfState
+	image SnapshotImage
+}
+
+// stagedSnapshot is a fully validated, detached incoming image together with
+// the metadata-only message that Raft must accept before it is installed.
+type stagedSnapshot struct {
+	msg   raftpb.Message
+	id    string
+	image SnapshotImage
+}
+
+func transferID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+func validTransferID(id string) bool {
+	b, err := hex.DecodeString(id)
+	return err == nil && len(b) == 16
+}
+
+func frameSnapshotMeta(meta snapshotMetadata, limit int) ([]byte, error) {
+	header, err := json.Marshal(meta)
+	if err != nil {
+		return nil, err
+	}
+	if uint64(len(header)) > uint64(^uint32(0)) || len(header) > limit-4 {
+		return nil, fmt.Errorf("checkpoint metadata exceeds transport limit")
+	}
+	data := make([]byte, 4, 4+len(header))
+	binary.BigEndian.PutUint32(data, uint32(len(header)))
+	return append(data, header...), nil
+}
+
+// parseSnapshot splits Snapshot.Data into the replicated registry and the
+// state machine payload that follows it.
+func parseSnapshot(data []byte) (snapshotMetadata, []byte, error) {
+	var meta snapshotMetadata
+	if len(data) < 4 {
+		return meta, nil, fmt.Errorf("missing snapshot metadata")
+	}
+	size := uint64(binary.BigEndian.Uint32(data))
+	if size > uint64(len(data)-4) {
+		return meta, nil, fmt.Errorf("invalid snapshot metadata length")
+	}
+	if err := json.Unmarshal(data[4:4+size], &meta); err != nil {
+		return meta, nil, err
+	}
+	if meta.Version != 1 || meta.Peers == nil || meta.Removed == nil || meta.Operations == nil {
+		return meta, nil, fmt.Errorf("invalid snapshot metadata")
+	}
+	if meta.Image != nil && !validTransferID(meta.Image.ID) {
+		return meta, nil, fmt.Errorf("invalid snapshot image placeholder")
+	}
+	return meta, data[4+size:], nil
+}
+
+// snapshotImageID reports whether Snapshot.Data is a placeholder for an image.
+func snapshotImageID(data []byte) (string, bool) {
+	meta, _, err := parseSnapshot(data)
+	if err != nil || meta.Image == nil {
+		return "", false
+	}
+	return meta.Image.ID, true
+}
+
+func sameSnapshot(a, b raftpb.SnapshotMetadata) bool {
+	ca, _ := a.ConfState.Marshal()
+	cb, _ := b.ConfState.Marshal()
+	return a.Index == b.Index && a.Term == b.Term && bytes.Equal(ca, cb)
+}
+
+// snapshotTimeout bounds one transfer, in either direction.
+func (n *Instance) snapshotTimeout() time.Duration { return 60 * n.cfg.SendTimeout }
+
+// publishImage captures the state at the applied index and publishes it on the
+// owner. The image is itself the reusable immutable source, so compaction
+// through the index is safe as soon as the snapshot is registered.
+func (n *Instance) publishImage(machine imageStateMachine) error {
+	start := time.Now()
+	conf := n.confClone()
+	meta := n.registry()
+	index := n.applied
+	image := machine.CaptureImage()
+	capture := time.Since(start)
+	id, err := transferID()
+	if err != nil {
+		return err
+	}
+	meta.Image = &imageRef{ID: id}
+	data, err := frameSnapshotMeta(meta, int(min(n.cfg.MaxWireBytes-wireOverhead, int64(^uint(0)>>1))))
+	if err != nil {
+		return fmt.Errorf("checkpoint at index %d: %w", index, err)
+	}
+	snap, err := n.storage.CreateSnapshot(index, &conf, data)
+	if err != nil {
+		return err
+	}
+	if err := n.storage.Compact(index); err != nil {
+		return err
+	}
+	n.image = &publishedImage{id: id, index: index, term: snap.Metadata.Term, conf: conf, image: image}
+	n.snapshotIndex = index
+	n.lastCheckpoint = CheckpointStats{Index: index, StartUnixNano: start.UnixNano(), EndUnixNano: time.Now().UnixNano(), CaptureNanos: capture.Nanoseconds()}
+	n.observe(StageCheckpoint, start)
+	return nil
+}
+
+// imageFor returns the local source for a metadata-only MsgSnap, bound to its
+// exact index, term, configuration and image identity.
+func (n *Instance) imageFor(m raftpb.Message) *publishedImage {
+	id, _ := snapshotImageID(m.Snapshot.Data)
+	p := n.image
+	if p == nil || p.id != id || !sameSnapshot(m.Snapshot.Metadata, raftpb.SnapshotMetadata{ConfState: p.conf, Index: p.index, Term: p.term}) {
+		return nil
+	}
+	return p
+}
+
+// inlineSnapshot builds the self-contained message for a Transport that cannot
+// stream. This is the only place an image is copied into one buffer.
+func (n *Instance) inlineSnapshot(ctx context.Context, m outgoing) ([]byte, error) {
+	meta, _, err := parseSnapshot(m.message.Snapshot.Data)
+	if err != nil {
+		return nil, err
+	}
+	meta.Image = nil
+	size, err := m.image.Size()
+	if err != nil {
+		return nil, err
+	}
+	limit := n.cfg.MaxWireBytes - wireOverhead
+	if size > limit {
+		return nil, fmt.Errorf("checkpoint exceeds transport limit")
+	}
+	header, err := frameSnapshotMeta(meta, int(limit))
+	if err != nil {
+		return nil, err
+	}
+	buf := bytes.NewBuffer(make([]byte, 0, int64(len(header))+size))
+	buf.Write(header)
+	if err := m.image.WriteImage(ctx, buf); err != nil {
+		return nil, err
+	}
+	msg := m.message
+	msg.Snapshot.Data = buf.Bytes()
+	return msg.Marshal()
+}
+
+// snapshotBody frames a metadata-only message and an image as a stream. The
+// writer goroutine ends when the reader is closed or ctx is cancelled.
+func snapshotBody(ctx context.Context, message []byte, image SnapshotImage) (io.ReadCloser, int64, error) {
+	size, err := image.Size()
+	if err != nil {
+		return nil, 0, err
+	}
+	pr, pw := io.Pipe()
+	go func() {
+		var l [4]byte
+		binary.BigEndian.PutUint32(l[:], uint32(len(message)))
+		err := func() error {
+			if _, err := pw.Write(l[:]); err != nil {
+				return err
+			}
+			if _, err := pw.Write(message); err != nil {
+				return err
+			}
+			return image.WriteImage(ctx, pw)
+		}()
+		pw.CloseWithError(err)
+	}()
+	return pr, 4 + int64(len(message)) + size, nil
+}
+
+// ReceiveSnapshot is the receiving boundary of SnapshotTransport. It validates
+// the frame, reads the image into detached memory and hands it to the owner
+// together with the message. Nothing changes the live state here: the owner
+// installs the image only if Raft accepts the snapshot. Rejected, truncated,
+// cancelled and timed-out transfers leave no trace. One transfer is accepted at
+// a time.
+func (n *Instance) ReceiveSnapshot(ctx context.Context, group string, body io.Reader, length int64) error {
+	if group != n.cfg.GroupID {
+		return status.Error(codes.InvalidArgument, "wrong Raft group")
+	}
+	machine, ok := n.cache.(imageStateMachine)
+	if !ok {
+		return status.Error(codes.Unimplemented, "state machine does not accept snapshot streams")
+	}
+	if length < 4 || length > n.cfg.MaxWireBytes {
+		return status.Error(codes.InvalidArgument, "snapshot stream length out of range")
+	}
+	if !n.Status().Running {
+		return unavailable("instance is not running")
+	}
+	select {
+	case n.snapshotSlot <- struct{}{}:
+		defer func() { <-n.snapshotSlot }()
+	default:
+		return status.Error(codes.ResourceExhausted, "a snapshot transfer is already in progress")
+	}
+	ctx, cancel := context.WithTimeout(ctx, n.snapshotTimeout())
+	defer cancel()
+	body = io.LimitReader(ctxBody{ctx, body}, length)
+
+	var l [4]byte
+	if _, err := io.ReadFull(body, l[:]); err != nil {
+		return status.Error(codes.InvalidArgument, "truncated snapshot stream")
+	}
+	msgLen := int64(binary.BigEndian.Uint32(l[:]))
+	if msgLen == 0 || msgLen > wireOverhead || msgLen > length-4 {
+		return status.Error(codes.InvalidArgument, "invalid snapshot message length")
+	}
+	data := make([]byte, msgLen)
+	if _, err := io.ReadFull(body, data); err != nil {
+		return status.Error(codes.InvalidArgument, "truncated snapshot message")
+	}
+	var m raftpb.Message
+	if err := m.Unmarshal(data); err != nil {
+		return status.Error(codes.InvalidArgument, "invalid Raft message")
+	}
+	if !n.known.Load().(map[uint64]bool)[m.From] || m.From == n.cfg.PeerID || m.To != n.cfg.PeerID || m.Type != raftpb.MsgSnap {
+		return status.Error(codes.InvalidArgument, "invalid Raft message source, target or type")
+	}
+	meta, payload, err := parseSnapshot(m.Snapshot.Data)
+	md := m.Snapshot.Metadata
+	if err != nil || meta.Image == nil || len(payload) != 0 || md.Index == 0 || md.Term == 0 {
+		return status.Error(codes.InvalidArgument, "snapshot message is not an image placeholder")
+	}
+	size := length - 4 - msgLen
+	if size <= 0 {
+		return status.Error(codes.InvalidArgument, "snapshot stream has no image")
+	}
+	image, err := machine.ReadImage(ctx, body, size)
+	if err != nil {
+		if ctx.Err() != nil {
+			return status.FromContextError(ctx.Err()).Err()
+		}
+		return status.Error(codes.InvalidArgument, "invalid snapshot image: "+err.Error())
+	}
+	select {
+	case n.snapshots <- stagedSnapshot{msg: m, id: meta.Image.ID, image: image}:
+		return nil
+	case <-ctx.Done():
+		return status.FromContextError(ctx.Err()).Err()
+	case <-n.stop:
+		return unavailable("instance stopping")
+	case <-n.done:
+		return unavailable("instance stopped")
+	}
+}
+
+type ctxBody struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxBody) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}

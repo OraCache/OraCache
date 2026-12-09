@@ -2,7 +2,6 @@ package store
 
 import (
 	"bytes"
-	"container/list"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -31,23 +30,38 @@ type checkpointVersion struct {
 	Data []byte `json:"data"`
 }
 
-// CaptureCheckpoint freezes LRU order and the retained version lists. Store
-// owns each payload and never mutates its bytes. Sealing slice capacity forces
-// the next Put to allocate; Delete and eviction already detach truncated lists.
-func (s *Store) CaptureCheckpoint() func(context.Context, io.Writer) error {
+type frozenKey struct {
+	key      string
+	versions []stored
+}
+
+type frozen struct {
+	cfg  Config
+	seq  uint64
+	used int64
+	keys []frozenKey
+}
+
+// freeze records LRU order and the retained version lists. Records are
+// immutable and arena segments are kept alive by the refs. Sealing slice
+// capacity forces the next Put to allocate; Delete, eviction and reclamation
+// already replace lists instead of editing them.
+func (s *Store) freeze() frozen {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	type frozenKey struct {
-		key      string
-		versions []Version
-	}
-	keys := make([]frozenKey, 0, len(s.entries))
-	cfg, seq, used := s.cfg, s.seq, s.used
+	f := frozen{cfg: s.cfg, seq: s.seq, used: s.used, keys: make([]frozenKey, 0, len(s.entries))}
 	for el := s.lru.Front(); el != nil; el = el.Next() {
 		e := el.Value.(*entry)
 		e.versions = e.versions[:len(e.versions):len(e.versions)]
-		keys = append(keys, frozenKey{e.key, e.versions})
+		f.keys = append(f.keys, frozenKey{e.key, e.versions})
 	}
+	return f
+}
+
+// CaptureCheckpoint is the JSON (format 1) encoder over a frozen view.
+func (s *Store) CaptureCheckpoint() func(context.Context, io.Writer) error {
+	f := s.freeze()
+	cfg, seq, used, keys := f.cfg, f.seq, f.used, f.keys
 	return func(ctx context.Context, w io.Writer) error {
 		// Reserve from the live accounted size, including base64 expansion.
 		// Escaped keys and revision metadata can make the exact size differ.
@@ -71,7 +85,7 @@ func (s *Store) CaptureCheckpoint() func(context.Context, io.Writer) error {
 			}
 			versions = versions[:0]
 			for _, v := range k.versions {
-				versions = append(versions, checkpointVersion{Rev: v.Rev, Data: v.Data})
+				versions = append(versions, checkpointVersion{Rev: v.Rev, Data: v.ref.data()})
 			}
 			data, err := json.Marshal(checkpointKey{Key: k.key, Versions: versions})
 			if err != nil {
@@ -111,11 +125,9 @@ func (s *Store) Restore(data []byte) error {
 	if c.Config != s.cfg {
 		return fmt.Errorf("store: checkpoint config %+v differs from store config %+v", c.Config, s.cfg)
 	}
-	entries := make(map[string]*entry, len(c.Keys))
-	lru := list.New()
-	var used int64
+	st := newState(s.cfg)
 	for _, k := range c.Keys {
-		if k.Key == "" || entries[k.Key] != nil {
+		if k.Key == "" || st.entries[k.Key] != nil {
 			return fmt.Errorf("store: checkpoint has an empty or duplicate key")
 		}
 		if n := len(k.Versions); n == 0 || n > s.cfg.MaxVersions {
@@ -124,23 +136,23 @@ func (s *Store) Restore(data []byte) error {
 		e := &entry{key: k.Key}
 		var prev uint64
 		for _, v := range k.Versions {
-			if v.Rev <= prev || v.Rev > c.Seq || len(v.Data) > s.cfg.MaxValueBytes {
+			if v.Rev <= prev || v.Rev > c.Seq || len(v.Data) > s.cfg.MaxValueBytes || int64(len(k.Key))+int64(len(v.Data))+recordHeader > maxRecord {
 				return fmt.Errorf("store: checkpoint key %q has an invalid version", k.Key)
 			}
 			prev = v.Rev
-			e.versions = append(e.versions, Version{Rev: v.Rev, Data: clone(v.Data)})
+			e.versions = append(e.versions, stored{Rev: v.Rev, ref: st.arena.add(k.Key, v.Rev, v.Data)})
 		}
 		e.size = e.computeSize()
-		used += e.size
-		e.elem = lru.PushBack(e)
-		entries[k.Key] = e
+		st.used += e.size
+		e.elem = st.lru.PushBack(e)
+		st.entries[k.Key] = e
 	}
-	if used > s.cfg.MaxBytes && !(len(entries) == 1 && len(c.Keys[0].Versions) == 1) {
-		return fmt.Errorf("store: checkpoint uses %d bytes, over the %d limit", used, s.cfg.MaxBytes)
+	if st.used > s.cfg.MaxBytes && !(len(st.entries) == 1 && len(c.Keys[0].Versions) == 1) {
+		return fmt.Errorf("store: checkpoint uses %d bytes, over the %d limit", st.used, s.cfg.MaxBytes)
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.seq, s.entries, s.lru, s.used = c.Seq, entries, lru, used
+	s.seq, s.state = c.Seq, st
 	return nil
 }

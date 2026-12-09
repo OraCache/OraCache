@@ -79,7 +79,7 @@ type Stats struct {
 
 type entry struct {
 	key      string
-	versions []Version
+	versions []stored
 	size     int64
 	elem     *list.Element
 }
@@ -89,18 +89,28 @@ func (e *entry) latest() uint64 { return e.versions[len(e.versions)-1].Rev }
 func (e *entry) computeSize() int64 {
 	size := int64(keyOverhead + len(e.key))
 	for _, v := range e.versions {
-		size += int64(versionOverhead + len(v.Data))
+		size += int64(versionOverhead + v.dataLen())
 	}
 	return size
 }
 
-type Store struct {
-	mu      sync.Mutex
-	cfg     Config
-	seq     uint64
+// state is everything a restore replaces. It can be built detached from a Store.
+type state struct {
 	entries map[string]*entry
 	lru     *list.List
 	used    int64
+	arena   arena
+}
+
+func newState(cfg Config) state {
+	return state{entries: make(map[string]*entry), lru: list.New(), arena: newArena(segmentSizeFor(cfg))}
+}
+
+type Store struct {
+	mu  sync.Mutex
+	cfg Config
+	seq uint64
+	state
 }
 
 func New(cfg Config) (*Store, error) {
@@ -114,11 +124,7 @@ func New(cfg Config) (*Store, error) {
 
 		return nil, fmt.Errorf("store: MaxBytes %d is too small for a %d-byte value", cfg.MaxBytes, cfg.MaxValueBytes)
 	}
-	return &Store{
-		cfg:     cfg,
-		entries: make(map[string]*entry),
-		lru:     list.New(),
-	}, nil
+	return &Store{cfg: cfg, state: newState(cfg)}, nil
 }
 
 func (s *Store) Config() Config { return s.cfg }
@@ -152,14 +158,14 @@ func (s *Store) lookup(key string, rev uint64, touch bool) GetResult {
 	}
 	for _, v := range e.versions {
 		if v.Rev == rev {
-			return GetResult{Status: GetHit, Version: Version{Rev: v.Rev, Data: clone(v.Data)}, LatestRev: latest}
+			return GetResult{Status: GetHit, Version: Version{Rev: v.Rev, Data: clone(v.ref.data())}, LatestRev: latest}
 		}
 	}
 	return GetResult{Status: GetVersionNotFound, LatestRev: latest}
 }
 
 func (s *Store) Put(key string, data []byte, expectedRev *uint64) (PutResult, error) {
-	if len(data) > s.cfg.MaxValueBytes {
+	if len(data) > s.cfg.MaxValueBytes || int64(len(key))+int64(len(data))+recordHeader > maxRecord {
 		return PutResult{Status: PutTooLarge}, nil
 	}
 
@@ -187,13 +193,21 @@ func (s *Store) Put(key string, data []byte, expectedRev *uint64) (PutResult, er
 	} else {
 		s.lru.MoveToFront(e.elem)
 	}
-	e.versions = append(e.versions, Version{Rev: rev, Data: clone(data)})
+	e.versions = append(e.versions, stored{Rev: rev, ref: s.arena.add(key, rev, data)})
 	if extra := len(e.versions) - s.cfg.MaxVersions; extra > 0 {
-		e.versions = append([]Version(nil), e.versions[extra:]...)
+		s.dropVersions(e.versions[:extra])
+		e.versions = append([]stored(nil), e.versions[extra:]...)
 	}
 	s.resize(e)
 	s.evict(e)
+	s.reclaim()
 	return PutResult{Status: PutOK, Rev: rev}, nil
+}
+
+func (s *Store) dropVersions(vs []stored) {
+	for _, v := range vs {
+		s.arena.drop(v.ref)
+	}
 }
 
 func (s *Store) Delete(key string, rev uint64) bool {
@@ -206,16 +220,19 @@ func (s *Store) Delete(key string, rev uint64) bool {
 	}
 	if rev == 0 {
 		s.remove(e)
+		s.reclaim()
 		return true
 	}
 	for i, v := range e.versions {
 		if v.Rev == rev {
+			s.arena.drop(v.ref)
 			e.versions = append(e.versions[:i:i], e.versions[i+1:]...)
 			if len(e.versions) == 0 {
 				s.remove(e)
 			} else {
 				s.resize(e)
 			}
+			s.reclaim()
 			return true
 		}
 	}
@@ -235,6 +252,7 @@ func (s *Store) resize(e *entry) {
 }
 
 func (s *Store) remove(e *entry) {
+	s.dropVersions(e.versions)
 	s.used -= e.size
 	s.lru.Remove(e.elem)
 	delete(s.entries, e.key)
@@ -250,7 +268,8 @@ func (s *Store) evict(keep *entry) {
 		if len(keep.versions) == 1 {
 			return
 		}
-		keep.versions = append([]Version(nil), keep.versions[1:]...)
+		s.arena.drop(keep.versions[0].ref)
+		keep.versions = append([]stored(nil), keep.versions[1:]...)
 		s.resize(keep)
 	}
 }

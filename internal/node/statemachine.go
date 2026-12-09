@@ -30,16 +30,19 @@ import (
 // reused, but not dense per key. expected_rev follows the protobuf contract
 // (0 means "key must not exist").
 type StateMachine struct {
-	s             *store.Store
-	replication   *replication.State
-	outboxPending atomic.Int64
+	s           *store.Store
+	replication *replication.State
+	// replConfigured is fixed at construction, so transport goroutines can read
+	// it while the owner replaces replication on restore.
+	replConfigured bool
+	outboxPending  atomic.Int64
 }
 
 var _ shardraft.StateMachine = (*StateMachine)(nil)
 
 // NewStateMachine wraps s. The store must be private to the Raft instance.
 func NewStateMachine(s *store.Store, replication *replication.State) *StateMachine {
-	return &StateMachine{s: s, replication: replication}
+	return &StateMachine{s: s, replication: replication, replConfigured: replication.Configured()}
 }
 
 func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOption) (*pb.GetResponse, error) {
@@ -150,6 +153,9 @@ func (m *StateMachine) Checkpoint() ([]byte, error) {
 }
 
 func (m *StateMachine) Restore(data []byte) error {
+	if bytes.HasPrefix(data, []byte(stateImageMagic)) {
+		return m.restoreInline(data)
+	}
 	if !m.replication.Configured() {
 		return m.s.Restore(data)
 	}

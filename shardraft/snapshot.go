@@ -2,8 +2,6 @@ package shardraft
 
 import (
 	"context"
-	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
@@ -21,6 +19,22 @@ type snapshotMetadata struct {
 	Peers      map[uint64]Peer
 	Removed    map[uint64]bool
 	Operations map[string]membershipRecord
+	// Image replaces the state machine payload that follows the metadata.
+	Image *imageRef `json:",omitempty"`
+}
+
+func (n *Instance) confClone() raftpb.ConfState {
+	conf := n.conf
+	conf.Voters = slices.Clone(n.conf.Voters)
+	conf.VotersOutgoing = slices.Clone(n.conf.VotersOutgoing)
+	conf.Learners = slices.Clone(n.conf.Learners)
+	conf.LearnersNext = slices.Clone(n.conf.LearnersNext)
+	return conf
+}
+
+// registry copies the committed membership state a snapshot must carry.
+func (n *Instance) registry() snapshotMetadata {
+	return snapshotMetadata{Version: 1, Index: n.configIndex, Peers: maps.Clone(n.peers), Removed: maps.Clone(n.removed), Operations: maps.Clone(n.operations)}
 }
 
 type checkpointResult struct {
@@ -66,16 +80,18 @@ func (w *snapshotBuffer) Write(p []byte) (int, error) {
 func (n *Instance) maybeCheckpoint() error {
 	// A new learner rejects a snapshot from before its membership change.
 	due := n.applied-n.snapshotIndex >= n.cfg.SnapshotEntries || (n.snapshotIndex > 0 && n.configIndex > n.snapshotIndex)
-	if !due || n.checkpointDone != nil {
+	if !due {
+		return nil
+	}
+	if machine, ok := n.cache.(imageStateMachine); ok {
+		return n.publishImage(machine)
+	}
+	if n.checkpointDone != nil {
 		return nil
 	}
 
-	result := checkpointResult{index: n.applied, conf: n.conf, start: time.Now()}
-	result.conf.Voters = slices.Clone(n.conf.Voters)
-	result.conf.VotersOutgoing = slices.Clone(n.conf.VotersOutgoing)
-	result.conf.Learners = slices.Clone(n.conf.Learners)
-	result.conf.LearnersNext = slices.Clone(n.conf.LearnersNext)
-	meta := snapshotMetadata{Version: 1, Index: n.configIndex, Peers: maps.Clone(n.peers), Removed: maps.Clone(n.removed), Operations: maps.Clone(n.operations)}
+	result := checkpointResult{index: n.applied, conf: n.confClone(), start: time.Now()}
+	meta := n.registry()
 
 	var encode func(context.Context, io.Writer) error
 	if machine, ok := n.cache.(checkpointCapturer); ok {
@@ -105,16 +121,11 @@ func (n *Instance) maybeCheckpoint() error {
 }
 
 func encodeSnapshot(ctx context.Context, meta snapshotMetadata, encode func(context.Context, io.Writer) error, limit int) ([]byte, error) {
-	header, err := json.Marshal(meta)
+	header, err := frameSnapshotMeta(meta, limit)
 	if err != nil {
 		return nil, err
 	}
-	if uint64(len(header)) > uint64(^uint32(0)) || len(header) > limit-4 {
-		return nil, fmt.Errorf("checkpoint metadata exceeds transport limit")
-	}
-	w := snapshotBuffer{limit: limit, data: make([]byte, 4, 4+len(header))}
-	binary.BigEndian.PutUint32(w.data, uint32(len(header)))
-	w.data = append(w.data, header...)
+	w := snapshotBuffer{limit: limit, data: header}
 	if err := encode(ctx, &w); err != nil {
 		return nil, err
 	}
@@ -141,23 +152,42 @@ func (n *Instance) finishCheckpoint(r checkpointResult) error {
 	return nil
 }
 
-func (n *Instance) restoreSnapshot(data []byte) error {
-	if len(data) < 4 {
-		return fmt.Errorf("missing snapshot metadata")
-	}
-	size := uint64(binary.BigEndian.Uint32(data))
-	if size > uint64(len(data)-4) {
-		return fmt.Errorf("invalid snapshot metadata length")
-	}
-	var meta snapshotMetadata
-	if err := json.Unmarshal(data[4:4+size], &meta); err != nil {
+// restoreSnapshot installs an accepted Ready snapshot. A placeholder installs
+// the detached image staged for exactly this index, term, configuration and
+// identity; anything else fails instead of installing an empty state. Storage
+// then keeps a placeholder for an image this replica can serve itself.
+func (n *Instance) restoreSnapshot(snap *raftpb.Snapshot) error {
+	meta, payload, err := parseSnapshot(snap.Data)
+	if err != nil {
 		return err
 	}
-	if meta.Version != 1 || meta.Peers == nil || meta.Removed == nil || meta.Operations == nil {
-		return fmt.Errorf("invalid snapshot metadata")
-	}
-	if err := n.cache.Restore(data[4+size:]); err != nil {
-		return err
+	machine, isImage := n.cache.(imageStateMachine)
+	switch {
+	case meta.Image == nil:
+		n.image = nil
+		if err := n.cache.Restore(payload); err != nil {
+			return err
+		}
+	case !isImage || len(payload) != 0 || n.staged == nil || n.staged.id != meta.Image.ID || !sameSnapshot(n.staged.msg.Snapshot.Metadata, snap.Metadata):
+		return fmt.Errorf("accepted snapshot has no matching detached image")
+	default:
+		n.image = nil
+		staged := n.staged
+		n.staged = nil
+		if err := machine.RestoreImage(staged.image); err != nil {
+			return err
+		}
+		id, err := transferID()
+		if err != nil {
+			return err
+		}
+		meta.Image = &imageRef{ID: id}
+		data, err := frameSnapshotMeta(meta, int(min(n.cfg.MaxWireBytes-wireOverhead, int64(^uint(0)>>1))))
+		if err != nil {
+			return err
+		}
+		snap.Data = data
+		n.image = &publishedImage{id: id, index: snap.Metadata.Index, term: snap.Metadata.Term, conf: snap.Metadata.ConfState, image: machine.CaptureImage()}
 	}
 	// Committed registry replaces seed hints. Existing send queues may remain
 	// idle, but cannot grant membership or accept a removed peer's messages.
