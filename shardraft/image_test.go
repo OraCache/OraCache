@@ -355,6 +355,56 @@ func TestSnapshotDeliveryStreamsOrFallsBackToSelfContainedMessage(t *testing.T) 
 	}
 }
 
+type sizedImage struct{ size int64 }
+
+func (i sizedImage) Size() (int64, error)                        { return i.size, nil }
+func (i sizedImage) WriteImage(context.Context, io.Writer) error { return errors.New("not written") }
+
+type sizedMachine struct {
+	*fakeMachine
+	image SnapshotImage
+}
+
+func (m sizedMachine) CaptureImage() SnapshotImage { return m.image }
+
+// An image whose frame could never be accepted by the receiver must not compact
+// the log; a sendable one still does.
+func TestPublishImageRefusesToCompactUnsendableImage(t *testing.T) {
+	const maxWire = wireOverhead + 64<<10
+	for _, c := range []struct {
+		name string
+		size int64
+		ok   bool
+	}{
+		{"fits", 32 << 10, true},
+		{"frame over MaxWireBytes", maxWire, false},
+		{"empty", 0, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			machine := &fakeMachine{StateMachine: AdaptCache(cache.New())}
+			n := Instance{storage: raft.NewMemoryStorage(), cache: sizedMachine{machine, sizedImage{c.size}},
+				peers: map[uint64]Peer{1: {ID: 1, NodeID: "a"}}, removed: map[uint64]bool{}, operations: map[string]membershipRecord{},
+				conf: raftpb.ConfState{Voters: []uint64{1}}, configIndex: 1, applied: 2,
+				cfg: Config{SnapshotEntries: 2, MaxWireBytes: maxWire}}
+			if err := n.storage.Append([]raftpb.Entry{{Index: 1, Term: 1}, {Index: 2, Term: 1}, {Index: 3, Term: 1}}); err != nil {
+				t.Fatal(err)
+			}
+			err := n.maybeCheckpoint()
+			snap, _ := n.storage.Snapshot()
+			first, _ := n.storage.FirstIndex()
+			if c.ok {
+				if err != nil || n.image == nil || snap.Metadata.Index != 2 || first != 3 || n.snapshotIndex != 2 {
+					t.Fatalf("sendable image not published: %v first=%d snap=%d", err, first, snap.Metadata.Index)
+				}
+				return
+			}
+			if err == nil || n.image != nil || n.snapshotIndex != 0 || snap.Metadata.Index != 0 || first != 1 {
+				t.Fatalf("unsendable image changed storage: err=%v first=%d snap=%d", err, first, snap.Metadata.Index)
+			}
+		})
+	}
+}
+
 func eventually(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	for deadline := time.Now().Add(5 * time.Second); !cond(); time.Sleep(5 * time.Millisecond) {

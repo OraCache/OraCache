@@ -149,6 +149,11 @@ func (n *Instance) publishImage(machine imageStateMachine) error {
 	if err != nil {
 		return fmt.Errorf("checkpoint at index %d: %w", index, err)
 	}
+	// Never compact to a source that could not be sent: the receiver bounds the
+	// frame by MaxWireBytes and the message by wireOverhead.
+	if err := n.checkSendable(data, image); err != nil {
+		return fmt.Errorf("checkpoint at index %d: %w", index, err)
+	}
 	snap, err := n.storage.CreateSnapshot(index, &conf, data)
 	if err != nil {
 		return err
@@ -160,6 +165,27 @@ func (n *Instance) publishImage(machine imageStateMachine) error {
 	n.snapshotIndex = index
 	n.lastCheckpoint = CheckpointStats{Index: index, StartUnixNano: start.UnixNano(), EndUnixNano: time.Now().UnixNano(), CaptureNanos: capture.Nanoseconds()}
 	n.observe(StageCheckpoint, start)
+	return nil
+}
+
+// msgSlack covers the MsgSnap fields around Snapshot.Data (type, ids, term,
+// index, ConfState); the real message is marshaled later by Raft.
+const msgSlack = 4096
+
+// checkSendable verifies, with the exact image size and the placeholder
+// metadata, that ReceiveSnapshot would accept the stream: the message within
+// wireOverhead and the whole frame within MaxWireBytes. The Store part of Size
+// is known at capture; the outbox part is encoded once, bounded by OutboxLimit
+// rather than Store bytes, and the sender reuses it.
+func (n *Instance) checkSendable(data []byte, image SnapshotImage) error {
+	size, err := image.Size()
+	if err != nil {
+		return err
+	}
+	msg := int64(len(data)) + msgSlack
+	if size <= 0 || msg > wireOverhead || 4+msg+size > n.cfg.MaxWireBytes {
+		return fmt.Errorf("checkpoint image of %d bytes with %d bytes of metadata exceeds the transport limit", size, len(data))
+	}
 	return nil
 }
 
