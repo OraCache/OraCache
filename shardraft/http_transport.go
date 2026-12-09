@@ -148,7 +148,7 @@ func (n *Instance) RaftHandler() http.Handler {
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, n.cfg.MaxWireBytes)
-		data, err := io.ReadAll(r.Body)
+		data, err := readRaftBody(r.Body, r.ContentLength, n.cfg.MaxWireBytes)
 		if err != nil {
 			http.Error(w, "invalid message body", http.StatusRequestEntityTooLarge)
 			return
@@ -165,6 +165,38 @@ func (n *Instance) RaftHandler() http.Handler {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
+}
+
+// maxExactBodyBytes bounds the declared Content-Length that is trusted to size
+// a single exact allocation; a client-controlled header must not be able to
+// make the handler allocate up to MaxWireBytes (2 GiB by default) up front.
+const maxExactBodyBytes = 256 << 10
+
+// readRaftBody reads an ordinary Raft message body. A known positive length
+// within both limit and maxExactBodyBytes is read into one exact-size buffer.
+// Unknown or larger lengths use the bounded io.ReadAll path. Any body shorter
+// than declared is an error; bytes beyond the declared length are kept, so the
+// result is the same as ReadAll would produce. body must already be bounded
+// by limit (http.MaxBytesReader).
+func readRaftBody(body io.Reader, length, limit int64) ([]byte, error) {
+	if length <= 0 || length > limit || length > maxExactBodyBytes {
+		return io.ReadAll(body)
+	}
+	data := make([]byte, length)
+	if _, err := io.ReadFull(body, data); err != nil {
+		return nil, err
+	}
+	var probe [1]byte
+	k, err := body.Read(probe[:])
+	if k == 0 && err == io.EOF {
+		return data, nil
+	}
+	if k == 0 && err != nil {
+		return nil, err
+	}
+	// Extra bytes (or an uninformative empty read): finish with ReadAll.
+	rest, err := io.ReadAll(body)
+	return append(append(data, probe[:k]...), rest...), err
 }
 
 // serveSnapshot receives a streamed snapshot. The body must declare its length.
