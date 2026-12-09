@@ -30,9 +30,10 @@ type dump struct {
 func dumpOf(s *Store) dump {
 	s.mu.Lock()
 	var keys []string
-	for el := s.lru.Front(); el != nil; el = el.Next() {
-		keys = append(keys, el.Value.(*entry).key)
-	}
+	s.order.Descend(func(it recency) bool {
+		keys = append(keys, it.key)
+		return true
+	})
 	seq := s.seq
 	s.mu.Unlock()
 	d := dump{Seq: seq, Keys: keys, Vers: map[string][]Version{}}
@@ -104,6 +105,31 @@ func checkArena(t *testing.T, s *Store) {
 	}
 	if resident != a.resident {
 		t.Fatalf("resident %d, want %d", a.resident, resident)
+	}
+	// The location tree is exactly the set of live refs, in physical order.
+	var records, recordBytes int64
+	var prev loc
+	a.locs.Ascend(func(l loc) bool {
+		if prev.seg != nil && !lessLoc(prev, l) {
+			t.Fatalf("location tree out of order at segment %d offset %d", l.seg.id, l.off)
+		}
+		prev = l
+		records++
+		recordBytes += int64(l.n)
+		return true
+	})
+	var wantRecords, wantBytes int64
+	for _, e := range s.entries {
+		for _, v := range e.versions {
+			wantRecords++
+			wantBytes += int64(v.ref.n)
+			if _, ok := a.locs.Get(loc{v.ref.seg, v.ref.off, v.ref.n}); !ok {
+				t.Fatalf("key %q rev %d is missing from the location tree", e.key, v.Rev)
+			}
+		}
+	}
+	if records != wantRecords || recordBytes != wantBytes || int64(a.locs.Len()) != wantRecords || a.liveBytes != wantBytes {
+		t.Fatalf("location tree has %d records, %d bytes (liveBytes %d); refs have %d, %d", records, recordBytes, a.liveBytes, wantRecords, wantBytes)
 	}
 }
 

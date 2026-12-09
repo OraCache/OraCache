@@ -10,6 +10,8 @@ import (
 	"io"
 	"slices"
 	"sync/atomic"
+
+	"github.com/google/btree"
 )
 
 // Image is an immutable point-in-time copy of a Store, either captured from a
@@ -23,12 +25,21 @@ import (
 //	  physical order with adjacent ranges coalesced
 //
 // Stale and deleted bytes are never written and values are not re-encoded.
+//
+// A captured image holds two copy-on-write clones: the recency tree, which
+// gives the order table, and the location tree of live records, which gives
+// the records. Both clones and their items are immutable, so the live Store
+// keeps mutating its own trees (path copying) while the image is written.
 type Image struct {
-	view                             frozen
-	records, recordBytes, orderBytes int64
-	size                             int64
-	writable                         bool
-	detached                         atomic.Pointer[detachedState]
+	cfg                     Config
+	seq                     uint64
+	order                   *btree.BTreeG[recency]
+	locs                    *btree.BTreeG[loc]
+	keys, records           int64
+	recordBytes, orderBytes int64
+	size                    int64
+	writable                bool
+	detached                atomic.Pointer[detachedState]
 }
 
 type detachedState struct {
@@ -45,16 +56,26 @@ const (
 // Size is the exact encoded length.
 func (img *Image) Size() int64 { return img.size }
 
-// CaptureImage freezes the Store in O(versions). Later writes, deletes,
-// eviction and reclamation never change the bytes the image refers to.
+// CaptureImage freezes the Store in O(1) under the mutex: two tree clones and
+// the incrementally kept counts. It does not depend on the number of keys or
+// versions. Later writes, deletes, eviction and reclamation never change the
+// bytes the image refers to: records are immutable, the segments they live in
+// are held by the cloned location tree through ordinary Go pointers, and the
+// live trees copy a shared node before changing it.
 func (s *Store) CaptureImage() *Image {
-	img := &Image{view: s.freeze(), writable: true}
-	for _, k := range img.view.keys {
-		img.orderBytes += 4 + int64(len(k.key))
-		img.records += int64(len(k.versions))
-		for _, v := range k.versions {
-			img.recordBytes += int64(v.ref.n)
-		}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := &s.arena
+	img := &Image{
+		cfg:         s.cfg,
+		seq:         s.seq,
+		order:       s.order.Clone(),
+		locs:        a.locs.Clone(),
+		keys:        int64(len(s.entries)),
+		records:     int64(a.locs.Len()),
+		recordBytes: a.liveBytes,
+		orderBytes:  s.orderBytes,
+		writable:    true,
 	}
 	img.size = imageHeader + img.orderBytes + img.recordBytes
 	return img
@@ -68,46 +89,71 @@ func (img *Image) WriteImage(ctx context.Context, w io.Writer) error {
 	bw := bufio.NewWriterSize(w, 64<<10)
 	var h [imageHeader]byte
 	copy(h[:], imageMagic)
-	binary.LittleEndian.PutUint32(h[8:], uint32(img.view.cfg.MaxVersions))
-	binary.LittleEndian.PutUint32(h[12:], uint32(img.view.cfg.MaxValueBytes))
-	binary.LittleEndian.PutUint64(h[16:], uint64(img.view.cfg.MaxBytes))
-	binary.LittleEndian.PutUint64(h[24:], img.view.seq)
-	binary.LittleEndian.PutUint64(h[32:], uint64(len(img.view.keys)))
+	binary.LittleEndian.PutUint32(h[8:], uint32(img.cfg.MaxVersions))
+	binary.LittleEndian.PutUint32(h[12:], uint32(img.cfg.MaxValueBytes))
+	binary.LittleEndian.PutUint64(h[16:], uint64(img.cfg.MaxBytes))
+	binary.LittleEndian.PutUint64(h[24:], img.seq)
+	binary.LittleEndian.PutUint64(h[32:], uint64(img.keys))
 	binary.LittleEndian.PutUint64(h[40:], uint64(img.records))
 	binary.LittleEndian.PutUint64(h[48:], uint64(img.recordBytes))
 	binary.LittleEndian.PutUint64(h[56:], uint64(img.orderBytes))
 	bw.Write(h[:])
-	refs := make([]ref, 0, img.records)
-	for i, k := range img.view.keys {
-		if i&1023 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
+
+	// Order table: keys from the most to the least recent.
+	var err error
+	var keys, orderBytes int64
+	img.order.Descend(func(it recency) bool {
+		if keys&1023 == 0 {
+			if err = ctx.Err(); err != nil {
+				return false
 			}
 		}
-		binary.LittleEndian.PutUint32(h[:4], uint32(len(k.key)))
+		keys++
+		orderBytes += 4 + int64(len(it.key))
+		binary.LittleEndian.PutUint32(h[:4], uint32(len(it.key)))
 		bw.Write(h[:4])
-		bw.WriteString(k.key)
-		for _, v := range k.versions {
-			refs = append(refs, v.ref)
-		}
-	}
-	slices.SortFunc(refs, func(a, b ref) int {
-		return cmp.Or(cmp.Compare(a.seg.id, b.seg.id), cmp.Compare(a.off, b.off))
+		_, err = bw.WriteString(it.key)
+		return err == nil
 	})
-	var written int64
-	for i := 0; i < len(refs); {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		first, end := refs[i], refs[i].off+refs[i].n
-		for i++; i < len(refs) && refs[i].seg == first.seg && refs[i].off == end; i++ {
-			end += refs[i].n
-		}
-		bw.Write(first.seg.buf[first.off:end])
-		written += int64(end - first.off)
+	if err != nil {
+		return err
 	}
-	if written != img.recordBytes {
-		return fmt.Errorf("store: image wrote %d record bytes, want %d", written, img.recordBytes)
+
+	// Records: live ranges only, straight from the location tree in physical
+	// order. Adjacent records of one segment are written as one range.
+	var written, count int64
+	var run loc
+	flush := func() {
+		if run.seg != nil {
+			_, err = bw.Write(run.seg.buf[run.off : run.off+run.n])
+			written += int64(run.n)
+		}
+	}
+	img.locs.Ascend(func(l loc) bool {
+		if count&1023 == 0 {
+			if err = ctx.Err(); err != nil {
+				return false
+			}
+		}
+		count++
+		if run.seg == l.seg && run.off+run.n == l.off {
+			run.n += l.n
+			return true
+		}
+		flush()
+		run = l
+		return err == nil
+	})
+	if err != nil {
+		return err
+	}
+	flush()
+	if err != nil {
+		return err
+	}
+	if keys != img.keys || orderBytes != img.orderBytes || count != img.records || written != img.recordBytes {
+		return fmt.Errorf("store: image wrote %d keys, %d order bytes, %d records, %d record bytes; want %d, %d, %d, %d",
+			keys, orderBytes, count, written, img.keys, img.orderBytes, img.records, img.recordBytes)
 	}
 	return bw.Flush()
 }
@@ -162,6 +208,7 @@ func (s *Store) readImage(r *bufio.Reader, size int64) (*Image, error) {
 	}
 
 	st := newState(cfg)
+	front := make([]*entry, 0, min(keys, 1<<16)) // grows with the keys that arrive
 	var maxKey uint64
 	for left, i := orderBytes, uint64(0); i < keys; i++ {
 		var l [4]byte
@@ -183,7 +230,7 @@ func (s *Store) readImage(r *bufio.Reader, size int64) (*Image, error) {
 			return nil, errors.New("duplicate key")
 		}
 		e := &entry{key: string(key)}
-		e.elem = st.lru.PushBack(e)
+		front = append(front, e)
 		st.entries[e.key] = e
 		left -= 4 + n
 		maxKey = max(maxKey, n)
@@ -218,14 +265,16 @@ func (s *Store) readImage(r *bufio.Reader, size int64) (*Image, error) {
 		if e == nil {
 			return nil, errors.New("record for a key outside the order table")
 		}
-		e.versions = append(e.versions, stored{Rev: rev, ref: ref{seg, uint32(off), uint32(n)}})
+		r := ref{seg, uint32(off), uint32(n)}
+		st.arena.track(r)
+		e.versions = append(e.versions, stored{Rev: rev, ref: r})
 		left -= n
 	}
 	if count != records {
 		return nil, errors.New("record count mismatch")
 	}
-	for el := st.lru.Front(); el != nil; el = el.Next() {
-		e := el.Value.(*entry)
+	st.setOrder(front)
+	for _, e := range front {
 		slices.SortFunc(e.versions, func(a, b stored) int { return cmp.Compare(a.Rev, b.Rev) })
 		for i := 1; i < len(e.versions); i++ {
 			if e.versions[i-1].Rev == e.versions[i].Rev {

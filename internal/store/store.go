@@ -1,11 +1,12 @@
 package store
 
 import (
-	"container/list"
 	"errors"
 	"fmt"
 	"math"
 	"sync"
+
+	"github.com/google/btree"
 )
 
 const (
@@ -77,12 +78,28 @@ type Stats struct {
 	Bytes int64
 }
 
+// entry is the mutable per-key record behind the map. versions is never edited
+// in place: every change installs a new slice, so a slice that was once shared
+// with a frozen view stays valid.
 type entry struct {
 	key      string
 	versions []stored
 	size     int64
-	elem     *list.Element
+	rec      uint64 // recency, the entry's position in state.order
 }
+
+// recency is an immutable item of the recency tree. Its position is the
+// explicit counter assigned when the key was last written or read with
+// promotion, not the revision of its latest surviving version: deleting a
+// version leaves the position alone.
+type recency struct {
+	rec uint64
+	key string
+}
+
+func lessRecency(a, b recency) bool { return a.rec < b.rec }
+
+const treeDegree = 32
 
 func (e *entry) latest() uint64 { return e.versions[len(e.versions)-1].Rev }
 
@@ -95,15 +112,64 @@ func (e *entry) computeSize() int64 {
 }
 
 // state is everything a restore replaces. It can be built detached from a Store.
+//
+// order is a copy-on-write tree: the most recently used key has the largest
+// recency and the eviction victim the smallest. clock is the last recency
+// assigned. orderBytes is the sum of 4+len(key) over the keys, kept
+// incrementally for the image header.
 type state struct {
-	entries map[string]*entry
-	lru     *list.List
-	used    int64
-	arena   arena
+	entries    map[string]*entry
+	order      *btree.BTreeG[recency]
+	clock      uint64
+	used       int64
+	orderBytes int64
+	arena      arena
 }
 
 func newState(cfg Config) state {
-	return state{entries: make(map[string]*entry), lru: list.New(), arena: newArena(segmentSizeFor(cfg))}
+	return state{
+		entries: make(map[string]*entry),
+		order:   btree.NewG(treeDegree, lessRecency),
+		arena:   newArena(segmentSizeFor(cfg)),
+	}
+}
+
+// insert links a new key at the front.
+func (st *state) insert(e *entry) {
+	st.clock++
+	e.rec = st.clock
+	st.order.ReplaceOrInsert(recency{e.rec, e.key})
+	st.entries[e.key] = e
+	st.orderBytes += 4 + int64(len(e.key))
+}
+
+// touch moves a linked key to the front.
+func (st *state) touch(e *entry) {
+	if e.rec == st.clock {
+		return
+	}
+	st.order.Delete(recency{e.rec, e.key})
+	st.clock++
+	e.rec = st.clock
+	st.order.ReplaceOrInsert(recency{e.rec, e.key})
+}
+
+func (st *state) unlink(e *entry) {
+	st.order.Delete(recency{e.rec, e.key})
+	delete(st.entries, e.key)
+	st.orderBytes -= 4 + int64(len(e.key))
+}
+
+// setOrder links entries given from the front to the back, for a restore. The
+// entries must already be in st.entries.
+func (st *state) setOrder(front []*entry) {
+	n := uint64(len(front))
+	for i, e := range front {
+		e.rec = n - uint64(i)
+		st.order.ReplaceOrInsert(recency{e.rec, e.key})
+		st.orderBytes += 4 + int64(len(e.key))
+	}
+	st.clock = n
 }
 
 type Store struct {
@@ -150,7 +216,7 @@ func (s *Store) lookup(key string, rev uint64, touch bool) GetResult {
 		return GetResult{Status: GetMiss}
 	}
 	if touch {
-		s.lru.MoveToFront(e.elem)
+		s.touch(e)
 	}
 	latest := e.latest()
 	if rev == 0 {
@@ -188,16 +254,17 @@ func (s *Store) Put(key string, data []byte, expectedRev *uint64) (PutResult, er
 
 	if e == nil {
 		e = &entry{key: key}
-		e.elem = s.lru.PushFront(e)
-		s.entries[key] = e
+		s.insert(e)
 	} else {
-		s.lru.MoveToFront(e.elem)
+		s.touch(e)
 	}
-	e.versions = append(e.versions, stored{Rev: rev, ref: s.arena.add(key, rev, data)})
-	if extra := len(e.versions) - s.cfg.MaxVersions; extra > 0 {
-		s.dropVersions(e.versions[:extra])
-		e.versions = append([]stored(nil), e.versions[extra:]...)
-	}
+	old := e.versions
+	skip := max(0, len(old)+1-s.cfg.MaxVersions)
+	next := make([]stored, 0, len(old)+1-skip)
+	next = append(next, old[skip:]...)
+	next = append(next, stored{Rev: rev, ref: s.arena.add(key, rev, data)})
+	s.dropVersions(old[:skip])
+	e.versions = next
 	s.resize(e)
 	s.evict(e)
 	s.reclaim()
@@ -254,13 +321,13 @@ func (s *Store) resize(e *entry) {
 func (s *Store) remove(e *entry) {
 	s.dropVersions(e.versions)
 	s.used -= e.size
-	s.lru.Remove(e.elem)
-	delete(s.entries, e.key)
+	s.unlink(e)
 }
 
 func (s *Store) evict(keep *entry) {
 	for s.used > s.cfg.MaxBytes {
-		oldest := s.lru.Back().Value.(*entry)
+		victim, _ := s.order.Min()
+		oldest := s.entries[victim.key]
 		if oldest != keep {
 			s.remove(oldest)
 			continue

@@ -42,19 +42,19 @@ type frozen struct {
 	keys []frozenKey
 }
 
-// freeze records LRU order and the retained version lists. Records are
-// immutable and arena segments are kept alive by the refs. Sealing slice
-// capacity forces the next Put to allocate; Delete, eviction and reclamation
-// already replace lists instead of editing them.
+// freeze records LRU order and the retained version lists for the legacy JSON
+// checkpoint, in O(keys). Records are immutable, arena segments are kept alive
+// by the refs and version lists are replaced, never edited, so the view stays
+// valid. The image path does not use it.
 func (s *Store) freeze() frozen {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f := frozen{cfg: s.cfg, seq: s.seq, used: s.used, keys: make([]frozenKey, 0, len(s.entries))}
-	for el := s.lru.Front(); el != nil; el = el.Next() {
-		e := el.Value.(*entry)
-		e.versions = e.versions[:len(e.versions):len(e.versions)]
+	s.order.Descend(func(it recency) bool {
+		e := s.entries[it.key]
 		f.keys = append(f.keys, frozenKey{e.key, e.versions})
-	}
+		return true
+	})
 	return f
 }
 
@@ -126,6 +126,7 @@ func (s *Store) Restore(data []byte) error {
 		return fmt.Errorf("store: checkpoint config %+v differs from store config %+v", c.Config, s.cfg)
 	}
 	st := newState(s.cfg)
+	front := make([]*entry, 0, len(c.Keys))
 	for _, k := range c.Keys {
 		if k.Key == "" || st.entries[k.Key] != nil {
 			return fmt.Errorf("store: checkpoint has an empty or duplicate key")
@@ -144,9 +145,10 @@ func (s *Store) Restore(data []byte) error {
 		}
 		e.size = e.computeSize()
 		st.used += e.size
-		e.elem = st.lru.PushBack(e)
+		front = append(front, e)
 		st.entries[k.Key] = e
 	}
+	st.setOrder(front)
 	if st.used > s.cfg.MaxBytes && !(len(st.entries) == 1 && len(c.Keys[0].Versions) == 1) {
 		return fmt.Errorf("store: checkpoint uses %d bytes, over the %d limit", st.used, s.cfg.MaxBytes)
 	}

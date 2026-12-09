@@ -43,8 +43,7 @@ func (s *Store) ReplaceVersions(key string, versions []Version) error {
 	for _, v := range versions {
 		e.versions = append(e.versions, stored{Rev: v.Rev, ref: s.arena.add(key, v.Rev, v.Data)})
 	}
-	e.elem = s.lru.PushFront(e)
-	s.entries[key] = e
+	s.insert(e)
 	s.resize(e)
 	s.evict(e)
 	s.reclaim()

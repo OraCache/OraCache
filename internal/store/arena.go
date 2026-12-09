@@ -3,6 +3,8 @@ package store
 import (
 	"encoding/binary"
 	"math"
+
+	"github.com/google/btree"
 )
 
 // Immutable version records live in Go []byte segments:
@@ -58,6 +60,23 @@ type stored struct {
 
 func (v stored) dataLen() int { return int(v.ref.n) - recordHeader - len(v.ref.key()) }
 
+// loc is an immutable item of the location tree: one live record, ordered by
+// the physical position (segment id, offset). The tree is the arena's index of
+// live records. A checkpoint image clones it in O(1) and streams the live
+// ranges from the clone, so neither capture nor write scans keys, collects the
+// records or sorts them.
+type loc struct {
+	seg    *segment
+	off, n uint32
+}
+
+func lessLoc(a, b loc) bool {
+	if a.seg.id != b.seg.id {
+		return a.seg.id < b.seg.id
+	}
+	return a.off < b.off
+}
+
 type arena struct {
 	segSize  int
 	nextID   uint64
@@ -65,10 +84,19 @@ type arena struct {
 	sealed   map[*segment]struct{} // sealed segments with live > 0
 	sparse   []*segment            // sealed segments at most half live
 	resident int64                 // bytes of the active and registered segments
+
+	locs      *btree.BTreeG[loc] // every live record; Len is the record count
+	liveBytes int64              // sum of n over locs
 }
 
 func newArena(segSize int) arena {
-	return arena{segSize: segSize, sealed: make(map[*segment]struct{})}
+	return arena{segSize: segSize, sealed: make(map[*segment]struct{}), locs: btree.NewG(treeDegree, lessLoc)}
+}
+
+// track registers a record that reserve has just handed out as live.
+func (a *arena) track(r ref) {
+	a.locs.ReplaceOrInsert(loc{r.seg, r.off, r.n})
+	a.liveBytes += int64(r.n)
 }
 
 // segmentSizeFor leaves tail waste below 1/8 of a segment for ordinary records.
@@ -123,18 +151,24 @@ func (a *arena) add(key string, rev uint64, data []byte) ref {
 	binary.LittleEndian.PutUint32(b[12:], uint32(len(data)))
 	copy(b[recordHeader:], key)
 	copy(b[recordHeader+len(key):], data)
-	return ref{seg, uint32(off), uint32(n)}
+	r := ref{seg, uint32(off), uint32(n)}
+	a.track(r)
+	return r
 }
 
 // addRaw copies an existing record, for relocation.
 func (a *arena) addRaw(rec []byte) ref {
 	seg, off := a.reserve(len(rec))
 	copy(seg.buf[off:], rec)
-	return ref{seg, uint32(off), uint32(len(rec))}
+	r := ref{seg, uint32(off), uint32(len(rec))}
+	a.track(r)
+	return r
 }
 
 // drop marks r dead. The bytes stay readable for frozen views.
 func (a *arena) drop(r ref) {
+	a.locs.Delete(loc{r.seg, r.off, r.n})
+	a.liveBytes -= int64(r.n)
 	seg := r.seg
 	seg.live -= int(r.n)
 	if seg == a.active {
