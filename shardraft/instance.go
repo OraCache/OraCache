@@ -28,7 +28,21 @@ type request struct {
 	data   []byte
 	reply  chan result
 	change *MembershipChange
+	// borrow asks a Get to return state-machine bytes without copying. Only the
+	// gRPC server adapter sets it, because it marshals the response immediately.
+	borrow bool
+	// framed means data is a command frame: commandHeader reserved bytes (filled
+	// when the proposal ID is assigned) followed by the marshalled request.
+	framed bool
 }
+
+func (r request) body() []byte {
+	if r.framed {
+		return r.data[commandHeader:]
+	}
+	return r.data
+}
+
 type pendingRequest struct {
 	request
 	readIndex     uint64
@@ -433,12 +447,12 @@ func (n *Instance) accept(r request) {
 			r.reply <- result{err: unavailable("replica is not ready")}
 			return
 		}
-		message, err := decodeRequest(r.op, r.data)
+		message, err := decodeRequest(r.op, r.body())
 		if err != nil {
 			r.reply <- result{err: err}
 			return
 		}
-		response, err := n.execute(message)
+		response, err := n.execute(message, r.borrow)
 		r.reply <- result{message: response, err: err}
 		return
 	}
@@ -458,9 +472,12 @@ func (n *Instance) accept(r request) {
 	if read || r.change != nil {
 		n.pending[id].readStarted = time.Now()
 		n.raw.ReadIndex(id[:])
-	} else if err := n.raw.Propose(encodeCommand(r.op, id, r.data)); err != nil {
-		delete(n.pending, id)
-		r.reply <- result{err: status.Error(codes.ResourceExhausted, "Raft rejected proposal")}
+	} else {
+		putCommandHeader(r.data, r.op, id)
+		if err := n.raw.Propose(r.data); err != nil {
+			delete(n.pending, id)
+			r.reply <- result{err: status.Error(codes.ResourceExhausted, "Raft rejected proposal")}
+		}
 	}
 }
 
@@ -485,10 +502,10 @@ func (n *Instance) completeReads() {
 			n.proposeMembership(id, p)
 			continue
 		}
-		message, err := decodeRequest(p.op, p.data)
+		message, err := decodeRequest(p.op, p.body())
 		var response proto.Message
 		if err == nil {
-			response, err = n.execute(message)
+			response, err = n.execute(message, p.borrow)
 		}
 		p.reply <- result{message: response, err: err}
 		delete(n.pending, id)
@@ -612,7 +629,7 @@ func (n *Instance) processReady() error {
 						return fmt.Errorf("decode committed request: %w", err)
 					}
 					started := time.Now()
-					response, err := n.execute(message)
+					response, err := n.execute(message, false)
 					n.observe(StageApply, started)
 					if !expectedApplicationError(err) {
 						return fmt.Errorf("apply entry %d: %w", entry.Index, err)

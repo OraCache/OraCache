@@ -199,7 +199,7 @@ func (s *Store) Config() Config { return s.cfg }
 func (s *Store) Get(key string, rev uint64) GetResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.lookup(key, rev, true)
+	return s.lookup(key, rev, true, false)
 }
 
 // Peek is Get without the LRU promotion. Replicated state machines use it so
@@ -207,10 +207,10 @@ func (s *Store) Get(key string, rev uint64) GetResult {
 func (s *Store) Peek(key string, rev uint64) GetResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.lookup(key, rev, false)
+	return s.lookup(key, rev, false, false)
 }
 
-func (s *Store) lookup(key string, rev uint64, touch bool) GetResult {
+func (s *Store) lookup(key string, rev uint64, touch, borrow bool) GetResult {
 	e := s.entries[key]
 	if e == nil {
 		return GetResult{Status: GetMiss}
@@ -224,7 +224,13 @@ func (s *Store) lookup(key string, rev uint64, touch bool) GetResult {
 	}
 	for _, v := range e.versions {
 		if v.Rev == rev {
-			return GetResult{Status: GetHit, Version: Version{Rev: v.Rev, Data: clone(v.ref.data())}, LatestRev: latest}
+			data := v.ref.data()
+			if borrow {
+				data = data[:len(data):len(data)]
+			} else {
+				data = clone(data)
+			}
+			return GetResult{Status: GetHit, Version: Version{Rev: v.Rev, Data: data}, LatestRev: latest}
 		}
 	}
 	return GetResult{Status: GetVersionNotFound, LatestRev: latest}

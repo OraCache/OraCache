@@ -49,14 +49,26 @@ func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOp
 	if r.GetKey() == "" {
 		return nil, errEmptyKey
 	}
-	res := m.s.Peek(r.Key, r.Rev)
+	return getResponse(m.s.Peek(r.Key, r.Rev)), nil
+}
+
+// GetBorrowed implements shardraft.BorrowingStateMachine. Data aliases the
+// immutable arena record and must be treated as read-only until marshalled.
+func (m *StateMachine) GetBorrowed(_ context.Context, r *pb.GetRequest) (*pb.GetResponse, error) {
+	if r.GetKey() == "" {
+		return nil, errEmptyKey
+	}
+	return getResponse(m.s.PeekBorrowed(r.Key, r.Rev)), nil
+}
+
+func getResponse(res store.GetResult) *pb.GetResponse {
 	switch res.Status {
 	case store.GetHit:
-		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_HIT, Rev: res.Version.Rev, Data: res.Version.Data, LatestRev: res.LatestRev}, nil
+		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_HIT, Rev: res.Version.Rev, Data: res.Version.Data, LatestRev: res.LatestRev}
 	case store.GetVersionNotFound:
-		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_VERSION_NOT_FOUND, LatestRev: res.LatestRev}, nil
+		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_VERSION_NOT_FOUND, LatestRev: res.LatestRev}
 	default:
-		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_MISS}, nil
+		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_MISS}
 	}
 }
 
