@@ -17,7 +17,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -35,9 +34,7 @@ import (
 	"github.com/OraCache/oracache/shardraft"
 	"go.etcd.io/raft/v3"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/status"
 )
 
 // Peer describes an initial member or a seed for a joining process. Bootstrap
@@ -135,6 +132,9 @@ func New(cfg Config) (*Node, error) {
 	}
 	if strings.HasPrefix(cfg.GroupID, warmup.GroupIDPrefix) && !cfg.Join && cfg.BootstrapManifest == "" {
 		return nil, errors.New("node: a warmup Raft group requires the manifest on its first voter")
+	}
+	if err := validateWarmupReplicationSource(cfg); err != nil {
+		return nil, err
 	}
 	replState, err := replication.NewState(replication.StateOptions{
 		Region: cfg.Region, ShardID: cfg.ShardID, GroupID: cfg.GroupID,
@@ -239,11 +239,9 @@ func New(cfg Config) (*Node, error) {
 		_ = json.NewEncoder(w).Encode(n.inst.Status())
 	})
 	n.httpSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	interceptors := []grpc.UnaryServerInterceptor{cpmetrics.CacheRPCInterceptor(metrics.Prometheus())}
-	if n.agent != nil {
-		interceptors = append(interceptors, n.requireMasterForWrites)
-	}
-	n.grpcSrv = grpc.NewServer(grpc.MaxRecvMsgSize(16<<20), grpc.ChainUnaryInterceptor(interceptors...))
+	n.grpcSrv = grpc.NewServer(grpc.MaxRecvMsgSize(16<<20), grpc.ChainUnaryInterceptor(
+		cpmetrics.CacheRPCInterceptor(metrics.Prometheus()), n.requireCacheRoute,
+	))
 	pb.RegisterCacheGatewayServer(n.grpcSrv, shardraft.GatewayServer(n.inst))
 	membershipv1.RegisterMembershipAdminServer(n.grpcSrv, &membershipServer{n: n})
 	if rc.SourceRegion != "" {
@@ -264,7 +262,7 @@ func New(cfg Config) (*Node, error) {
 			return nil, err
 		}
 	}
-	if cfg.BootstrapManifest != "" {
+	if bootstrap {
 		if err := n.claimBootstrap(); err != nil {
 			n.shutdown()
 			return nil, fmt.Errorf("node: claim cold bootstrap: %w", err)
@@ -291,48 +289,14 @@ func (n *Node) Status() shardraft.Status { return n.inst.Status() }
 // mutate it, because only Raft apply may change replicated state.
 func (n *Node) Store() *store.Store { return n.store }
 
-// Read the last accepted topology from memory. Raft still decides whether
-// this node may propose and commit a write.
-func (n *Node) requireMasterForWrites(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-	switch info.FullMethod {
-	case pb.CacheGateway_Put_FullMethodName, pb.CacheGateway_BatchPut_FullMethodName, pb.CacheGateway_Delete_FullMethodName:
-		config := n.agent.Config()
-		if config == nil {
-			return nil, status.Error(codes.Unavailable, "storage node has not received its Control Plane configuration")
-		}
-		if config.MasterRegion() != n.cfg.Region {
-			return nil, status.Error(codes.FailedPrecondition, "client writes require the master region")
-		}
-		node, assigned := config.NodeByID(n.cfg.NodeID)
-		assignment, placed := config.Assignment(n.cfg.Region, n.cfg.ShardID)
-		if assigned && (node.Region != n.cfg.Region || node.State == cpconfig.NodeStateDraining) {
-			return nil, status.Error(codes.FailedPrecondition, "storage node has no active placement for this partition")
-		}
-		member := false
-		if n.inst != nil {
-			for _, peer := range n.inst.Membership().Members {
-				if peer.ID == n.cfg.PeerID && peer.NodeID == n.cfg.NodeID && peer.Voter {
-					member = true
-					break
-				}
-			}
-		} else {
-			member = assigned && placed && slices.Contains(assignment.ReplicaNodeIDs, n.cfg.NodeID)
-		}
-		if !member {
-			return nil, status.Error(codes.FailedPrecondition, "storage node has no active placement for this partition")
-		}
-	}
-	return handler(ctx, req)
-}
-
 // PartitionStatuses implements cpagent.StatusProvider with the actual status.
 func (n *Node) PartitionStatuses(context.Context) ([]*controlplanev1.PartitionStatus, error) {
 	s, m := n.inst.HeartbeatState()
 	ready := s.Ready && s.Running
 	if n.agent != nil {
 		config := n.agent.Config()
-		ready = ready && config != nil && (n.bootstrapPartitionCount == 0 || n.bootstrapPartitionCount == config.PartitionCount)
+		ready = ready && config != nil && (n.bootstrapPartitionCount == 0 || n.bootstrapPartitionCount == config.PartitionCount) &&
+			n.warmupReplicationReady(config)
 	}
 	ps := &controlplanev1.PartitionStatus{
 		PartitionId:  s.ShardID,

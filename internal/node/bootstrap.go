@@ -12,7 +12,11 @@ import (
 )
 
 func (n *Node) bootstrapMarker() string {
-	return filepath.Join(filepath.Dir(n.cfg.BootstrapManifest), fmt.Sprintf(".bootstrapped-%x", sha256.Sum256([]byte(n.cfg.GroupID))))
+	source := n.cfg.BootstrapManifest
+	if source == "" {
+		source = n.cfg.BootstrapSnapshot
+	}
+	return filepath.Join(filepath.Dir(source), fmt.Sprintf(".bootstrapped-%x", sha256.Sum256([]byte(n.cfg.GroupID))))
 }
 
 func (n *Node) claimBootstrap() error {
@@ -38,6 +42,11 @@ func (n *Node) claimBootstrap() error {
 }
 
 func (n *Node) restoreBootstrap() error {
+	if _, err := os.Lstat(n.bootstrapMarker()); err == nil {
+		return fmt.Errorf("this Raft group has already bootstrapped on this volume: %w", os.ErrExist)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect bootstrap marker: %w", err)
+	}
 	cfg := n.cfg
 	wireLimit := cfg.MaxRaftWireBytes
 	if wireLimit == 0 {
@@ -60,11 +69,6 @@ func (n *Node) restoreBootstrap() error {
 		}
 		n.bootstrapPartitionCount = 1
 		return nil
-	}
-	if _, err := os.Lstat(n.bootstrapMarker()); err == nil {
-		return fmt.Errorf("this Raft group has already bootstrapped on this volume")
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("inspect bootstrap marker: %w", err)
 	}
 	manifest, err := warmup.ReadManifest(cfg.BootstrapManifest)
 	if err != nil {

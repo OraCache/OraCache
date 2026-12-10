@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -93,6 +94,33 @@ func TestBundleSeedCanOnlyStartOnceOnItsVolume(t *testing.T) {
 	if second, err := node.New(cfg); err == nil {
 		second.Close()
 		t.Fatal("a group ID reserved for a manifest accepted a fresh empty Store")
+	}
+}
+
+func TestStandaloneSeedCanOnlyStartOnceOnItsVolume(t *testing.T) {
+	checkpoint, _, err := warmup.Snapshot(t.Context(), strings.NewReader("{\"key\":\"seed\",\"data\":\"eA==\"}\n"), store.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "seed.snapshot")
+	if err := os.WriteFile(path, checkpoint, 0600); err != nil {
+		t.Fatal(err)
+	}
+	peer := node.Peer{ID: 1, NodeID: "seed", ClientAddr: "127.0.0.1:28091", RaftURL: "http://127.0.0.1:28191/raft"}
+	cfg := node.Config{
+		Region: "a", GroupID: "fresh/0/standalone", NodeID: peer.NodeID, PeerID: peer.ID, Peers: []node.Peer{peer},
+		GRPCAddr: "127.0.0.1:0", RaftAddr: "127.0.0.1:0", BootstrapSnapshot: path, BootstrapSnapshotSHA256: fmt.Sprintf("%x", sha256.Sum256(checkpoint)),
+	}
+	first, err := node.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Close()
+	if second, err := node.New(cfg); err == nil {
+		second.Close()
+		t.Fatal("an already claimed group accepted the standalone snapshot a second time")
+	} else if !errors.Is(err, os.ErrExist) {
+		t.Fatalf("restart error = %v, want the existing bootstrap marker", err)
 	}
 }
 

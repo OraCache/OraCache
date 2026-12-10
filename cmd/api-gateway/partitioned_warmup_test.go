@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -57,8 +58,14 @@ func TestPartitionedFileWarmup(t *testing.T) {
 	size := writeWarmupDump(t, path, rows)
 	budget := int64(rows)*(warmupPayload+256) + (2 << 20)
 	var rowsByPartition [warmupTestPartitions]int
+	var keyByPartition [warmupTestPartitions]string
 	for i := range rows {
-		rowsByPartition[partition.Of(warmupKey(i), warmupTestPartitions)]++
+		key := warmupKey(i)
+		p := partition.Of(key, warmupTestPartitions)
+		rowsByPartition[p]++
+		if keyByPartition[p] == "" {
+			keyByPartition[p] = key
+		}
 	}
 
 	t.Run("BatchPut", func(t *testing.T) {
@@ -187,24 +194,78 @@ func TestPartitionedFileWarmup(t *testing.T) {
 		t.Logf("partitioned_warmup mode=snapshot-total profile=%s rows=%d useful_bytes=%d bundle_bytes_per_region=%d build_s=%.6f total_s=%.6f",
 			network.name, rows, rows*warmupPayload, encoded, build.Seconds(), total.Seconds())
 
-		update, err := cluster.client.Put(ctx, &pb.PutRequest{Key: warmupKey(0), Data: []byte("live delta")})
-		if err != nil || update.GetStatus() != pb.PutStatus_PUT_STATUS_OK || update.GetRev() <= uint64(rowsByPartition[partition.Of(warmupKey(0), warmupTestPartitions)]) {
-			t.Fatalf("writing after partitioned snapshot: %v, %v", update, err)
+		var revisions [warmupTestPartitions]uint64
+		for p, key := range keyByPartition {
+			update, err := cluster.client.Put(ctx, &pb.PutRequest{Key: key, Data: []byte("live delta")})
+			if err != nil || update.GetStatus() != pb.PutStatus_PUT_STATUS_OK || update.GetRev() <= uint64(rowsByPartition[p]) {
+				t.Fatalf("writing to Partition %d after snapshot: %v, %v", p, update, err)
+			}
+			revisions[p] = update.GetRev()
 		}
-		waitRaftScenario(t, ctx, "new write reaches B without replaying the seed", func() bool {
-			group := cluster.groups[warmupTestPartitions+partition.Of(warmupKey(0), warmupTestPartitions)]
-			for _, member := range group.members {
-				current := member.Store().Peek(warmupKey(0), 0)
-				if current.Version.Rev != update.GetRev() || string(current.Version.Data) != "live delta" {
-					return false
+		waitRaftScenario(t, ctx, "new writes reach every Partition in B without replaying the seed", func() bool {
+			for p, key := range keyByPartition {
+				for _, member := range cluster.groups[warmupTestPartitions+p].members {
+					current := member.Store().Peek(key, 0)
+					if current.Version.Rev != revisions[p] || string(current.Version.Data) != "live delta" {
+						return false
+					}
 				}
 			}
 			return true
 		})
 		if network.name == "" && rows == 96 {
-			cluster.checkGatewayAfterSeedStops(t, ctx, poller, update.GetRev())
+			cluster.checkGatewayAfterSeedStops(t, ctx, poller, revisions[partition.Of(warmupKey(0), warmupTestPartitions)])
 		}
 	})
+}
+
+func TestPartitionedWarmupGateRejectsMissingOutgoingReplication(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	const budget = 16 << 20
+	bundle := filepath.Join(t.TempDir(), "bundle")
+	const dump = "{\"key\":\"seed\",\"data\":\"eA==\"}\n"
+	manifest, _, err := warmup.BuildBundle(ctx, strings.NewReader(dump), bundle, warmupTestPartitions, store.Config{MaxBytes: budget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cluster := newPartitionedWarmupCluster(t, ctx, budget, manifest.Generation, warmupLink{})
+	broken := &cluster.groups[0]
+	for i := range broken.configs {
+		broken.configs[i].Replication.TargetRegion = ""
+	}
+	cluster.startGroups(t, ctx, func(context.Context, *partitionedWarmupGroup) (string, error) {
+		return filepath.Join(bundle, warmup.ManifestFilename), nil
+	})
+
+	var view *cpconfig.Config
+	brokenGroupID := broken.configs[0].GroupID
+	waitRaftScenario(t, ctx, "all groups have voters, including the group missing replication", func() bool {
+		for i, member := range broken.members {
+			heartbeat, ok, err := cluster.store.Heartbeat(ctx, broken.configs[i].NodeID)
+			if err != nil || !ok || len(heartbeat.Partitions) != 1 || heartbeat.Partitions[0].AppliedIndex < member.Status().AppliedIndex {
+				return false
+			}
+		}
+		result, err := cluster.cp.GetConfig(ctx, &cpb.GetConfigRequest{NodeId: "partitioned-warmup-gate", Kind: cpb.AgentKind_AGENT_KIND_GATEWAY})
+		if err != nil {
+			return false
+		}
+		cfg, err := cpconfig.FromProto(result.GetConfig())
+		if err != nil {
+			return false
+		}
+		for _, assignment := range cfg.Partitions {
+			if assignment.GroupID != brokenGroupID && len(assignment.ReadyReplicaNodeIDs) != warmupTestReplicas {
+				return false
+			}
+		}
+		view = cfg
+		return true
+	})
+	if err := checkWarmupView(view, manifest.Generation, manifest.PartitionCount, warmupTestReplicas); err == nil {
+		t.Fatal("Gateway opened with outgoing replication disabled for one master Partition")
+	}
 }
 
 // One modeled regional link is split across the concurrent per-partition
@@ -237,6 +298,7 @@ func servePartitionedWarmupBundle(dir string, link warmupLink) *httptest.Server 
 type partitionedWarmupCluster struct {
 	groups     [2 * warmupTestPartitions]partitionedWarmupGroup
 	cp         cpb.ControlPlaneAPIClient
+	store      *statestore.MemoryStore
 	client     pb.CacheGatewayClient
 	logger     *slog.Logger
 	generation string
@@ -266,7 +328,7 @@ func newPartitionedWarmupCluster(t *testing.T, ctx context.Context, budget int64
 	t.Cleanup(cpServer.Stop)
 	config := &cpconfig.Config{Revision: 1, PartitionCount: warmupTestPartitions,
 		Regions: []cpconfig.Region{{ID: "a", Role: cpconfig.RegionRoleMaster}, {ID: "b", Role: cpconfig.RegionRoleSlave}}}
-	cluster := &partitionedWarmupCluster{generation: generation, logger: logger, cp: cpb.NewControlPlaneAPIClient(raftTestClient(t, cpListener))}
+	cluster := &partitionedWarmupCluster{generation: generation, logger: logger, cp: cpb.NewControlPlaneAPIClient(raftTestClient(t, cpListener)), store: memory}
 	groupIDFor := func(region string, part uint32) string {
 		if generation == "" {
 			return fmt.Sprintf("batch-test/%s/%d", region, part)
