@@ -1,10 +1,12 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sync/atomic"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
@@ -111,19 +113,40 @@ type stateCheckpoint struct {
 	Replication json.RawMessage
 }
 
-func (m *StateMachine) Checkpoint() ([]byte, error) {
-	data, err := m.s.Checkpoint()
-	if err != nil {
-		return nil, err
-	}
+// CaptureCheckpoint runs between applies. Both parts belong to the same
+// committed index, including when the owner subsequently installs a snapshot.
+func (m *StateMachine) CaptureCheckpoint() func(context.Context, io.Writer) error {
+	encodeStore := m.s.CaptureCheckpoint()
 	if !m.replication.Configured() {
-		return data, nil
+		return encodeStore
 	}
-	replicationData, err := m.replication.Checkpoint()
-	if err != nil {
-		return nil, err
+	replica := m.replication.Frozen()
+	return func(ctx context.Context, w io.Writer) error {
+		if _, err := io.WriteString(w, `{"Format":2,"Store":`); err != nil {
+			return err
+		}
+		if err := encodeStore(ctx, w); err != nil {
+			return err
+		}
+		data, err := replica.Checkpoint()
+		if err != nil {
+			return err
+		}
+		if _, err = io.WriteString(w, `,"Replication":`); err != nil {
+			return err
+		}
+		if _, err = w.Write(data); err != nil {
+			return err
+		}
+		_, err = io.WriteString(w, "}")
+		return err
 	}
-	return json.Marshal(stateCheckpoint{Format: 2, Store: data, Replication: replicationData})
+}
+
+func (m *StateMachine) Checkpoint() ([]byte, error) {
+	var buf bytes.Buffer
+	err := m.CaptureCheckpoint()(context.Background(), &buf)
+	return buf.Bytes(), err
 }
 
 func (m *StateMachine) Restore(data []byte) error {

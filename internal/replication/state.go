@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 
 	pb "github.com/OraCache/oracache/gen/replication/v1"
 	"google.golang.org/grpc/codes"
@@ -163,6 +164,13 @@ func (s *State) Apply(req *pb.ReplicateRequest, apply func(*pb.Entry) error) (*p
 	}
 	s.data.AppliedID = req.Entry.Id
 	return &pb.ReplicateResponse{AppliedId: s.data.AppliedID}, nil
+}
+
+// Frozen returns a detached view for encoding after the next Raft apply.
+func (s *State) Frozen() *State {
+	data := s.data
+	data.Outbox = slices.Clone(data.Outbox)
+	return &State{data: data}
 }
 
 func (s *State) Checkpoint() ([]byte, error) {

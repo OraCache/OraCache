@@ -144,6 +144,11 @@ type memCluster struct {
 
 func newMemCluster(t *testing.T) *memCluster {
 	t.Helper()
+	return newMemClusterWith(t, func(_ int, sm *node.StateMachine) shardraft.StateMachine { return sm })
+}
+
+func newMemClusterWith(t *testing.T, wrap func(int, *node.StateMachine) shardraft.StateMachine) *memCluster {
+	t.Helper()
 	c := &memCluster{network: shardraft.NewMemoryNetwork()}
 	peers := []shardraft.Peer{{ID: 1}, {ID: 2}, {ID: 3}}
 	for i := range peers {
@@ -153,7 +158,7 @@ func newMemCluster(t *testing.T) *memCluster {
 			TickInterval: 10 * time.Millisecond, ElectionTicks: 15, HeartbeatTicks: 1,
 			RequestTimeout: 3 * time.Second, SendTimeout: 100 * time.Millisecond, SnapshotEntries: 8,
 			Logger: &raft.DefaultLogger{Logger: log.New(io.Discard, "", 0)},
-		}, sm, c.network)
+		}, wrap(i, sm), c.network)
 		if err != nil {
 			t.Fatal(err)
 		}
