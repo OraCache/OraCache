@@ -41,7 +41,7 @@ $(eval $(call unit-test,protobuf,gen))
 $(eval $(call unit-test,cli,cmd/oracache))
 
 vet:
-	@set -e; for module in . gen cmd/oracache; do \
+	@set -e; for module in . cmd/oracache; do \
 		(cd $$module && GOWORK=off go vet ./...); \
 	done
 

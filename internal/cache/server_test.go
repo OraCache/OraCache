@@ -13,6 +13,35 @@ import (
 var ctx = context.Background()
 
 func ptr(v uint64) *uint64 { return &v }
+
+func TestLocalCacheRejectsKeyedMutationsBeforeWriting(t *testing.T) {
+	s := New()
+	if _, err := s.Put(t.Context(), &pb.PutRequest{Key: "key", IdempotencyKey: new("put")}); status.Code(err) != codes.Unimplemented {
+		t.Fatalf("keyed Put: %v", err)
+	}
+	if _, err := s.BatchPut(t.Context(), &pb.BatchPutRequest{
+		Items: []*pb.PutRequest{{Key: "key"}}, IdempotencyKey: new("batch"),
+	}); status.Code(err) != codes.Unimplemented {
+		t.Fatalf("keyed BatchPut: %v", err)
+	}
+	if _, err := s.BatchPut(t.Context(), &pb.BatchPutRequest{
+		Items: []*pb.PutRequest{{Key: "key"}, {Key: "key", IdempotencyKey: new("nested")}},
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("nested ID: %v", err)
+	}
+	out, err := s.Put(t.Context(), &pb.PutRequest{Key: "key"})
+	if err != nil || out.GetRev() != 1 {
+		t.Fatalf("plain Put should create revision 1: %v, %v", out, err)
+	}
+	if _, err := s.Delete(t.Context(), &pb.DeleteRequest{Key: "key", IdempotencyKey: new("delete")}); status.Code(err) != codes.Unimplemented {
+		t.Fatalf("keyed Delete: %v", err)
+	}
+	read, err := s.Get(t.Context(), &pb.GetRequest{Key: "key"})
+	if err != nil || read.GetRev() != 1 {
+		t.Fatalf("keyed Delete affected the stored value: %v, %v", read, err)
+	}
+}
+
 func TestVersionsAndConditions(t *testing.T) {
 	s := New()
 	get := func(rev uint64) *pb.GetResponse {

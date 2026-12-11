@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"unicode/utf8"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	rpb "github.com/OraCache/oracache/gen/replication/v1"
@@ -23,6 +24,11 @@ const (
 	opReadOutbox
 	opAckOutbox
 	opReplicate
+	_ // reserved
+	_
+	_
+	opEnableIdempotency
+	opExpireIdempotency
 )
 
 // A versioned 18-byte header precedes the unmodified protobuf request:
@@ -47,7 +53,7 @@ func decodeCommand(data []byte) (operation, requestID, []byte, error) {
 		return 0, id, nil, fmt.Errorf("invalid command header")
 	}
 	op := operation(data[1])
-	if op != opPut && op != opDelete && op != opBatchPut && op != opAckOutbox && op != opReplicate {
+	if op != opPut && op != opDelete && op != opBatchPut && op != opAckOutbox && op != opReplicate && !op.maintenance() {
 		return 0, id, nil, fmt.Errorf("invalid replicated operation %d", op)
 	}
 	copy(id[:], data[2:commandHeader])
@@ -117,10 +123,12 @@ func validateRequest(message proto.Message) error {
 		if r.Key == "" {
 			return bad()
 		}
+		return validateIdempotencyKey(r.IdempotencyKey)
 	case *pb.DeleteRequest:
 		if r.Key == "" {
 			return bad()
 		}
+		return validateIdempotencyKey(r.IdempotencyKey)
 	case *pb.BatchGetRequest:
 		if len(r.Items) > maxBatch {
 			return bad()
@@ -134,13 +142,29 @@ func validateRequest(message proto.Message) error {
 		if len(r.Items) > maxBatch {
 			return bad()
 		}
+		if err := validateIdempotencyKey(r.IdempotencyKey); err != nil {
+			return err
+		}
+		if r.IdempotencyKey != nil && len(r.Items) == 0 {
+			return status.Error(codes.InvalidArgument, "idempotent batch requires at least one item")
+		}
 		for _, item := range r.Items {
 			if item.GetKey() == "" {
 				return bad()
 			}
+			if item.IdempotencyKey != nil {
+				return status.Error(codes.InvalidArgument, "idempotency_key belongs on the batch request")
+			}
 		}
 	default:
 		return bad()
+	}
+	return nil
+}
+
+func validateIdempotencyKey(key *string) error {
+	if key != nil && (len(*key) == 0 || len(*key) > 128 || !utf8.ValidString(*key)) {
+		return status.Error(codes.InvalidArgument, "idempotency_key must contain 1..128 UTF-8 bytes")
 	}
 	return nil
 }

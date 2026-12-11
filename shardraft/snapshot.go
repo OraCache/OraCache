@@ -16,11 +16,13 @@ import (
 // The cache checkpoint stays opaque. A length-prefixed metadata envelope avoids
 // base64-encoding the cache a second time and retains peer URLs after compaction.
 type snapshotMetadata struct {
-	Version    int
-	Index      uint64
-	Peers      map[uint64]Peer
-	Removed    map[uint64]bool
-	Operations map[string]membershipRecord
+	Version           int
+	Index             uint64
+	Peers             map[uint64]Peer
+	Removed           map[uint64]bool
+	Operations        map[string]membershipRecord
+	IdempotencyPolicy string `json:",omitempty"`
+	IdempotencyClock  uint64 `json:",omitempty"`
 }
 
 type checkpointResult struct {
@@ -76,6 +78,12 @@ func (n *Instance) maybeCheckpoint() error {
 	result.conf.Learners = slices.Clone(n.conf.Learners)
 	result.conf.LearnersNext = slices.Clone(n.conf.LearnersNext)
 	meta := snapshotMetadata{Version: 1, Index: n.configIndex, Peers: maps.Clone(n.peers), Removed: maps.Clone(n.removed), Operations: maps.Clone(n.operations)}
+
+	if n.idempotencyEnabled {
+		meta.Version = 2
+		meta.IdempotencyPolicy = n.cfg.IdempotencyPolicy
+		meta.IdempotencyClock = n.idempotencyClock
+	}
 
 	var encode func(context.Context, io.Writer) error
 	if machine, ok := n.cache.(checkpointCapturer); ok {
@@ -153,8 +161,11 @@ func (n *Instance) restoreSnapshot(data []byte) error {
 	if err := json.Unmarshal(data[4:4+size], &meta); err != nil {
 		return err
 	}
-	if meta.Version != 1 || meta.Peers == nil || meta.Removed == nil || meta.Operations == nil {
+	if (meta.Version != 1 && meta.Version != 2) || meta.Peers == nil || meta.Removed == nil || meta.Operations == nil {
 		return fmt.Errorf("invalid snapshot metadata")
+	}
+	if meta.Version == 2 && (meta.IdempotencyPolicy == "" || meta.IdempotencyPolicy != n.cfg.IdempotencyPolicy) {
+		return fmt.Errorf("snapshot requires matching idempotency_v1 settings")
 	}
 	if err := n.cache.Restore(data[4+size:]); err != nil {
 		return err
@@ -168,5 +179,6 @@ func (n *Instance) restoreSnapshot(data []byte) error {
 		}
 	}
 	n.removed, n.operations, n.configIndex = meta.Removed, meta.Operations, meta.Index
+	n.idempotencyEnabled, n.idempotencyClock, n.enableIndex = meta.Version == 2, meta.IdempotencyClock, 0
 	return nil
 }

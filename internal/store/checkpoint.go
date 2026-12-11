@@ -119,16 +119,17 @@ func (s *Store) Restore(data []byte) error {
 			return fmt.Errorf("store: checkpoint has an empty or duplicate key")
 		}
 		if n := len(k.Versions); n == 0 || n > s.cfg.MaxVersions {
-			return fmt.Errorf("store: checkpoint key %q has %d versions", k.Key, n)
+			return fmt.Errorf("store: checkpoint entry has %d versions", n)
 		}
 		e := &entry{key: k.Key}
 		var prev uint64
 		for _, v := range k.Versions {
 			if v.Rev <= prev || v.Rev > c.Seq || len(v.Data) > s.cfg.MaxValueBytes {
-				return fmt.Errorf("store: checkpoint key %q has an invalid version", k.Key)
+				return fmt.Errorf("store: checkpoint entry has an invalid version")
 			}
 			prev = v.Rev
-			e.versions = append(e.versions, Version{Rev: v.Rev, Data: clone(v.Data)})
+			// The decoder owns the bytes, so the restored Store can take them.
+			e.versions = append(e.versions, Version{Rev: v.Rev, Data: v.Data})
 		}
 		e.size = e.computeSize()
 		used += e.size

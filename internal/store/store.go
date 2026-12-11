@@ -158,6 +158,14 @@ func (s *Store) lookup(key string, rev uint64, touch bool) GetResult {
 	return GetResult{Status: GetVersionNotFound, LatestRev: latest}
 }
 
+// CanAllocateRevisions checks whether the sequence can accommodate count
+// writes. The Raft owner serializes the reservation and the writes it covers.
+func (s *Store) CanAllocateRevisions(count int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return uint64(count) <= math.MaxUint64-s.seq
+}
+
 func (s *Store) Put(key string, data []byte, expectedRev *uint64) (PutResult, error) {
 	if len(data) > s.cfg.MaxValueBytes {
 		return PutResult{Status: PutTooLarge}, nil

@@ -355,8 +355,16 @@ func (f *Forwarder) BatchPut(ctx context.Context, r *pb.BatchPutRequest) (*pb.Ba
 		return nil, err
 	}
 	var out *pb.BatchPutResponse
-	err = f.forward(ctx, p, true, "batch_put", func(ctx context.Context, c pb.CacheGatewayClient, _ string) (err error) {
+	err = f.forward(ctx, p, true, "batch_put", func(ctx context.Context, c pb.CacheGatewayClient, addr string) (err error) {
 		out, err = c.BatchPut(ctx, r)
+		if err == nil && r.GetIdempotencyKey() != "" {
+			by := f.served(addr, true, p)
+			for _, item := range out.Items {
+				if item.ServedBy == nil {
+					item.ServedBy = by
+				}
+			}
+		}
 		return err
 	})
 	return out, err

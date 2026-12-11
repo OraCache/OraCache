@@ -3,17 +3,10 @@ FROM golang:1.27.3-alpine AS build
 WORKDIR /src
 ENV GOWORK=off
 COPY go.mod go.sum ./
-COPY gen/go.mod gen/go.sum ./gen/
 RUN go mod download
 COPY gen ./gen
 COPY cmd/storage-node ./cmd/storage-node
-COPY internal/cpagent ./internal/cpagent
-COPY internal/cpconfig ./internal/cpconfig
-COPY internal/cpmetrics ./internal/cpmetrics
-COPY internal/membershipapi ./internal/membershipapi
-COPY internal/node ./internal/node
-COPY internal/replication ./internal/replication
-COPY internal/store ./internal/store
+COPY internal ./internal
 COPY shardraft ./shardraft
 RUN CGO_ENABLED=0 go build -trimpath -o /storage-node ./cmd/storage-node
 

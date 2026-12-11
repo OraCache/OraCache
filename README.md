@@ -436,7 +436,7 @@ make test-e2e
 Локальный Go CLI и синхронный in-memory gRPC сервер по
 [`proto/cache/gateway.proto`](proto/cache/gateway.proto). Реализованы все пять
 RPC `CacheGateway`: `Get`, `Put`, `Delete`, `BatchGet`, `BatchPut`. CLI предоставляет
-`get`, `put`, `delete`; batch доступен через сгенерированный Go клиент.
+`get`, `put`, `delete` и защищённый `batch-put`.
 
 > **Намеренное упрощение: времени нет, память бесконечна.** Нет TTL,
 > продления TTL, hard expiry, ограничения числа версий, фонового удаления,
@@ -543,6 +543,60 @@ stdout содержит один JSON-ответ в формате `protojson`: 
 MISS, VERSION_NOT_FOUND, CONFLICT, NOT_FOUND тоже возвращаются JSON-ответом и
 кодом 0. Проверяйте поле `status`. Ошибки аргументов, файлов, превышение лимита
 на стороне CLI, недоступность сервера и ошибки gRPC дают ненулевой код выхода.
+
+### Защищённые мутации и Go SDK
+
+Для `put` и `delete` передайте `--idempotency-key` или `--max-attempts`,
+чтобы включить дедупликацию. `batch-put` всегда отправляет один ID
+на всю пачку. Во всех трёх случаях CLI печатает `idempotency_key` в stderr до
+отправки. Формат stdout — прежний protobuf JSON ответа. У
+`batch-put` вход — protobuf JSON `BatchPutRequest` с base64 в поле
+`data`. ID можно указать в JSON пачки или через `--idempotency-key`.
+Вся пачка должна принадлежать одной Partition.
+
+Дедупликация доступна в обычных RPC `Put`, `Delete` и `BatchPut`
+при переданном опциональном поле `idempotency_key`.
+
+```sh
+oracache put --max-attempts=3 --expected-rev=0 profile:42 @profile.bin
+# При неизвестном исходе возьмите ID из stderr и отправьте те же данные и условие.
+oracache put --idempotency-key="$SAVED_ID" --expected-rev=0 profile:42 @profile.bin
+oracache delete --idempotency-key="$DELETE_ID" --rev=1 profile:42
+oracache batch-put --idempotency-key="$BATCH_ID" @batch.json
+```
+
+Go-клиент доступен как `github.com/OraCache/oracache/sdk`. Создайте
+его через `sdk.New(gatewayv1.NewCacheGatewayClient(conn), sdk.Options{})`.
+По умолчанию SDK делает до трёх попыток, выделяет до 1,5 с на попытку
+и до 5 с на весь вызов с учётом `context`. Лимиты настраиваются в `sdk.Options`.
+`MaxAttempts: 1` отключает
+повторы. SDK возвращает `*sdk.IncompatibleError` с ID при
+`Unimplemented`. Ошибка `*sdk.OutcomeUnknownError` содержит `Key`
+и `Cause`, если запрос мог примениться.
+
+Для восстановления после завершения процесса вызовите
+`sdk.NewIdempotencyKey()` и сохраните ID вместе с исходной мутацией в
+своей БД **до** сетевой отправки. Передайте сохранённые ID и параметры
+в `client.Put`, `client.Delete` или `client.BatchPut`. Автоматический
+ID живёт в памяти вызова, пока приложение его не сохранило.
+
+У Kafka Consumer ID можно получить из стабильной идентичности сообщения
+и логической мутации. Создайте тот же ID при повторной доставке:
+
+```go
+id := fmt.Sprintf("kafka:%x", sha256.Sum256([]byte(
+    fmt.Sprintf("%q/%q/%d/%d/%q", clusterID, topic, partition, offset, "cache-put-v1"),
+)))
+out, err := client.Put(ctx, originalPut, id)
+if err != nil {
+    return err // Offset остаётся неподтверждённым.
+}
+return commitOffset(ctx, message, out) // Приложение учитывает доменный статус.
+```
+
+Стабильный Kafka ID защищает в пределах окна той же master Raft Group.
+Порядок включения и границы гарантии описаны в
+[ADR-006](docs/ADR-006-idempotent-mutations.md).
 
 ### Семантика локального кэша
 

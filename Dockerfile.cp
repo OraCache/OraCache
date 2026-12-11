@@ -3,7 +3,6 @@ FROM golang:1.27.3-alpine AS build
 WORKDIR /src
 ENV GOWORK=off CGO_ENABLED=0
 COPY go.mod go.sum ./
-COPY gen/go.mod gen/go.sum ./gen/
 RUN go mod download
 COPY gen ./gen
 COPY internal ./internal
