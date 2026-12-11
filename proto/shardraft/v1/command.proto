@@ -1,0 +1,73 @@
+syntax = "proto3";
+
+package shardraft.v1;
+
+option go_package = "github.com/OraCache/oracache/gen/shardraft/v1;shardraftv1";
+
+import "cache/gateway.proto";
+
+// Internal commands applied through the master region's shard Raft group.
+
+// The master leader supplies the deadline before proposing the command.
+message PutWithExpirationRequest {
+  gateway.v1.PutRequest request = 1;
+  int64 expires_at_unix_ms = 2;
+}
+
+message BatchPutWithExpirationRequest {
+  gateway.v1.BatchPutRequest request = 1;
+  int64 expires_at_unix_ms = 2;
+}
+
+// Describes a successful read of an actual retained revision.
+// observed_rev must be nonzero, including when Get requested rev=0.
+message KeyTouch {
+  string key = 1;
+  uint64 observed_rev = 2;
+}
+
+// Touches are applied in their explicit list order.
+// Each valid touch extends the shared key deadline and promotes the key.
+// An earlier deadline never shortens the existing deadline.
+message TouchBatchRequest {
+  repeated KeyTouch touches = 1;
+  int64 expires_at_unix_ms = 2;
+}
+
+message TouchBatchResponse {}
+
+// Deletes whole keys, including all their versions.
+// The cutoff is supplied by the master leader before Raft proposal.
+message ExpireRequest {
+  int64 cutoff_unix_ms = 1;
+  uint32 limit = 2;
+}
+
+message ExpireResponse {
+  repeated string expired_keys = 1;
+}
+
+service ReadBatchService {
+  rpc ReportReads(ReportReadsRequest) returns (ReportReadsResponse);
+}
+
+message ReportReadsRequest {
+  string source_region = 1;
+  string source_group_id = 2;
+  string source_node_id = 3;
+
+  string target_region = 4;
+  string target_group_id = 5;
+  uint32 shard_id = 6;
+
+  // Unique identifier generated once per batch and preserved across retries.
+  string batch_id = 7;
+
+  repeated KeyTouch touches = 8;
+}
+
+message ReportReadsResponse {
+  // Number of observations accepted into the master's local buffer.
+  // Buffered observations may be lost before Raft commit.
+  uint32 accepted = 1;
+}

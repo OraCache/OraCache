@@ -100,6 +100,13 @@ func NewInstance(cfg Config, cache StateMachine, transport Transport) (*Instance
 	if cache == nil || transport == nil {
 		return nil, fmt.Errorf("cache and transport are required")
 	}
+
+	if cfg.TTL > 0 {
+		if _, ok := cache.(TTLStateMachine); !ok {
+			return nil, fmt.Errorf("TTL requires a TTLStateMachine")
+		}
+	}
+
 	storage := raft.NewMemoryStorage()
 	raw, err := raft.NewRawNode(&raft.Config{
 		ID: cfg.PeerID, Storage: storage,
@@ -376,6 +383,12 @@ func (n *Instance) accept(r request) {
 		r.reply <- result{err: &NotLeaderError{LeaderID: s.Lead, Address: n.peers[s.Lead].Address, Term: s.Term}}
 		return
 	}
+	prepared, err := n.prepareTTLWrite(r)
+	if err != nil {
+		r.reply <- result{err: err}
+		return
+	}
+	r = prepared
 	if n.sequence == math.MaxUint64 {
 		r.reply <- result{err: status.Error(codes.ResourceExhausted, "proposal sequence exhausted")}
 		return

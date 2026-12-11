@@ -3,6 +3,7 @@ package node_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
+	spb "github.com/OraCache/oracache/gen/shardraft/v1"
 	"github.com/OraCache/oracache/internal/node"
 	"github.com/OraCache/oracache/internal/replication"
 	"github.com/OraCache/oracache/internal/store"
@@ -144,6 +146,11 @@ type memCluster struct {
 
 func newMemCluster(t *testing.T) *memCluster {
 	t.Helper()
+	return newMemClusterWithTTL(t, 0)
+}
+
+func newMemClusterWithTTL(t *testing.T, ttl time.Duration) *memCluster {
+	t.Helper()
 	c := &memCluster{network: shardraft.NewMemoryNetwork()}
 	peers := []shardraft.Peer{{ID: 1}, {ID: 2}, {ID: 3}}
 	for i := range peers {
@@ -153,6 +160,7 @@ func newMemCluster(t *testing.T) *memCluster {
 			TickInterval: 10 * time.Millisecond, ElectionTicks: 15, HeartbeatTicks: 1,
 			RequestTimeout: 3 * time.Second, SendTimeout: 100 * time.Millisecond, SnapshotEntries: 8,
 			Logger: &raft.DefaultLogger{Logger: log.New(io.Discard, "", 0)},
+			TTL:    ttl,
 		}, sm, c.network)
 		if err != nil {
 			t.Fatal(err)
@@ -259,4 +267,98 @@ func TestLaggingFollowerRestoresStoreSnapshot(t *testing.T) {
 	}
 	want, _ = c.stores[leader.Status().PeerID-1].Checkpoint()
 	eventually(t, "identical after post-snapshot write", func() bool { return c.converged(want) })
+}
+
+func TestPublicWritesReceiveExpirationDeadlines(t *testing.T) {
+	const ttl = 30 * time.Second
+
+	ctx := context.Background()
+	c := newMemClusterWithTTL(t, ttl)
+	leader := c.leader(t)
+
+	putBefore := time.Now().Add(ttl).UnixMilli()
+	put, err := leader.Put(ctx, &pb.PutRequest{
+		Key:  "a",
+		Data: []byte("one"),
+	})
+	putAfter := time.Now().Add(ttl).UnixMilli()
+
+	if err != nil || put.GetStatus() != pb.PutStatus_PUT_STATUS_OK {
+		t.Fatalf("put: %v, %v", put, err)
+	}
+
+	batchBefore := time.Now().Add(ttl).UnixMilli()
+	batch, err := leader.BatchPut(ctx, &pb.BatchPutRequest{
+		Items: []*pb.PutRequest{
+			{Key: "b", Data: []byte("two")},
+			{Key: "c", Data: []byte("three")},
+		},
+	})
+	batchAfter := time.Now().Add(ttl).UnixMilli()
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.Items) != 2 {
+		t.Fatalf("batch response: %v", batch)
+	}
+	for _, item := range batch.Items {
+		if item.GetStatus() != pb.PutStatus_PUT_STATUS_OK {
+			t.Fatalf("batch item: %v", item)
+		}
+	}
+
+	leaderStore := c.stores[int(leader.Status().PeerID)-1]
+	checkpoint, err := leaderStore.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "public write deadlines converge", func() bool {
+		return c.converged(checkpoint)
+	})
+
+	var saved struct {
+		Keys []struct {
+			Key       string `json:"key"`
+			ExpiresAt int64  `json:"expires_at"`
+		} `json:"keys"`
+	}
+	if err := json.Unmarshal(checkpoint, &saved); err != nil {
+		t.Fatal(err)
+	}
+
+	deadlines := make(map[string]int64)
+	for _, key := range saved.Keys {
+		deadlines[key.Key] = key.ExpiresAt
+	}
+	if len(deadlines) != 3 {
+		t.Fatalf("expected three keys: %v", deadlines)
+	}
+
+	if deadline := deadlines["a"]; deadline < putBefore || deadline > putAfter {
+		t.Fatalf("Put deadline %d outside [%d, %d]", deadline, putBefore, putAfter)
+	}
+	for _, key := range []string{"b", "c"} {
+		deadline := deadlines[key]
+		if deadline < batchBefore || deadline > batchAfter {
+			t.Fatalf(
+				"BatchPut key %q deadline %d outside [%d, %d]",
+				key, deadline, batchBefore, batchAfter,
+			)
+		}
+	}
+	if deadlines["b"] != deadlines["c"] {
+		t.Fatal("one BatchPut received different deadlines")
+	}
+
+	expired, err := leader.Expire(ctx, &spb.ExpireRequest{
+		CutoffUnixMs: putBefore - 1,
+		Limit:        10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(expired.ExpiredKeys) != 0 {
+		t.Fatalf("keys expired too early: %v", expired.ExpiredKeys)
+	}
 }

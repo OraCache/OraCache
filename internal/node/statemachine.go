@@ -31,13 +31,14 @@ type StateMachine struct {
 	s             *store.Store
 	replication   *replication.State
 	outboxPending atomic.Int64
+	reads         *readBuffer
 }
 
 var _ shardraft.StateMachine = (*StateMachine)(nil)
 
 // NewStateMachine wraps s. The store must be private to the Raft instance.
 func NewStateMachine(s *store.Store, replication *replication.State) *StateMachine {
-	return &StateMachine{s: s, replication: replication}
+	return &StateMachine{s: s, replication: replication, reads: newReadBuffer(defaultReadBufferCapacity)}
 }
 
 func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOption) (*pb.GetResponse, error) {
@@ -47,6 +48,7 @@ func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOp
 	res := m.s.Peek(r.Key, r.Rev)
 	switch res.Status {
 	case store.GetHit:
+		m.reads.record(r.Key, res.Version.Rev)
 		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_HIT, Rev: res.Version.Rev, Data: res.Version.Data, LatestRev: res.LatestRev}, nil
 	case store.GetVersionNotFound:
 		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_VERSION_NOT_FOUND, LatestRev: res.LatestRev}, nil
@@ -56,6 +58,10 @@ func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOp
 }
 
 func (m *StateMachine) Put(_ context.Context, r *pb.PutRequest, _ ...grpc.CallOption) (*pb.PutResponse, error) {
+	return m.put(r, 0)
+}
+
+func (m *StateMachine) put(r *pb.PutRequest, expiresAt int64) (*pb.PutResponse, error) {
 	if r.GetKey() == "" {
 		return nil, errEmptyKey
 	}
@@ -67,7 +73,13 @@ func (m *StateMachine) Put(_ context.Context, r *pb.PutRequest, _ ...grpc.CallOp
 	if err := m.replication.CanWrite(); err != nil {
 		return nil, err
 	}
-	res, err := m.s.Put(r.Key, r.Data, r.ExpectedRev)
+	var res store.PutResult
+	var err error
+	if expiresAt > 0 {
+		res, err = m.s.PutWithExpiration(r.Key, r.Data, r.ExpectedRev, expiresAt)
+	} else {
+		res, err = m.s.Put(r.Key, r.Data, r.ExpectedRev)
+	}
 	if err != nil {
 		if errors.Is(err, store.ErrRevisionsExhausted) {
 			return nil, status.Error(codes.ResourceExhausted, err.Error())

@@ -80,6 +80,7 @@ type Config struct {
 	SnapshotEntries uint64
 	Logger          raft.Logger
 	Observer        Observer
+	TTL             time.Duration
 }
 
 func (c Config) normalized() (Config, error) {
@@ -141,6 +142,10 @@ func (c Config) normalized() (Config, error) {
 	}
 	if c.MaxWireBytes < int64(c.MaxCommandBytes)+wireOverhead {
 		return c, fmt.Errorf("Raft wire limit must fit the command limit plus message overhead")
+	}
+
+	if c.TTL < 0 {
+		return c, fmt.Errorf("write TTL must be nonnegative")
 	}
 	return c, nil
 }

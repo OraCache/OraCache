@@ -6,20 +6,21 @@ import (
 	"fmt"
 )
 
-const checkpointFormat = 1
+const checkpointFormat = 2
 
 type checkpoint struct {
 	Format int    `json:"format"`
 	Config Config `json:"config"`
 	// Seq is the global revision counter; it also covers deleted revisions.
 	Seq uint64 `json:"seq"`
-	// Keys are ordered from most to least recently written (LRU front to back).
+	// Keys are ordered from most to least recently used (LRU front to back).
 	Keys []checkpointKey `json:"keys"`
 }
 
 type checkpointKey struct {
-	Key      string              `json:"key"`
-	Versions []checkpointVersion `json:"versions"`
+	Key       string              `json:"key"`
+	Versions  []checkpointVersion `json:"versions"`
+	ExpiresAt int64               `json:"expires_at"`
 }
 
 type checkpointVersion struct {
@@ -35,9 +36,16 @@ func (s *Store) Checkpoint() ([]byte, error) {
 	c := checkpoint{Format: checkpointFormat, Config: s.cfg, Seq: s.seq, Keys: make([]checkpointKey, 0, len(s.entries))}
 	for el := s.lru.Front(); el != nil; el = el.Next() {
 		e := el.Value.(*entry)
-		k := checkpointKey{Key: e.key, Versions: make([]checkpointVersion, len(e.versions))}
+		k := checkpointKey{
+			Key:       e.key,
+			Versions:  make([]checkpointVersion, len(e.versions)),
+			ExpiresAt: e.expiresAt,
+		}
 		for i, v := range e.versions {
-			k.Versions[i] = checkpointVersion{Rev: v.Rev, Data: v.Data}
+			k.Versions[i] = checkpointVersion{
+				Rev:  v.Rev,
+				Data: v.Data,
+			}
 		}
 		c.Keys = append(c.Keys, k)
 	}
@@ -68,7 +76,13 @@ func (s *Store) Restore(data []byte) error {
 		if n := len(k.Versions); n == 0 || n > s.cfg.MaxVersions {
 			return fmt.Errorf("store: checkpoint key %q has %d versions", k.Key, n)
 		}
-		e := &entry{key: k.Key}
+		if k.ExpiresAt < 0 {
+			return fmt.Errorf(
+				"store: checkpoint key %q has an invalid expiration deadline",
+				k.Key,
+			)
+		}
+		e := &entry{key: k.Key, expiresAt: k.ExpiresAt}
 		var prev uint64
 		for _, v := range k.Versions {
 			if v.Rev <= prev || v.Rev > c.Seq || len(v.Data) > s.cfg.MaxValueBytes {

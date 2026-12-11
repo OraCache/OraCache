@@ -56,7 +56,11 @@ func TestRestoreRejectsBadCheckpointsAndKeepsState(t *testing.T) {
 	other := newStore(t, Config{MaxVersions: 3})
 	otherData, _ := other.Checkpoint()
 
-	hdr := `"format":1,"config":{"MaxVersions":2,"MaxBytes":268435456,"MaxValueBytes":10240}`
+	hdr := fmt.Sprintf(
+		`"format":%d,"config":{"MaxVersions":2,"MaxBytes":%d,"MaxValueBytes":10240}`,
+		checkpointFormat,
+		s.Config().MaxBytes,
+	)
 	bad := map[string]string{
 		"garbage":      "{",
 		"format":       `{"format":9}`,

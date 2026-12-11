@@ -78,10 +78,11 @@ type Stats struct {
 }
 
 type entry struct {
-	key      string
-	versions []Version
-	size     int64
-	elem     *list.Element
+	key       string
+	versions  []Version
+	expiresAt int64 // Unix milliseconds. Used by master region only.
+	size      int64
+	elem      *list.Element
 }
 
 func (e *entry) latest() uint64 { return e.versions[len(e.versions)-1].Rev }
@@ -143,22 +144,40 @@ func (s *Store) lookup(key string, rev uint64, touch bool) GetResult {
 	if e == nil {
 		return GetResult{Status: GetMiss}
 	}
-	if touch {
-		s.lru.MoveToFront(e.elem)
-	}
+
 	latest := e.latest()
 	if rev == 0 {
 		rev = latest
 	}
 	for _, v := range e.versions {
 		if v.Rev == rev {
+			if touch {
+				s.lru.MoveToFront(e.elem)
+			}
+
 			return GetResult{Status: GetHit, Version: Version{Rev: v.Rev, Data: clone(v.Data)}, LatestRev: latest}
 		}
 	}
 	return GetResult{Status: GetVersionNotFound, LatestRev: latest}
 }
 
+// Put stores data without expiration metadata.
+// The master StateMachine will use PutWithExpiration instead.
 func (s *Store) Put(key string, data []byte, expectedRev *uint64) (PutResult, error) {
+	return s.put(key, data, expectedRev, 0)
+}
+
+// PutWithExpiration stores a version and extends the shared key deadline.
+// expiresAt is an absolute deadline in Unix milliseconds.
+// The caller must supply a replicated deadline.
+func (s *Store) PutWithExpiration(key string, data []byte, expectedRev *uint64, expiresAt int64) (PutResult, error) {
+	if expiresAt <= 0 {
+		return PutResult{}, fmt.Errorf("store: expiration deadline must be positive")
+	}
+	return s.put(key, data, expectedRev, expiresAt)
+}
+
+func (s *Store) put(key string, data []byte, expectedRev *uint64, expiresAt int64) (PutResult, error) {
 	if len(data) > s.cfg.MaxValueBytes {
 		return PutResult{Status: PutTooLarge}, nil
 	}
@@ -187,6 +206,11 @@ func (s *Store) Put(key string, data []byte, expectedRev *uint64) (PutResult, er
 	} else {
 		s.lru.MoveToFront(e.elem)
 	}
+
+	if expiresAt > e.expiresAt {
+		e.expiresAt = expiresAt
+	}
+
 	e.versions = append(e.versions, Version{Rev: rev, Data: clone(data)})
 	if extra := len(e.versions) - s.cfg.MaxVersions; extra > 0 {
 		e.versions = append([]Version(nil), e.versions[extra:]...)

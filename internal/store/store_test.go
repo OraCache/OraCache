@@ -337,3 +337,87 @@ func TestConcurrentAccess(t *testing.T) {
 	wg.Wait()
 	checkInvariants(t, s)
 }
+
+func TestPutWithExpirationAndRestore(t *testing.T) {
+	s := newStore(t, Config{})
+
+	first, err := s.PutWithExpiration("k", []byte("old"), nil, 10_000)
+	if err != nil || first.Status != PutOK {
+		t.Fatalf("first put: %+v, %v", first, err)
+	}
+
+	second, err := s.PutWithExpiration("k", []byte("new"), nil, 20_000)
+	if err != nil || second.Status != PutOK {
+		t.Fatalf("second put: %+v, %v", second, err)
+	}
+
+	data, err := s.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	restored := newStore(t, Config{})
+	if err := restored.Restore(data); err != nil {
+		t.Fatal(err)
+	}
+
+	versions := restored.entries["k"].versions
+	if len(versions) != 2 {
+		t.Fatalf("version count = %d, want 2", len(versions))
+	}
+	if got := restored.entries["k"].expiresAt; got != 20_000 {
+		t.Fatalf("key deadline = %d, want 20000", got)
+	}
+
+	for _, tc := range []struct {
+		rev  uint64
+		data string
+	}{
+		{first.Rev, "old"},
+		{second.Rev, "new"},
+	} {
+		got := restored.Peek("k", tc.rev)
+		if got.Status != GetHit || string(got.Version.Data) != tc.data {
+			t.Fatalf("restored version %d: %+v", tc.rev, got)
+		}
+	}
+
+	checkInvariants(t, restored)
+}
+
+func TestRejectedPutWithExpirationKeepsState(t *testing.T) {
+	s := newStore(t, Config{MaxValueBytes: 4})
+	if _, err := s.PutWithExpiration("k", []byte("old"), nil, 10_000); err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := s.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, deadline := range []int64{0, -1} {
+		if _, err := s.PutWithExpiration("k", []byte("new"), nil, deadline); err == nil {
+			t.Fatalf("accepted invalid deadline %d", deadline)
+		}
+	}
+
+	wrongRev := uint64(99)
+	conflict, err := s.PutWithExpiration("k", []byte("new"), &wrongRev, 20_000)
+	if err != nil || conflict.Status != PutConflict {
+		t.Fatalf("expected conflict: %+v, %v", conflict, err)
+	}
+
+	large, err := s.PutWithExpiration("k", []byte("12345"), nil, 20_000)
+	if err != nil || large.Status != PutTooLarge {
+		t.Fatalf("expected too large: %+v, %v", large, err)
+	}
+
+	after, err := s.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("rejected writes changed data, deadlines, revision sequence or LRU")
+	}
+}
