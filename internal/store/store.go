@@ -159,6 +159,15 @@ func (s *Store) lookup(key string, rev uint64, touch bool) GetResult {
 }
 
 func (s *Store) Put(key string, data []byte, expectedRev *uint64) (PutResult, error) {
+	return s.PutWithAdmission(key, data, expectedRev, nil)
+}
+
+// PutWithAdmission plans the write and its evictions before changing any state.
+// After validation, admit is called once with the evicted keys in LRU order,
+// followed by the written key. An error leaves values, revisions and
+// LRU order unchanged. The callback runs under the store lock and must not call
+// back into Store. After admission the write cannot fail.
+func (s *Store) PutWithAdmission(key string, data []byte, expectedRev *uint64, admit func([]string) error) (PutResult, error) {
 	if len(data) > s.cfg.MaxValueBytes {
 		return PutResult{Status: PutTooLarge}, nil
 	}
@@ -177,22 +186,51 @@ func (s *Store) Put(key string, data []byte, expectedRev *uint64) (PutResult, er
 	if s.seq == math.MaxUint64 {
 		return PutResult{}, ErrRevisionsExhausted
 	}
-	s.seq++
-	rev := s.seq
+	rev := s.seq + 1
+	next := &entry{key: key}
+	used := s.used
+	if e != nil {
+		next.versions = append(next.versions, e.versions...)
+		used -= e.size
+	}
+	next.versions = append(next.versions, Version{Rev: rev, Data: clone(data)})
+	if extra := len(next.versions) - s.cfg.MaxVersions; extra > 0 {
+		next.versions = append([]Version(nil), next.versions[extra:]...)
+	}
+	used += next.computeSize()
+	var victims []*entry
+	for el := s.lru.Back(); used > s.cfg.MaxBytes && el != nil; el = el.Prev() {
+		victim := el.Value.(*entry)
+		if victim == e {
+			continue
+		}
+		victims = append(victims, victim)
+		used -= victim.size
+	}
+	for used > s.cfg.MaxBytes && len(next.versions) > 1 {
+		used -= int64(versionOverhead + len(next.versions[0].Data))
+		next.versions = append([]Version(nil), next.versions[1:]...)
+	}
+	if admit != nil {
+		keys := make([]string, 0, len(victims)+1)
+		for _, victim := range victims {
+			keys = append(keys, victim.key)
+		}
+		if err := admit(append(keys, key)); err != nil {
+			return PutResult{}, err
+		}
+	}
 
-	if e == nil {
-		e = &entry{key: key}
-		e.elem = s.lru.PushFront(e)
-		s.entries[key] = e
-	} else {
-		s.lru.MoveToFront(e.elem)
+	for _, victim := range victims {
+		s.remove(victim)
 	}
-	e.versions = append(e.versions, Version{Rev: rev, Data: clone(data)})
-	if extra := len(e.versions) - s.cfg.MaxVersions; extra > 0 {
-		e.versions = append([]Version(nil), e.versions[extra:]...)
+	if e != nil {
+		s.remove(e)
 	}
-	s.resize(e)
-	s.evict(e)
+	next.elem = s.lru.PushFront(next)
+	s.entries[key] = next
+	s.resize(next)
+	s.seq = rev
 	return PutResult{Status: PutOK, Rev: rev}, nil
 }
 
