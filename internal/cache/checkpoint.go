@@ -1,8 +1,11 @@
 package cache
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"maps"
 )
 
 type checkpoint struct {
@@ -16,14 +19,28 @@ type checkpointEntry struct {
 }
 
 // Checkpoint includes counters of deleted keys, so restore never reuses revisions.
-func (s *Server) Checkpoint() ([]byte, error) {
+func (s *Server) freeze() checkpoint {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c := checkpoint{Format: 1, Keys: make(map[string]checkpointEntry, len(s.keys))}
 	for k, e := range s.keys {
-		c.Keys[k] = checkpointEntry{Sequence: e.sequence, Versions: e.versions}
+		c.Keys[k] = checkpointEntry{Sequence: e.sequence, Versions: maps.Clone(e.versions)}
 	}
-	return json.Marshal(c)
+	return c
+}
+
+func (s *Server) Checkpoint() ([]byte, error) {
+	return json.Marshal(s.freeze())
+}
+
+func (s *Server) CaptureCheckpoint() func(context.Context, io.Writer) error {
+	c := s.freeze()
+	return func(ctx context.Context, w io.Writer) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return json.NewEncoder(w).Encode(c)
+	}
 }
 
 // Restore validates into temporary state and replaces the entire cache atomically.

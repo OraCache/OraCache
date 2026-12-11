@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"testing"
 
@@ -133,5 +134,50 @@ func TestRestorePartitionRejectsRowCountMismatch(t *testing.T) {
 
 	if err := dst.RestorePartition(empty, 0, 1, 1); err == nil {
 		t.Fatal("restore accepted empty data for a nonempty partition")
+	}
+}
+
+func TestFrozenCheckpointSurvivesMutationsAndRestore(t *testing.T) {
+	s := newStore(t, Config{MaxVersions: 5})
+	for _, v := range []string{"one", "two", "three", "four"} {
+		put(t, s, "key", v, nil)
+	}
+	put(t, s, "other", "old", nil)
+	want, err := s.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	encode := s.CaptureCheckpoint()
+	s.Delete("key", 4)
+	put(t, s, "key", "changed", nil)
+	s.Delete("key", 2)
+	s.Get("other", 0)
+	if err := s.ReplaceVersions("key", []Version{{Rev: 42, Data: []byte("replacement")}}); err != nil {
+		t.Fatal(err)
+	}
+	s.Delete("other", 0)
+	empty := newStore(t, s.Config())
+	data, err := empty.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Restore(data); err != nil {
+		t.Fatal(err)
+	}
+	var got bytes.Buffer
+	if err := encode(context.Background(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(want, got.Bytes()) {
+		t.Fatal("frozen order, history or counter changed")
+	}
+	if err := s.Restore(got.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if v := s.Peek("key", 2); string(v.Version.Data) != "two" || v.LatestRev != 4 {
+		t.Fatal(v)
+	}
+	if r := put(t, s, "key", "five", nil); r.Rev != 6 {
+		t.Fatal(r)
 	}
 }

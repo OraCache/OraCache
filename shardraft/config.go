@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"sort"
 	"time"
 
@@ -179,7 +180,22 @@ type LocalCache interface {
 }
 
 // AdaptCache adapts a local cache, such as internal/cache.Server.
-func AdaptCache(c LocalCache) StateMachine { return localCacheAdapter{c} }
+func AdaptCache(c LocalCache) StateMachine {
+	adapter := localCacheAdapter{c}
+	if capture, ok := c.(checkpointCapturer); ok {
+		return struct {
+			localCacheAdapter
+			checkpointCapturer
+		}{adapter, capture}
+	}
+	return adapter
+}
+
+// Capture runs on the owner between applies. The returned encoder must own
+// a consistent read-only view, independent of all subsequent calls.
+type checkpointCapturer interface {
+	CaptureCheckpoint() func(context.Context, io.Writer) error
+}
 
 type localCacheAdapter struct{ LocalCache }
 
@@ -211,20 +227,29 @@ type MembershipTransport interface {
 	SetPeer(Peer) error
 }
 
+// CheckpointStats describes the last successfully published local checkpoint.
+type CheckpointStats struct {
+	Index                      uint64
+	Bytes                      int
+	StartUnixNano, EndUnixNano int64
+	CaptureNanos               int64
+}
+
 type Status struct {
-	RegionID      string
-	ShardID       uint32
-	GroupID       string
-	PeerID        uint64
-	Role          string
-	Term          uint64
-	LeaderID      uint64
-	CommitIndex   uint64
-	AppliedIndex  uint64
-	SnapshotIndex uint64
-	LastIndex     uint64
-	IsLearner     bool
-	Member        bool
+	LastCheckpoint CheckpointStats `json:",omitzero"`
+	RegionID       string
+	ShardID        uint32
+	GroupID        string
+	PeerID         uint64
+	Role           string
+	Term           uint64
+	LeaderID       uint64
+	CommitIndex    uint64
+	AppliedIndex   uint64
+	SnapshotIndex  uint64
+	LastIndex      uint64
+	IsLearner      bool
+	Member         bool
 	// Ready means initialized and applied through a known committed position.
 	// It is not a promise of freshness or current quorum availability.
 	Ready     bool
