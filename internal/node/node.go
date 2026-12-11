@@ -209,12 +209,15 @@ func New(cfg Config) (*Node, error) {
 		_ = json.NewEncoder(w).Encode(n.inst.Status())
 	})
 	n.httpSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	// Gets are served with payloads borrowed from the store (see
+	// borrowedGateway): every interceptor in this chain must treat responses as
+	// read-only.
 	interceptors := []grpc.UnaryServerInterceptor{cpmetrics.CacheRPCInterceptor(metrics.Prometheus())}
 	if n.agent != nil {
 		interceptors = append(interceptors, n.requireMasterForWrites)
 	}
 	n.grpcSrv = grpc.NewServer(grpc.MaxRecvMsgSize(16<<20), grpc.ChainUnaryInterceptor(interceptors...))
-	pb.RegisterCacheGatewayServer(n.grpcSrv, shardraft.GatewayServer(n.inst))
+	pb.RegisterCacheGatewayServer(n.grpcSrv, newBorrowedGateway(n.inst))
 	membershipv1.RegisterMembershipAdminServer(n.grpcSrv, &membershipServer{n: n})
 	if rc.SourceRegion != "" {
 		replicationv1.RegisterReplicationServiceServer(n.grpcSrv, &replication.Receiver{Destination: n.inst})

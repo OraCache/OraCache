@@ -1,0 +1,312 @@
+package store
+
+import (
+	"bufio"
+	"cmp"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"sync/atomic"
+
+	"github.com/google/btree"
+)
+
+// Image is an immutable point-in-time copy of a Store, either captured from a
+// live Store (writable) or read from a stream (installable). Encoding, little
+// endian, version 1:
+//
+//	header 64 bytes: "ORACARN1", MaxVersions u32, MaxValueBytes u32,
+//	  MaxBytes u64, seq u64, keys u64, records u64, recordBytes u64, orderBytes u64
+//	order table, orderBytes: keys from LRU front to back, each [len u32][key]
+//	records, recordBytes: the arena records of live versions, copied verbatim in
+//	  physical order with adjacent ranges coalesced
+//
+// Stale and deleted bytes are never written and values are not re-encoded.
+//
+// A captured image holds two copy-on-write clones: the recency tree, which
+// gives the order table, and the location tree of live records, which gives
+// the records. Both clones and their items are immutable, so the live Store
+// keeps mutating its own trees (path copying) while the image is written.
+type Image struct {
+	cfg                     Config
+	seq                     uint64
+	order                   *btree.BTreeG[recency]
+	locs                    *btree.BTreeG[loc]
+	keys, records           int64
+	recordBytes, orderBytes int64
+	size                    int64
+	writable                bool
+	detached                atomic.Pointer[detachedState]
+}
+
+type detachedState struct {
+	cfg Config
+	seq uint64
+	state
+}
+
+const (
+	imageMagic  = "ORACARN1"
+	imageHeader = 64
+)
+
+// Size is the exact encoded length.
+func (img *Image) Size() int64 { return img.size }
+
+// CaptureImage freezes the Store in O(1) under the mutex: two tree clones and
+// the incrementally kept counts. It does not depend on the number of keys or
+// versions. Later writes, deletes, eviction and reclamation never change the
+// bytes the image refers to: records are immutable, the segments they live in
+// are held by the cloned location tree through ordinary Go pointers, and the
+// live trees copy a shared node before changing it.
+func (s *Store) CaptureImage() *Image {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := &s.arena
+	img := &Image{
+		cfg:         s.cfg,
+		seq:         s.seq,
+		order:       s.order.Clone(),
+		locs:        a.locs.Clone(),
+		keys:        int64(len(s.entries)),
+		records:     int64(a.locs.Len()),
+		recordBytes: a.liveBytes,
+		orderBytes:  s.orderBytes,
+		writable:    true,
+	}
+	img.size = imageHeader + img.orderBytes + img.recordBytes
+	return img
+}
+
+// WriteImage streams the image. It can be called repeatedly, also concurrently.
+func (img *Image) WriteImage(ctx context.Context, w io.Writer) error {
+	if !img.writable {
+		return errors.New("store: image is not writable")
+	}
+	bw := bufio.NewWriterSize(w, 64<<10)
+	var h [imageHeader]byte
+	copy(h[:], imageMagic)
+	binary.LittleEndian.PutUint32(h[8:], uint32(img.cfg.MaxVersions))
+	binary.LittleEndian.PutUint32(h[12:], uint32(img.cfg.MaxValueBytes))
+	binary.LittleEndian.PutUint64(h[16:], uint64(img.cfg.MaxBytes))
+	binary.LittleEndian.PutUint64(h[24:], img.seq)
+	binary.LittleEndian.PutUint64(h[32:], uint64(img.keys))
+	binary.LittleEndian.PutUint64(h[40:], uint64(img.records))
+	binary.LittleEndian.PutUint64(h[48:], uint64(img.recordBytes))
+	binary.LittleEndian.PutUint64(h[56:], uint64(img.orderBytes))
+	bw.Write(h[:])
+
+	// Order table: keys from the most to the least recent.
+	var err error
+	var keys, orderBytes int64
+	img.order.Descend(func(it recency) bool {
+		if keys&1023 == 0 {
+			if err = ctx.Err(); err != nil {
+				return false
+			}
+		}
+		keys++
+		orderBytes += 4 + int64(len(it.key))
+		binary.LittleEndian.PutUint32(h[:4], uint32(len(it.key)))
+		bw.Write(h[:4])
+		_, err = bw.WriteString(it.key)
+		return err == nil
+	})
+	if err != nil {
+		return err
+	}
+
+	// Records: live ranges only, straight from the location tree in physical
+	// order. Adjacent records of one segment are written as one range.
+	var written, count int64
+	var run loc
+	flush := func() {
+		if run.seg != nil {
+			_, err = bw.Write(run.seg.buf[run.off : run.off+run.n])
+			written += int64(run.n)
+		}
+	}
+	img.locs.Ascend(func(l loc) bool {
+		if count&1023 == 0 {
+			if err = ctx.Err(); err != nil {
+				return false
+			}
+		}
+		count++
+		if run.seg == l.seg && run.off+run.n == l.off {
+			run.n += l.n
+			return true
+		}
+		flush()
+		run = l
+		return err == nil
+	})
+	if err != nil {
+		return err
+	}
+	flush()
+	if err != nil {
+		return err
+	}
+	if keys != img.keys || orderBytes != img.orderBytes || count != img.records || written != img.recordBytes {
+		return fmt.Errorf("store: image wrote %d keys, %d order bytes, %d records, %d record bytes; want %d, %d, %d, %d",
+			keys, orderBytes, count, written, img.keys, img.orderBytes, img.records, img.recordBytes)
+	}
+	return bw.Flush()
+}
+
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+// ReadImage reads exactly size bytes and validates everything into a detached
+// image. The live Store is not touched; RestoreImage installs the result. The
+// allocation follows the bytes that actually arrive, not the header's claims.
+func (s *Store) ReadImage(ctx context.Context, r io.Reader, size int64) (*Image, error) {
+	img, err := s.readImage(bufio.NewReaderSize(ctxReader{ctx, io.LimitReader(r, size)}, 64<<10), size)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, fmt.Errorf("store: read image: %w", err)
+	}
+	return img, nil
+}
+
+func (s *Store) readImage(r *bufio.Reader, size int64) (*Image, error) {
+	cfg := s.cfg
+	var h [imageHeader]byte
+	if size < imageHeader {
+		return nil, errors.New("image shorter than its header")
+	}
+	if _, err := io.ReadFull(r, h[:]); err != nil {
+		return nil, err
+	}
+	u32, u64 := binary.LittleEndian.Uint32, binary.LittleEndian.Uint64
+	if string(h[:8]) != imageMagic {
+		return nil, errors.New("bad image magic")
+	}
+	if u32(h[8:]) != uint32(cfg.MaxVersions) || u32(h[12:]) != uint32(cfg.MaxValueBytes) || u64(h[16:]) != uint64(cfg.MaxBytes) {
+		return nil, errors.New("image config differs from store config")
+	}
+	seq, keys, records, recordBytes, orderBytes := u64(h[24:]), u64(h[32:]), u64(h[40:]), u64(h[48:]), u64(h[56:])
+	total := uint64(size - imageHeader)
+	if orderBytes > total || recordBytes != total-orderBytes || keys > orderBytes/5 ||
+		records < keys || records > keys*uint64(cfg.MaxVersions) || records > recordBytes/recordHeader {
+		return nil, errors.New("inconsistent image section lengths")
+	}
+
+	st := newState(cfg)
+	front := make([]*entry, 0, min(keys, 1<<16)) // grows with the keys that arrive
+	var maxKey uint64
+	for left, i := orderBytes, uint64(0); i < keys; i++ {
+		var l [4]byte
+		if left < 5 {
+			return nil, errors.New("truncated order table")
+		}
+		if _, err := io.ReadFull(r, l[:]); err != nil {
+			return nil, err
+		}
+		n := uint64(u32(l[:]))
+		if n == 0 || n > left-4 {
+			return nil, errors.New("invalid key length")
+		}
+		key := make([]byte, n)
+		if _, err := io.ReadFull(r, key); err != nil {
+			return nil, err
+		}
+		if st.entries[string(key)] != nil {
+			return nil, errors.New("duplicate key")
+		}
+		e := &entry{key: string(key)}
+		front = append(front, e)
+		st.entries[e.key] = e
+		left -= 4 + n
+		maxKey = max(maxKey, n)
+		if i == keys-1 && left != 0 {
+			return nil, errors.New("order table has trailing bytes")
+		}
+	}
+	if keys == 0 && orderBytes != 0 {
+		return nil, errors.New("order table without keys")
+	}
+
+	var count uint64
+	for left := recordBytes; left > 0; count++ {
+		var rh [recordHeader]byte
+		if left < recordHeader {
+			return nil, errors.New("truncated record header")
+		}
+		if _, err := io.ReadFull(r, rh[:]); err != nil {
+			return nil, err
+		}
+		rev, klen, dlen := u64(rh[:]), uint64(u32(rh[8:])), uint64(u32(rh[12:]))
+		n := recordHeader + klen + dlen
+		if klen == 0 || klen > maxKey || dlen > uint64(cfg.MaxValueBytes) || n > left || n > maxRecord || rev == 0 || rev > seq {
+			return nil, errors.New("invalid record")
+		}
+		seg, off := st.arena.reserve(int(n))
+		copy(seg.buf[off:], rh[:])
+		if _, err := io.ReadFull(r, seg.buf[off+recordHeader:off+int(n)]); err != nil {
+			return nil, err
+		}
+		e := st.entries[string(seg.buf[off+recordHeader:off+recordHeader+int(klen)])]
+		if e == nil {
+			return nil, errors.New("record for a key outside the order table")
+		}
+		r := ref{seg, uint32(off), uint32(n)}
+		st.arena.track(r)
+		e.versions = append(e.versions, stored{Rev: rev, ref: r})
+		left -= n
+	}
+	if count != records {
+		return nil, errors.New("record count mismatch")
+	}
+	st.setOrder(front)
+	for _, e := range front {
+		slices.SortFunc(e.versions, func(a, b stored) int { return cmp.Compare(a.Rev, b.Rev) })
+		for i := 1; i < len(e.versions); i++ {
+			if e.versions[i-1].Rev == e.versions[i].Rev {
+				return nil, fmt.Errorf("key %q repeats a revision", e.key)
+			}
+		}
+		if len(e.versions) == 0 || len(e.versions) > cfg.MaxVersions {
+			return nil, fmt.Errorf("key %q has %d versions", e.key, len(e.versions))
+		}
+		e.size = e.computeSize()
+		st.used += e.size
+	}
+	if st.used > cfg.MaxBytes && !(len(st.entries) == 1 && records == 1) {
+		return nil, fmt.Errorf("image uses %d bytes, over the %d limit", st.used, cfg.MaxBytes)
+	}
+	img := &Image{size: size}
+	img.detached.Store(&detachedState{cfg: cfg, seq: seq, state: st})
+	return img, nil
+}
+
+// RestoreImage atomically replaces the whole state with a detached image. An
+// image installs once. On error the Store is unchanged.
+func (s *Store) RestoreImage(img *Image) error {
+	d := img.detached.Swap(nil)
+	if d == nil {
+		return errors.New("store: image is not installable")
+	}
+	if d.cfg != s.cfg {
+		return errors.New("store: image config differs from store config")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.seq, s.state = d.seq, d.state
+	return nil
+}

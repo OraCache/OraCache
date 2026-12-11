@@ -8,7 +8,7 @@ func (s *Store) Versions(key string) []Version {
 	var out []Version
 	if e := s.entries[key]; e != nil {
 		for _, v := range e.versions {
-			out = append(out, Version{Rev: v.Rev, Data: clone(v.Data)})
+			out = append(out, Version{Rev: v.Rev, Data: clone(v.ref.data())})
 		}
 	}
 	return out
@@ -19,15 +19,15 @@ func (s *Store) ReplaceVersions(key string, versions []Version) error {
 		return fmt.Errorf("store: invalid replacement key or version count")
 	}
 	var prev uint64
-	e := &entry{key: key}
+	size := int64(keyOverhead + len(key))
 	for _, v := range versions {
-		if v.Rev <= prev || len(v.Data) > s.cfg.MaxValueBytes {
+		if v.Rev <= prev || len(v.Data) > s.cfg.MaxValueBytes || int64(len(key))+int64(len(v.Data))+recordHeader > maxRecord {
 			return fmt.Errorf("store: invalid replacement version")
 		}
 		prev = v.Rev
-		e.versions = append(e.versions, Version{Rev: v.Rev, Data: clone(v.Data)})
+		size += int64(versionOverhead + len(v.Data))
 	}
-	if len(versions) > 1 && e.computeSize() > s.cfg.MaxBytes {
+	if len(versions) > 1 && size > s.cfg.MaxBytes {
 		return fmt.Errorf("store: replacement exceeds memory budget")
 	}
 	s.mu.Lock()
@@ -36,12 +36,17 @@ func (s *Store) ReplaceVersions(key string, versions []Version) error {
 		s.remove(old)
 	}
 	if len(versions) == 0 {
+		s.reclaim()
 		return nil
 	}
-	e.elem = s.lru.PushFront(e)
-	s.entries[key] = e
+	e := &entry{key: key}
+	for _, v := range versions {
+		e.versions = append(e.versions, stored{Rev: v.Rev, ref: s.arena.add(key, v.Rev, v.Data)})
+	}
+	s.insert(e)
 	s.resize(e)
 	s.evict(e)
+	s.reclaim()
 	if prev > s.seq {
 		s.seq = prev
 	}
