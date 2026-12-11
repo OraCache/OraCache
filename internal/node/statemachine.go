@@ -1,10 +1,13 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"sync/atomic"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
@@ -121,25 +124,64 @@ type stateCheckpoint struct {
 	Idempotency map[string]idempotencyRecord `json:",omitempty"`
 }
 
-func (m *StateMachine) Checkpoint() ([]byte, error) {
-	data, err := m.s.Checkpoint()
-	if err != nil {
-		return nil, err
+// CaptureCheckpoint freezes the store, outbox and replay results at the same
+// committed index. The Raft worker serializes the frozen state off the owner loop.
+func (m *StateMachine) CaptureCheckpoint() func(context.Context, io.Writer) error {
+	encodeStore := m.s.CaptureCheckpoint()
+	hasReplication := m.replication.Configured()
+	if !hasReplication && len(m.idempotency) == 0 {
+		return encodeStore
 	}
-	if !m.replication.Configured() && len(m.idempotency) == 0 {
-		return data, nil
+	var replica *replication.State
+	if hasReplication {
+		replica = m.replication.Frozen()
 	}
-	checkpoint := stateCheckpoint{Format: 2, Store: data}
-	if m.replication.Configured() {
-		checkpoint.Replication, err = m.replication.Checkpoint()
-		if err != nil {
-			return nil, err
+	// Response bytes are immutable after apply. Only the map can change.
+	records := maps.Clone(m.idempotency)
+	header := `{"Format":2,"Store":`
+	if len(records) != 0 {
+		header = `{"Format":3,"Store":`
+	}
+	return func(ctx context.Context, w io.Writer) error {
+		if _, err := io.WriteString(w, header); err != nil {
+			return err
 		}
+		if err := encodeStore(ctx, w); err != nil {
+			return err
+		}
+		if replica != nil {
+			data, err := replica.Checkpoint()
+			if err != nil {
+				return err
+			}
+			if _, err := io.WriteString(w, `,"Replication":`); err != nil {
+				return err
+			}
+			if _, err := w.Write(data); err != nil {
+				return err
+			}
+		}
+		if len(records) != 0 {
+			data, err := json.Marshal(records)
+			if err != nil {
+				return err
+			}
+			if _, err := io.WriteString(w, `,"Idempotency":`); err != nil {
+				return err
+			}
+			if _, err := w.Write(data); err != nil {
+				return err
+			}
+		}
+		_, err := io.WriteString(w, "}")
+		return err
 	}
-	if len(m.idempotency) != 0 {
-		checkpoint.Format, checkpoint.Idempotency = 3, m.idempotency
-	}
-	return json.Marshal(checkpoint)
+}
+
+func (m *StateMachine) Checkpoint() ([]byte, error) {
+	var buf bytes.Buffer
+	err := m.CaptureCheckpoint()(context.Background(), &buf)
+	return buf.Bytes(), err
 }
 
 func (m *StateMachine) Restore(data []byte) error {

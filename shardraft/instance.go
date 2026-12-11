@@ -82,6 +82,8 @@ type Instance struct {
 	sequence           uint64
 	applied            uint64
 	snapshotIndex      uint64
+	lastCheckpoint     CheckpointStats
+	checkpointDone     <-chan checkpointResult
 	lastIndex          uint64
 	conf               raftpb.ConfState
 	configIndex        uint64
@@ -184,7 +186,7 @@ func (n *Instance) snapshot(running bool, lastError string) *Status {
 	s := n.raw.BasicStatus()
 	return &Status{IdempotencyEnabled: n.idempotencyEnabled,
 		RegionID: n.cfg.RegionID, ShardID: n.cfg.ShardID, GroupID: n.cfg.GroupID, PeerID: n.cfg.PeerID,
-		Role: s.RaftState.String(), Term: s.Term, LeaderID: s.Lead,
+		LastCheckpoint: n.lastCheckpoint, Role: s.RaftState.String(), Term: s.Term, LeaderID: s.Lead,
 		CommitIndex: s.Commit, AppliedIndex: n.applied, SnapshotIndex: n.snapshotIndex, LastIndex: n.lastIndex,
 		IsLearner: n.isLearner(n.cfg.PeerID), Member: n.isVoter(n.cfg.PeerID),
 		Ready:   running && n.canServe() && s.Lead != 0 && n.applied >= s.Commit,
@@ -245,6 +247,7 @@ func (n *Instance) Run(ctx context.Context) (runErr error) {
 		n.publish(false, message)
 		cancel()
 		n.workers.Wait()
+		n.checkpointDone = nil
 		for id, p := range n.pending {
 			p.reply <- result{err: unavailable("instance stopped; proposed writes may have committed")}
 			delete(n.pending, id)
@@ -294,6 +297,18 @@ func (n *Instance) Run(ctx context.Context) (runErr error) {
 					state = raft.SnapshotFailure
 				}
 				n.raw.ReportSnapshot(d.to, state)
+			}
+		case completed := <-n.checkpointDone:
+			n.checkpointDone = nil
+			if ctx.Err() != nil {
+				return nil
+			}
+			if err := n.finishCheckpoint(completed); err != nil {
+				return err
+			}
+			// Entries or membership changes may have accumulated while encoding.
+			if err := n.maybeCheckpoint(); err != nil {
+				return err
 			}
 		case r := <-n.requests:
 			n.accept(r)
@@ -586,26 +601,8 @@ func (n *Instance) processReady() error {
 			}
 		}
 		n.raw.Advance(rd)
-		// A new member rejects a snapshot whose ConfState does not include it.
-		// Once compaction has happened, refresh the snapshot on every membership
-		// change instead of waiting for another SnapshotEntries writes.
-		if n.applied-n.snapshotIndex >= n.cfg.SnapshotEntries || (n.snapshotIndex > 0 && n.configIndex > n.snapshotIndex) {
-			started := time.Now()
-			data, err := n.makeSnapshot()
-			n.observe(StageCheckpoint, started)
-			if err != nil {
-				return fmt.Errorf("checkpoint: %w", err)
-			}
-			if int64(len(data)) > n.cfg.MaxWireBytes-wireOverhead {
-				return fmt.Errorf("checkpoint exceeds PoC transport limit")
-			}
-			if _, err := n.storage.CreateSnapshot(n.applied, &n.conf, data); err != nil {
-				return err
-			}
-			if err := n.storage.Compact(n.applied); err != nil {
-				return err
-			}
-			n.snapshotIndex = n.applied
+		if err := n.maybeCheckpoint(); err != nil {
+			return err
 		}
 	}
 	return nil

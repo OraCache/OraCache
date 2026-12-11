@@ -43,6 +43,37 @@ func TestIdempotentPutReplaysAfterCheckpoint(t *testing.T) {
 	}
 }
 
+func TestFrozenCheckpointKeepsIdempotencyAndOutboxAtCapturedIndex(t *testing.T) {
+	m := replicationMachine(t, true, 10)
+	req := &pb.PutRequest{IdempotencyKey: new("first"), Key: "first", Data: []byte("value"), ExpectedRev: new(uint64)}
+	first, err := m.ApplyIdempotent(req, 0, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encode := m.CaptureCheckpoint()
+	m.ExpireIdempotencyRecords(retentionSeconds + 1)
+	if _, err := m.ApplyIdempotent(&pb.PutRequest{IdempotencyKey: new("later"), Key: "later"}, retentionSeconds+1, 4096); err != nil {
+		t.Fatal(err)
+	}
+
+	var snapshot bytes.Buffer
+	if err := encode(t.Context(), &snapshot); err != nil {
+		t.Fatal(err)
+	}
+
+	restored := replicationMachine(t, true, 10)
+	if err := restored.Restore(snapshot.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	replay, err := restored.ApplyIdempotent(req, 0, 4096)
+	if err != nil || !proto.Equal(replay, first) {
+		t.Fatalf("replayed result = %v, want %v; error = %v", replay, first, err)
+	}
+	if restored.replication.Pending() != 1 || restored.s.Peek("later", 0).Status != store.GetMiss {
+		t.Fatal("snapshot includes changes after capture or a replay added an outbox event")
+	}
+}
+
 func TestIdempotentReplayBypassesBothFullBudgets(t *testing.T) {
 	m := replicationMachine(t, true, 1)
 	req := &pb.PutRequest{IdempotencyKey: new("onetime"), Key: "k", Data: []byte("one")}

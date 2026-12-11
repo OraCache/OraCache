@@ -1,9 +1,13 @@
 package store
 
 import (
+	"bytes"
 	"container/list"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"math"
 )
 
 const checkpointFormat = 1
@@ -27,21 +31,70 @@ type checkpointVersion struct {
 	Data []byte `json:"data"`
 }
 
-// Checkpoint serializes one consistent in-memory state: configuration, the
-// global revision sequence, every retained version and the LRU order.
-func (s *Store) Checkpoint() ([]byte, error) {
+// CaptureCheckpoint freezes LRU order and the retained version lists. Store
+// owns each payload and never mutates its bytes. Sealing slice capacity forces
+// the next Put to allocate; Delete and eviction already detach truncated lists.
+func (s *Store) CaptureCheckpoint() func(context.Context, io.Writer) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	c := checkpoint{Format: checkpointFormat, Config: s.cfg, Seq: s.seq, Keys: make([]checkpointKey, 0, len(s.entries))}
+	type frozenKey struct {
+		key      string
+		versions []Version
+	}
+	keys := make([]frozenKey, 0, len(s.entries))
+	cfg, seq, used := s.cfg, s.seq, s.used
 	for el := s.lru.Front(); el != nil; el = el.Next() {
 		e := el.Value.(*entry)
-		k := checkpointKey{Key: e.key, Versions: make([]checkpointVersion, len(e.versions))}
-		for i, v := range e.versions {
-			k.Versions[i] = checkpointVersion{Rev: v.Rev, Data: v.Data}
-		}
-		c.Keys = append(c.Keys, k)
+		e.versions = e.versions[:len(e.versions):len(e.versions)]
+		keys = append(keys, frozenKey{e.key, e.versions})
 	}
-	return json.Marshal(c)
+	return func(ctx context.Context, w io.Writer) error {
+		// Reserve from the live accounted size, including base64 expansion.
+		// Escaped keys and revision metadata can make the exact size differ.
+		if grower, ok := w.(interface{ Grow(int) }); ok && used <= math.MaxInt/2 {
+			grower.Grow(int(used + used/3))
+		}
+		// Use encoding/json for keys and values, retaining the format-1
+		// escaping, base64, and null/empty semantics. Bound scratch to one key.
+		header, err := json.Marshal(checkpoint{Format: checkpointFormat, Config: cfg, Seq: seq, Keys: []checkpointKey{}})
+		if err != nil {
+			return err
+		}
+		// Leave the empty keys array open and emit its closing ]} after the loop.
+		if _, err = w.Write(header[:len(header)-2]); err != nil {
+			return err
+		}
+		var versions []checkpointVersion
+		for i, k := range keys {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			versions = versions[:0]
+			for _, v := range k.versions {
+				versions = append(versions, checkpointVersion{Rev: v.Rev, Data: v.Data})
+			}
+			data, err := json.Marshal(checkpointKey{Key: k.key, Versions: versions})
+			if err != nil {
+				return err
+			}
+			if i > 0 {
+				if _, err := io.WriteString(w, ","); err != nil {
+					return err
+				}
+			}
+			if _, err = w.Write(data); err != nil {
+				return err
+			}
+		}
+		_, err = io.WriteString(w, "]}")
+		return err
+	}
+}
+
+func (s *Store) Checkpoint() ([]byte, error) {
+	var buf bytes.Buffer
+	err := s.CaptureCheckpoint()(context.Background(), &buf)
+	return buf.Bytes(), err
 }
 
 // Restore validates data completely and then replaces the whole state. On any
@@ -75,7 +128,8 @@ func (s *Store) Restore(data []byte) error {
 				return fmt.Errorf("store: checkpoint entry has an invalid version")
 			}
 			prev = v.Rev
-			e.versions = append(e.versions, Version{Rev: v.Rev, Data: clone(v.Data)})
+			// The decoder owns the bytes, so the restored Store can take them.
+			e.versions = append(e.versions, Version{Rev: v.Rev, Data: v.Data})
 		}
 		e.size = e.computeSize()
 		used += e.size
