@@ -1,6 +1,9 @@
 package node
 
 import (
+	"cmp"
+	"slices"
+
 	pb "github.com/OraCache/oracache/gen/replication/v1"
 	"github.com/OraCache/oracache/internal/store"
 	"google.golang.org/grpc/codes"
@@ -13,8 +16,11 @@ func (m *StateMachine) ReadOutbox() (*pb.ReadOutboxResponse, error) {
 		return nil, err
 	}
 	if entry != nil {
-		for _, v := range m.s.Versions(entry.Key) {
-			entry.Versions = append(entry.Versions, &pb.Version{Rev: v.Rev, Data: v.Data})
+		versions, maxVersion := m.s.VersionState(entry.Key)
+		entry.MaxVersion = maxVersion
+		slices.SortFunc(versions, func(first, second store.Version) int { return cmp.Compare(first.Rev, second.Rev) })
+		for _, v := range versions {
+			entry.Versions = append(entry.Versions, &pb.Version{Rev: v.Rev, Data: v.Data, Version: v.Timestamp})
 		}
 	}
 	return &pb.ReadOutboxResponse{Entry: entry}, nil
@@ -35,9 +41,9 @@ func (m *StateMachine) Replicate(req *pb.ReplicateRequest) (*pb.ReplicateRespons
 			if v == nil {
 				return status.Error(codes.InvalidArgument, "nil version")
 			}
-			versions = append(versions, store.Version{Rev: v.Rev, Data: v.Data})
+			versions = append(versions, store.Version{Rev: v.Rev, Data: v.Data, Timestamp: v.Version})
 		}
-		if err := m.s.ReplaceVersions(entry.Key, versions); err != nil {
+		if err := m.s.ReplaceVersionState(entry.Key, versions, entry.MaxVersion); err != nil {
 			return status.Error(codes.InvalidArgument, err.Error())
 		}
 		return nil

@@ -220,6 +220,46 @@ func TestReplicatedStoresStayIdentical(t *testing.T) {
 	}
 }
 
+func TestRaftAssignsAndReplicatesPutVersions(t *testing.T) {
+	ctx := t.Context()
+	cluster := newMemCluster(t)
+	leader := cluster.leader(t)
+	before := time.Now().UnixNano()
+	seed, err := leader.Put(ctx, &pb.PutRequest{Key: "clock", Data: []byte("auto")})
+	if err != nil || seed.GetStatus() != pb.PutStatus_PUT_STATUS_OK {
+		t.Fatal(seed, err)
+	}
+	source := cluster.stores[leader.Status().PeerID-1]
+	stamped := source.Peek("clock", seed.GetRev()).Version.Timestamp
+	if stamped == nil || *stamped < before || *stamped > time.Now().UnixNano() {
+		t.Fatalf("bad server timestamp: %v", stamped)
+	}
+	zero := int64(0)
+	batch, err := leader.BatchPut(ctx, &pb.BatchPutRequest{Items: []*pb.PutRequest{
+		{Key: "explicit", Version: &zero, Data: []byte("explicit zero")},
+		{Key: "clock", Data: []byte("next"), ExpectedRev: &seed.Rev},
+		{Key: "clock", Data: []byte("again")},
+	}})
+	if err != nil || len(batch.GetItems()) != 3 {
+		t.Fatal(batch, err)
+	}
+	for _, item := range batch.Items {
+		if item.GetStatus() != pb.PutStatus_PUT_STATUS_OK {
+			t.Fatal(batch)
+		}
+	}
+	explicit := source.Peek("explicit", 0).Version.Timestamp
+	clock := source.Versions("clock")
+	if explicit == nil || *explicit != 0 || len(clock) != 2 || clock[0].Timestamp == nil || clock[1].Timestamp == nil || *clock[1].Timestamp <= *clock[0].Timestamp || *clock[0].Timestamp <= *stamped {
+		t.Fatalf("wrong timestamps, explicit=%v clock=%+v", explicit, clock)
+	}
+	checkpoint, err := source.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "replicas converge including assigned and explicit timestamps", func() bool { return cluster.converged(checkpoint) })
+}
+
 func TestLaggingFollowerRestoresStoreSnapshot(t *testing.T) {
 	ctx := context.Background()
 	c := newMemCluster(t)

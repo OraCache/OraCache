@@ -67,7 +67,7 @@ func (m *StateMachine) Put(_ context.Context, r *pb.PutRequest, _ ...grpc.CallOp
 	if err := m.replication.CanWrite(); err != nil {
 		return nil, err
 	}
-	res, err := m.s.Put(r.Key, r.Data, r.ExpectedRev)
+	res, err := m.s.PutVersioned(r.Key, r.Data, r.ExpectedRev, r.Version)
 	if err != nil {
 		if errors.Is(err, store.ErrRevisionsExhausted) {
 			return nil, status.Error(codes.ResourceExhausted, err.Error())
@@ -83,6 +83,10 @@ func (m *StateMachine) Put(_ context.Context, r *pb.PutRequest, _ ...grpc.CallOp
 		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_OK, Rev: res.Rev}, nil
 	case store.PutConflict:
 		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_CONFLICT, Rev: res.Rev}, nil
+	case store.PutIgnored:
+		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_IGNORED, Rev: res.Rev}, nil
+	case store.PutUnchanged:
+		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_OK, Rev: res.Rev}, nil
 	default:
 		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_TOO_LARGE}, nil
 	}

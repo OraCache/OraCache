@@ -74,19 +74,20 @@ type Instance struct {
 	membershipEvents chan struct{}
 	known            atomic.Value // immutable map used by concurrent Step calls
 	// Fields below belong exclusively to Run.
-	pending       map[requestID]*pendingRequest
-	sequence      uint64
-	applied       uint64
-	snapshotIndex uint64
-	lastIndex     uint64
-	conf          raftpb.ConfState
-	configIndex   uint64
-	removed       map[uint64]bool
-	operations    map[string]membershipRecord
-	proposing     *MembershipChange
-	proposalTerm  uint64
-	workerCtx     context.Context
-	workers       sync.WaitGroup
+	pending          map[requestID]*pendingRequest
+	sequence         uint64
+	lastPutTimestamp int64
+	applied          uint64
+	snapshotIndex    uint64
+	lastIndex        uint64
+	conf             raftpb.ConfState
+	configIndex      uint64
+	removed          map[uint64]bool
+	operations       map[string]membershipRecord
+	proposing        *MembershipChange
+	proposalTerm     uint64
+	workerCtx        context.Context
+	workers          sync.WaitGroup
 }
 
 // NewInstance bootstraps a group, or prepares an empty joining member.
@@ -375,6 +376,14 @@ func (n *Instance) accept(r request) {
 	if s.RaftState != raft.StateLeader {
 		r.reply <- result{err: &NotLeaderError{LeaderID: s.Lead, Address: n.peers[s.Lead].Address, Term: s.Term}}
 		return
+	}
+	if r.op == opPut || r.op == opBatchPut {
+		data, err := n.assignPutVersions(r.op, r.data)
+		if err != nil {
+			r.reply <- result{err: err}
+			return
+		}
+		r.data = data
 	}
 	if n.sequence == math.MaxUint64 {
 		r.reply <- result{err: status.Error(codes.ResourceExhausted, "proposal sequence exhausted")}

@@ -146,3 +146,32 @@ func TestExpectedRevisionPresence(t *testing.T) {
 		}
 	}
 }
+
+func TestPutVersionPresence(t *testing.T) {
+	requests := make(chan *pb.PutRequest, 3)
+	serveCLI(t, grpc.UnaryInterceptor(func(ctx context.Context, request any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if put, ok := request.(*pb.PutRequest); ok {
+			requests <- put
+		}
+		return handler(ctx, request)
+	}))
+	for _, test := range []struct {
+		flags   []string
+		present bool
+		version int64
+	}{
+		{},
+		{[]string{"--version=0"}, true, 0},
+		{[]string{"--version=-7"}, true, -7},
+	} {
+		var out, stderr bytes.Buffer
+		args := append([]string{"put", "key", "value"}, test.flags...)
+		if Run(args, forbiddenReader{}, &out, &stderr) != 0 {
+			t.Fatal(stderr.String())
+		}
+		request := <-requests
+		if (request.Version != nil) != test.present || request.GetVersion() != test.version {
+			t.Fatalf("wrong optional version: %v", request)
+		}
+	}
+}

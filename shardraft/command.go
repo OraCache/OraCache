@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"time"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	rpb "github.com/OraCache/oracache/gen/replication/v1"
@@ -30,6 +31,45 @@ const (
 // The ID correlates a local waiter; it does NOT deduplicate client retries.
 const commandHeader = 18
 const maxBatch = 1000
+
+func (n *Instance) assignPutVersions(op operation, data []byte) ([]byte, error) {
+	message, err := decodeRequest(op, data)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	changed := false
+	stamp := func(put *pb.PutRequest) {
+		if put.Version != nil {
+			return
+		}
+		timestamp := time.Now().UnixNano()
+		if timestamp <= n.lastPutTimestamp {
+			timestamp = n.lastPutTimestamp + 1
+		}
+		n.lastPutTimestamp = timestamp
+		put.Version = &timestamp
+		changed = true
+	}
+	switch req := message.(type) {
+	case *pb.PutRequest:
+		stamp(req)
+	case *pb.BatchPutRequest:
+		for _, item := range req.Items {
+			stamp(item)
+		}
+	}
+	if !changed {
+		return data, nil
+	}
+	if proto.Size(message) > n.cfg.MaxCommandBytes-commandHeader {
+		return nil, status.Error(codes.ResourceExhausted, "versioned request exceeds command-size limit")
+	}
+	data, err = proto.Marshal(message)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	return data, nil
+}
 
 type requestID [16]byte
 
