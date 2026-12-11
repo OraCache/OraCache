@@ -1,5 +1,20 @@
 # OraCache
 
+## Прогрев пустого кэша из файла
+
+`make build` собирает `bin/oracache-warmup`. Выберите `-mode=batch-put`
+для записи через Gateway или `-mode=snapshot` для загрузки готового снимка
+в новые Raft-группы. Оба режима принимают NDJSON, по одной записи на строку
+с полями `key` и `data` в Base64.
+
+```sh
+./bin/oracache-warmup -mode=batch-put -file=dump.ndjson -gateway=127.0.0.1:38080 -partitions=128
+./bin/oracache-warmup -mode=snapshot -file=dump.ndjson -output-dir=./warmup-bundle
+```
+
+Формат файла, восстановление, ограничения и методика измерений описаны
+в [руководстве по прогреву](docs/ADR-007-file-warmup.md).
+
 ## Демо MVP: два региона
 
 Выполняйте команды демо из корня проекта. `make build` складывает бинарники в `bin/`, CLI запускается как `./bin/oracache`. [Пошаговые сценарии](docs/mvp-demo/README.md)

@@ -32,20 +32,22 @@ func TestIntegratedStorageChecksWritePlacement(t *testing.T) {
 	draining := config.Clone()
 	draining.Nodes[0].State = cpconfig.NodeStateDraining
 	for _, tt := range []struct {
-		name       string
-		nodeID     string
-		region     string
-		config     *cpconfig.Config
-		wantStatus codes.Code
+		name           string
+		nodeID         string
+		region         string
+		config         *cpconfig.Config
+		bootstrapCount uint32
+		wantStatus     codes.Code
 	}{
-		{"no accepted topology", "eu-1", "eu", nil, codes.Unavailable},
-		{"assigned master", "eu-1", "eu", config, codes.OK},
-		{"assigned follower region", "us-1", "us", config, codes.FailedPrecondition},
-		{"unknown node", "outside", "eu", config, codes.FailedPrecondition},
-		{"draining", "eu-1", "eu", draining, codes.FailedPrecondition},
+		{"no accepted topology", "eu-1", "eu", nil, 0, codes.Unavailable},
+		{"assigned master", "eu-1", "eu", config, 0, codes.OK},
+		{"assigned follower region", "us-1", "us", config, 0, codes.FailedPrecondition},
+		{"unknown node", "outside", "eu", config, 0, codes.FailedPrecondition},
+		{"draining", "eu-1", "eu", draining, 0, codes.FailedPrecondition},
+		{"different bootstrap partition count", "eu-1", "eu", config, 1, codes.FailedPrecondition},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			n := &Node{cfg: Config{NodeID: tt.nodeID, Region: tt.region}}
+			n := &Node{cfg: Config{NodeID: tt.nodeID, Region: tt.region}, bootstrapPartitionCount: tt.bootstrapCount}
 			holder := cpconfig.NewHolder()
 			if tt.config != nil {
 				if err := holder.Apply(tt.config); err != nil {
@@ -60,7 +62,7 @@ func TestIntegratedStorageChecksWritePlacement(t *testing.T) {
 				t.Fatal(err)
 			}
 			called := false
-			_, err = n.requireMasterForWrites(t.Context(), nil,
+			_, err = n.requireCacheRoute(t.Context(), nil,
 				&grpc.UnaryServerInfo{FullMethod: gatewayv1.CacheGateway_Put_FullMethodName},
 				func(context.Context, any) (any, error) {
 					called = true

@@ -16,6 +16,7 @@ import (
 	"syscall"
 
 	"github.com/OraCache/oracache/internal/node"
+	"github.com/OraCache/oracache/internal/partition"
 	"github.com/OraCache/oracache/shardraft"
 )
 
@@ -39,13 +40,18 @@ func (p *peerFlags) Set(v string) error {
 
 func main() {
 	var peers peerFlags
-	cfg := node.Config{ShardID: 0}
+	var cfg node.Config
 	var readMode string
+	shardID := flag.Uint("shard-id", 0, "partition ID served by this process")
 	flag.StringVar(&cfg.NodeID, "node-id", "", "Control Plane node ID, e.g. node-1")
 	flag.StringVar(&cfg.Region, "region", "region-a", "region ID")
 	flag.StringVar(&cfg.GroupID, "group-id", "region-a/shard-0/poc-1", "Raft group incarnation ID; identical on all members")
 	flag.Uint64Var(&cfg.PeerID, "peer-id", 0, "this member's Raft ID")
 	flag.BoolVar(&cfg.Join, "join", false, "join an existing group with a NEW peer ID; wait for AddLearner instead of bootstrapping")
+	flag.StringVar(&cfg.BootstrapSnapshot, "bootstrap-snapshot", "", "Store checkpoint file for a new single-voter Raft group")
+	flag.StringVar(&cfg.BootstrapSnapshotSHA256, "bootstrap-snapshot-sha256", "", "expected SHA-256 of the checkpoint from the warmup importer")
+	flag.StringVar(&cfg.BootstrapManifest, "bootstrap-manifest", "", "local manifest for a partitioned snapshot bundle")
+	flag.StringVar(&cfg.BootstrapGeneration, "bootstrap-generation", "", "expected generation of the partitioned snapshot bundle")
 	flag.Var(&peers, "peer", "group member id,node-id,client-address,raft-url (repeat for every member, including this one)")
 	flag.StringVar(&cfg.GRPCAddr, "grpc-listen", "127.0.0.1:28091", "client gRPC listen address")
 	flag.StringVar(&cfg.RaftAddr, "raft-listen", "127.0.0.1:28191", "Raft HTTP transport listen address")
@@ -57,7 +63,9 @@ func main() {
 	flag.Int64Var(&cfg.MaxRaftWireBytes, "max-raft-wire-bytes", 0, "Raft message limit in bytes (0: 2 GiB)")
 	flag.DurationVar(&cfg.TickInterval, "tick", 0, "Raft tick (0: default 100ms)")
 	flag.IntVar(&cfg.ElectionTicks, "election-ticks", 0, "Raft election ticks (0: default 10)")
+	flag.DurationVar(&cfg.RequestTimeout, "raft-request-timeout", 0, "timeout for Raft requests including membership changes (0: default 5s)")
 	flag.Uint64Var(&cfg.SnapshotEntries, "snapshot-entries", 0, "applied entries between snapshots (0: default)")
+	flag.DurationVar(&cfg.SnapshotSendTimeout, "raft-snapshot-timeout", 0, "timeout for sending a Raft snapshot (0: use the normal Raft send timeout)")
 	flag.StringVar(&cfg.Replication.TargetRegion, "replication-target-region", "", "enable outgoing replication to this region")
 	flag.StringVar(&cfg.Replication.SourceRegion, "replication-source-region", "", "accept incoming replication only from this region; reject client writes")
 	flag.StringVar(&cfg.Replication.SourceGroupID, "replication-source-group", "", "exact source Raft group incarnation ID")
@@ -67,6 +75,11 @@ func main() {
 		fmt.Fprintln(os.Stderr, "unexpected positional arguments")
 		os.Exit(2)
 	}
+	if *shardID >= uint(partition.DefaultCount) {
+		fmt.Fprintf(os.Stderr, "-shard-id must be in [0,%d)\n", partition.DefaultCount)
+		os.Exit(2)
+	}
+	cfg.ShardID = uint32(*shardID)
 	cfg.Peers = peers
 	switch readMode {
 	case "linearizable":

@@ -93,7 +93,8 @@ type Instance struct {
 
 // NewInstance bootstraps a group, or prepares an empty joining member.
 // Every initial peer must receive the same group identity and peer list.
-// The cache must be empty. No goroutines or network listeners are started here.
+// The cache must be empty unless SnapshotOnBootstrap is set for a fresh seed.
+// No goroutines or network listeners are started here.
 func NewInstance(cfg Config, cache StateMachine, transport Transport) (*Instance, error) {
 	cfg, err := cfg.normalized()
 	if err != nil {
@@ -173,7 +174,7 @@ func (n *Instance) snapshot(running bool, lastError string) *Status {
 		LastCheckpoint: n.lastCheckpoint, Role: s.RaftState.String(), Term: s.Term, LeaderID: s.Lead,
 		CommitIndex: s.Commit, AppliedIndex: n.applied, SnapshotIndex: n.snapshotIndex, LastIndex: n.lastIndex,
 		IsLearner: n.isLearner(n.cfg.PeerID), Member: n.isVoter(n.cfg.PeerID),
-		Ready:   running && n.canServe() && s.Lead != 0 && n.applied >= s.Commit,
+		Ready:   running && n.canServe() && !n.awaitingBootstrapCheckpoint() && s.Lead != 0 && n.applied >= s.Commit,
 		Running: running, LastError: lastError,
 	}
 }
@@ -343,7 +344,11 @@ func (n *Instance) sendLoop(ctx context.Context, peer uint64, queue <-chan outgo
 		case <-ctx.Done():
 			return
 		case m := <-queue:
-			attempt, cancel := context.WithTimeout(ctx, n.cfg.SendTimeout)
+			timeout := n.cfg.SendTimeout
+			if m.snapshot {
+				timeout = n.cfg.SnapshotSendTimeout
+			}
+			attempt, cancel := context.WithTimeout(ctx, timeout)
 			err := n.transport.Send(attempt, n.cfg.GroupID, peer, m.data)
 			cancel()
 			if err != nil && ctx.Err() == nil && n.cfg.Observer != nil {
@@ -370,6 +375,10 @@ func (n *Instance) accept(r request) {
 	s := n.raw.BasicStatus()
 	if !n.canServe() {
 		r.reply <- result{err: unavailable("member is joining, a learner, or removed")}
+		return
+	}
+	if n.awaitingBootstrapCheckpoint() {
+		r.reply <- result{err: unavailable("bootstrap checkpoint is not installed")}
 		return
 	}
 	read := r.op == opGet || r.op == opBatchGet || r.op == opReadOutbox

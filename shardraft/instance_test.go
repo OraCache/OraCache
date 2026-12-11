@@ -473,3 +473,65 @@ func TestFatalApplyStopsInstance(t *testing.T) {
 		})
 	}
 }
+
+type blockedBootstrapCache struct {
+	shardraft.StateMachine
+	started chan struct{}
+	release chan struct{}
+}
+
+func (c blockedBootstrapCache) CaptureCheckpoint() func(context.Context, io.Writer) error {
+	data, err := c.Checkpoint()
+	return func(ctx context.Context, w io.Writer) error {
+		close(c.started)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-c.release:
+		}
+		if err != nil {
+			return err
+		}
+		_, writeErr := w.Write(data)
+		return writeErr
+	}
+}
+
+func TestBootstrapKeepsReplicaUnavailableUntilFirstCheckpoint(t *testing.T) {
+	cfg := testConfig(1, 1)
+	cfg.SnapshotOnBootstrap = true
+	cfg.SnapshotEntries = 1000
+	backend := blockedBootstrapCache{
+		StateMachine: shardraft.AdaptCache(cache.New()),
+		started:      make(chan struct{}),
+		release:      make(chan struct{}),
+	}
+	n, err := shardraft.NewInstance(cfg, backend, shardraft.NewMemoryNetwork())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runNode(t, n)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	select {
+	case <-backend.started:
+	case <-ctx.Done():
+		t.Fatal("bootstrap did not start a checkpoint")
+	}
+
+	eventually(t, "bootstrap leader elected", func() bool {
+		return n.HeartbeatStatus().Role == raft.StateLeader.String()
+	})
+	if n.HeartbeatStatus().Ready {
+		t.Fatal("bootstrap reported ready while its checkpoint was still encoding")
+	}
+	if _, err := n.Get(ctx, &pb.GetRequest{Key: "seed"}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("bootstrap served a cache request before installing its checkpoint: %v", err)
+	}
+
+	close(backend.release)
+	eventually(t, "bootstrap ready after installing checkpoint", func() bool {
+		state := n.HeartbeatStatus()
+		return state.Ready && state.SnapshotIndex > 0
+	})
+}

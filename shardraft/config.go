@@ -65,22 +65,27 @@ type Config struct {
 	Peers   []Peer
 	// Join starts empty without Bootstrap. Peers are seed addresses, not voters.
 	// The local identity must be new; an existing leader must add it as a learner.
-	Join            bool
-	ReadMode        ReadMode
-	TickInterval    time.Duration
-	ElectionTicks   int
-	HeartbeatTicks  int
-	RequestTimeout  time.Duration
-	SendTimeout     time.Duration
-	MaxPending      int
-	MaxCommandBytes int
+	Join           bool
+	ReadMode       ReadMode
+	TickInterval   time.Duration
+	ElectionTicks  int
+	HeartbeatTicks int
+	RequestTimeout time.Duration
+	SendTimeout    time.Duration
+	// SnapshotSendTimeout bounds outgoing MsgSnap transfers. Zero uses SendTimeout.
+	SnapshotSendTimeout time.Duration
+	MaxPending          int
+	MaxCommandBytes     int
 	// MaxWireBytes bounds an incoming Raft message, including snapshots. Zero selects the default.
 	MaxWireBytes int64
 	// SnapshotEntries triggers an in-memory checkpoint and log compaction.
 	// Zero selects the default (1000 applied entries).
 	SnapshotEntries uint64
-	Logger          raft.Logger
-	Observer        Observer
+	// SnapshotOnBootstrap checkpoints a prepared state machine before the first
+	// learner joins a fresh, single-voter group.
+	SnapshotOnBootstrap bool
+	Logger              raft.Logger
+	Observer            Observer
 }
 
 func (c Config) normalized() (Config, error) {
@@ -109,6 +114,9 @@ func (c Config) normalized() (Config, error) {
 	if !seen[c.PeerID] {
 		return c, fmt.Errorf("local peer must belong to the initial configuration")
 	}
+	if c.SnapshotOnBootstrap && (c.Join || len(c.Peers) != 1) {
+		return c, fmt.Errorf("bootstrap snapshot requires a new single-voter group")
+	}
 	if c.TickInterval == 0 {
 		c.TickInterval = 100 * time.Millisecond
 	}
@@ -124,6 +132,9 @@ func (c Config) normalized() (Config, error) {
 	if c.SendTimeout == 0 {
 		c.SendTimeout = time.Second
 	}
+	if c.SnapshotSendTimeout == 0 {
+		c.SnapshotSendTimeout = c.SendTimeout
+	}
 	if c.MaxPending == 0 {
 		c.MaxPending = 256
 	}
@@ -137,7 +148,8 @@ func (c Config) normalized() (Config, error) {
 		c.MaxWireBytes = DefaultMaxWireBytes
 	}
 	if c.TickInterval <= 0 || c.HeartbeatTicks <= 0 || c.ElectionTicks <= c.HeartbeatTicks ||
-		c.RequestTimeout <= 0 || c.SendTimeout <= 0 || c.MaxPending < 1 || c.MaxCommandBytes < 1024 || c.MaxCommandBytes > maxCommandBytes {
+		c.RequestTimeout <= 0 || c.SendTimeout <= 0 || c.SnapshotSendTimeout <= 0 ||
+		c.MaxPending < 1 || c.MaxCommandBytes < 1024 || c.MaxCommandBytes > maxCommandBytes {
 		return c, fmt.Errorf("invalid timeout, election, queue or command-size configuration")
 	}
 	if c.MaxWireBytes < int64(c.MaxCommandBytes)+wireOverhead {

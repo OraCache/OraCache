@@ -63,9 +63,14 @@ func (w *snapshotBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func (n *Instance) awaitingBootstrapCheckpoint() bool {
+	return n.cfg.SnapshotOnBootstrap && n.snapshotIndex == 0
+}
+
 func (n *Instance) maybeCheckpoint() error {
 	// A new learner rejects a snapshot from before its membership change.
-	due := n.applied-n.snapshotIndex >= n.cfg.SnapshotEntries || (n.snapshotIndex > 0 && n.configIndex > n.snapshotIndex)
+	bootstrap := n.awaitingBootstrapCheckpoint() && n.configIndex > 0
+	due := bootstrap || n.applied-n.snapshotIndex >= n.cfg.SnapshotEntries || (n.snapshotIndex > 0 && n.configIndex > n.snapshotIndex)
 	if !due || n.checkpointDone != nil {
 		return nil
 	}
