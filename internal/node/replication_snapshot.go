@@ -40,13 +40,16 @@ func (s replicationSource) PrepareSnapshot(ctx context.Context, target string, p
 		return nil, nil, status.Error(codes.FailedPrecondition, "snapshot pin expired")
 	}
 	return point, func(ctx context.Context, w io.Writer) error {
-		valid := func() bool {
-			s.machine.snapshotMu.RLock()
-			defer s.machine.snapshotMu.RUnlock()
-			return s.machine.snapshots[target].generation == point.Generation
-		}
-		return snapshot.encode(ctx, pinnedSnapshotWriter{Writer: w, valid: valid})
+		return snapshot.encode(ctx, pinnedSnapshotWriter{Writer: w, valid: func() bool {
+			return s.SnapshotPinned(target, point.Generation)
+		}})
 	}, nil
+}
+
+func (s replicationSource) SnapshotPinned(target string, generation uint64) bool {
+	s.machine.snapshotMu.RLock()
+	defer s.machine.snapshotMu.RUnlock()
+	return s.machine.snapshots[target].generation == generation
 }
 
 type pinnedSnapshotWriter struct {
