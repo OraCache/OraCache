@@ -282,7 +282,9 @@ func (s *MemoryStore) LiveConfig(ctx context.Context, now time.Time, ttl time.Du
 			if assignment.Region != master {
 				paused, observed := s.replicaReads[assignment.PartitionID].paused[assignment.Region]
 				assignment.ReplicationReadObserved, assignment.ReplicationReadPaused = observed, paused
-				assignment.Readable = assignment.Readable && !paused
+				// Until CP can restore read decisions from disk, a fresh CP must
+				// get the master's explicit permission before reopening local reads.
+				assignment.Readable = assignment.Readable && observed && !paused
 			}
 		}
 	}
