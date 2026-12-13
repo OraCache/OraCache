@@ -37,9 +37,21 @@ func (p *peerFlags) Set(v string) error {
 	return nil
 }
 
+func registerShardID(fs *flag.FlagSet, id *uint32) {
+	fs.Func("shard-id", "partition index (default 0); set the matching -group-id on every member", func(value string) error {
+		n, err := strconv.ParseUint(value, 10, 32)
+		if err != nil {
+			return fmt.Errorf("invalid shard ID: %w", err)
+		}
+		*id = uint32(n)
+		return nil
+	})
+}
+
 func main() {
 	var peers peerFlags
-	cfg := node.Config{ShardID: 0}
+	var cfg node.Config
+	registerShardID(flag.CommandLine, &cfg.ShardID)
 	var readMode string
 	flag.StringVar(&cfg.NodeID, "node-id", "", "Control Plane node ID, e.g. node-1")
 	flag.StringVar(&cfg.Region, "region", "region-a", "region ID")

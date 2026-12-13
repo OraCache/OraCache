@@ -81,6 +81,10 @@ generate: $(PROTOC_ARCHIVE)
 		--go-grpc_out=. --go-grpc_opt=module=github.com/OraCache/oracache \
 		proto/cache/gateway.proto proto/cache/membership.proto proto/controlplane/v1/controlplane.proto proto/replication/v1/replication.proto
 
+.PHONY: test-chaos
+test-chaos:
+	@GOTESTSUM="$(GOTESTSUM)" bash integration/e2e/run-chaos.sh
+
 test-e2e:
 	mkdir -p $(REPORTS)
 	rm -f $(REPORTS)/e2e.xml $(REPORTS)/e2e-cp.xml $(REPORTS)/e2e-replication.xml

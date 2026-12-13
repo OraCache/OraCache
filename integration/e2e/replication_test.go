@@ -95,6 +95,7 @@ func newReplicationStack(t *testing.T) *replicationStack {
 	if err != nil {
 		t.Fatal(err)
 	}
+	holdComposeSession(t, ctx)
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()

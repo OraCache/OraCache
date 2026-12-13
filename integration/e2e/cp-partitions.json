@@ -1,0 +1,19 @@
+{
+  "revision": 1,
+  "partition_count": 2,
+  "regions": [{"id": "region-a", "role": "master"}],
+  "nodes": [
+    {"id": "node-1", "region": "region-a", "address": "node-1:28091", "raft_address": "http://node-1:28191/raft"},
+    {"id": "node-2", "region": "region-a", "address": "node-2:28091", "raft_address": "http://node-2:28191/raft"},
+    {"id": "node-3", "region": "region-a", "address": "node-3:28091", "raft_address": "http://node-3:28191/raft"},
+    {"id": "node-4", "region": "region-a", "address": "node-4:28091", "raft_address": "http://node-4:28191/raft"},
+    {"id": "node-5", "region": "region-a", "address": "node-5:28091", "raft_address": "http://node-5:28191/raft"},
+    {"id": "node-6", "region": "region-a", "address": "node-6:28091", "raft_address": "http://node-6:28191/raft"}
+  ],
+  "partitions": [
+    {"partition_id": 0, "region": "region-a", "group_id": "region-a/shard-0/poc-1", "leader_node_id": "node-1",
+      "replica_node_ids": ["node-1", "node-2", "node-3"]},
+    {"partition_id": 1, "region": "region-a", "group_id": "region-a/shard-1/poc-1", "leader_node_id": "node-4",
+      "replica_node_ids": ["node-4", "node-5", "node-6"]}
+  ]
+}

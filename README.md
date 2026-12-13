@@ -611,6 +611,7 @@ make test-protobuf        # компиляция API; сейчас нет test c
 make test-cli             # CLI, включая настоящий localhost gRPC
 make vet                  # три обычных модуля, без Docker
 make test-e2e             # отдельный модуль, нужен Docker daemon
+make test-chaos           # короткий набор сценариев отказа, нужен Docker daemon
 make generate             # или make gen; генерация в gen/gateway/v1
 make docker-build         # только сборка Docker образа
 make up                   # пересобрать и запустить Compose
@@ -630,6 +631,8 @@ JUnit-файлы: `.reports/gateway.xml`, `.reports/protobuf.xml`,
 обычных отчёта ещё до установки инструмента. Если запуск оборвался до
 создания XML, отчёта нет: это не означает «0 тестов успешно».
 Не запускайте пересекающиеся test targets одновременно в одном checkout.
+
+Полная матрица отказов, отчеты и CI описаны в [хаос-тестах](docs/chaos-testing.md).
 
 GitHub Actions загружает доступные XML как артефакты `junit-unit` и
 `junit-e2e`, даже при падении тестов. В **Summary** каждого job

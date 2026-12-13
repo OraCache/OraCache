@@ -1,0 +1,50 @@
+# Overlay for compose.replication.yaml. CP and both Gateways reach the real
+# nodes. Only A storage nodes see b-1..3 as proxy aliases. No fixed subnets,
+# host networking or iptables privileges are needed, even for an election.
+x-proxy: &proxy
+  image: ghcr.io/shopify/toxiproxy:2.13.0@sha256:5d3dae09bc185dcc5ff6cf43abf6062a4a720aff0c4306a471e773acdcd107aa
+  ports: ["127.0.0.1:0:8474"]
+
+services:
+  cp-api:        {networks: [control, default]}
+  api-gateway:   {networks: [control, default]}
+  api-gateway-b: {networks: [control, default]}
+
+  a-1: {networks: [control, sender]}
+  a-2: {networks: [control, sender]}
+  a-3: {networks: [control, sender]}
+
+  b-1: {networks: {default: {aliases: [receiver-1]}}}
+  b-2: {networks: {default: {aliases: [receiver-2]}}}
+  b-3: {networks: {default: {aliases: [receiver-3]}}}
+
+  proxy-1:
+    <<: *proxy
+    networks: {default: {}, sender: {aliases: [b-1]}}
+  proxy-2:
+    <<: *proxy
+    networks: {default: {}, sender: {aliases: [b-2]}}
+  proxy-3:
+    <<: *proxy
+    networks: {default: {}, sender: {aliases: [b-3]}}
+
+  # Explicitly selected only for DB notification tests. No host port, no
+  # access from any other container; the fixture uses psql via Docker exec.
+  postgres:
+    image: postgres:16-alpine@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139
+    network_mode: none
+    tmpfs: ["/var/lib/postgresql/data:size=128m"]
+    environment:
+      POSTGRES_USER: chaos
+      POSTGRES_DB: chaos
+      POSTGRES_PASSWORD: chaos
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "chaos", "-d", "chaos", "-h", "127.0.0.1"]
+      interval: 1s
+      timeout: 2s
+      retries: 45
+
+networks:
+  control: {}
+  sender: {}
+  default: {}
