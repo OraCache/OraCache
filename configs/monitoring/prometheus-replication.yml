@@ -18,6 +18,8 @@ scrape_configs:
         refresh_interval: 2s
       - url: http://cp-api:9464/discovery/storage-nodes?region=region-b
         refresh_interval: 2s
+      - url: http://cp-api:9464/discovery/storage-nodes?region=region-c
+        refresh_interval: 2s
     metric_relabel_configs:
       - action: labeldrop
         regex: exported_(node_id|region)

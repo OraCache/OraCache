@@ -177,9 +177,15 @@ func (s *Store) Put(key string, data []byte, expectedRev *uint64) (PutResult, er
 	if s.seq == math.MaxUint64 {
 		return PutResult{}, ErrRevisionsExhausted
 	}
-	s.seq++
-	rev := s.seq
+	rev := s.seq + 1
+	s.putVersion(key, Version{Rev: rev, Data: data})
+	return PutResult{Status: PutOK, Rev: rev}, nil
+}
 
+// putVersion applies an assigned revision while the caller holds s.mu.
+func (s *Store) putVersion(key string, version Version) {
+	s.seq = version.Rev
+	e := s.entries[key]
 	if e == nil {
 		e = &entry{key: key}
 		e.elem = s.lru.PushFront(e)
@@ -187,13 +193,13 @@ func (s *Store) Put(key string, data []byte, expectedRev *uint64) (PutResult, er
 	} else {
 		s.lru.MoveToFront(e.elem)
 	}
-	e.versions = append(e.versions, Version{Rev: rev, Data: clone(data)})
+	version.Data = clone(version.Data)
+	e.versions = append(e.versions, version)
 	if extra := len(e.versions) - s.cfg.MaxVersions; extra > 0 {
 		e.versions = append([]Version(nil), e.versions[extra:]...)
 	}
 	s.resize(e)
 	s.evict(e)
-	return PutResult{Status: PutOK, Rev: rev}, nil
 }
 
 func (s *Store) Delete(key string, rev uint64) bool {

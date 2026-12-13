@@ -13,11 +13,20 @@ message Version {
   bytes data = 2;
 }
 
+enum Mutation {
+  MUTATION_UNSPECIFIED = 0;
+  MUTATION_PUT = 1;
+  MUTATION_DELETE = 2;
+}
+
 message Entry {
   uint64 id = 1;
   string key = 2;
-  // Complete current retained version set. Empty means delete the key.
+  // PUT carries the single version allocated by the source.
+  // Legacy entries carry the complete retained version set.
   repeated Version versions = 3;
+  Mutation mutation = 4;
+  uint64 delete_rev = 5; // Zero deletes the entire key.
 }
 
 message ReplicateRequest {
@@ -34,11 +43,14 @@ message ReplicateResponse {
 }
 
 // Local Instance API; these methods are not exposed as network RPCs.
-message ReadOutboxRequest {}
+message ReadOutboxRequest {
+  string target_region = 1;
+}
 message ReadOutboxResponse {
   Entry entry = 1;
 }
 message AckOutboxRequest {
   uint64 id = 1;
+  string target_region = 2;
 }
 message AckOutboxResponse {}

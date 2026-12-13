@@ -2,6 +2,20 @@ package store
 
 import "fmt"
 
+// PutReplicated applies a source-assigned version with the same LRU rules as Put.
+func (s *Store) PutReplicated(key string, version Version) error {
+	if key == "" || len(version.Data) > s.cfg.MaxValueBytes {
+		return fmt.Errorf("store: invalid replicated key or value size")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if version.Rev <= s.seq {
+		return fmt.Errorf("store: replicated revision %d must follow %d", version.Rev, s.seq)
+	}
+	s.putVersion(key, version)
+	return nil
+}
+
 func (s *Store) Versions(key string) []Version {
 	s.mu.Lock()
 	defer s.mu.Unlock()

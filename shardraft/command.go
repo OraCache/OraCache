@@ -158,7 +158,7 @@ func (n *Instance) execute(message proto.Message) (response proto.Message, err e
 	switch r := message.(type) {
 	case *rpb.ReadOutboxRequest:
 		if sm, ok := n.cache.(ReplicationStateMachine); ok {
-			return sm.ReadOutbox()
+			return sm.ReadOutbox(r)
 		}
 		return nil, status.Error(codes.FailedPrecondition, "replication is not configured")
 	case *rpb.AckOutboxRequest:

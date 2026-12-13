@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"reflect"
 	"testing"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
@@ -22,7 +23,7 @@ func replicationMachine(t *testing.T, source bool, limit int) *StateMachine {
 	}
 	cfg := Config{Region: "b", GroupID: "b/0/1", Replication: replication.Config{SourceRegion: "a", SourceGroupID: "a/0/1", OutboxLimit: limit}}
 	if source {
-		cfg = Config{Region: "a", GroupID: "a/0/1", Replication: replication.Config{TargetRegion: "b", OutboxLimit: limit}}
+		cfg = Config{Region: "a", GroupID: "a/0/1", Replication: replication.Config{TargetRegions: []string{"b"}, OutboxLimit: limit}}
 	}
 	state, err := replication.NewState(replication.StateOptions{
 		Region: cfg.Region, GroupID: cfg.GroupID, Config: cfg.Replication,
@@ -33,14 +34,14 @@ func replicationMachine(t *testing.T, source bool, limit int) *StateMachine {
 	return NewStateMachine(s, state)
 }
 
-func TestOutboxReferencesCurrentStateAndAcknowledgesOnlyOneID(t *testing.T) {
+func TestOutboxKeepsOriginalMutationsAndAcknowledgesOnlyOneID(t *testing.T) {
 	ctx := context.Background()
 	m := replicationMachine(t, true, 10)
 	one, err := m.Put(ctx, &pb.PutRequest{Key: "k", Data: []byte("one")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	old, _ := m.ReadOutbox()
+	old, _ := m.ReadOutbox(&rpb.ReadOutboxRequest{TargetRegion: "b"})
 	two, err := m.Put(ctx, &pb.PutRequest{Key: "k", Data: []byte("two")})
 	if err != nil {
 		t.Fatal(err)
@@ -48,29 +49,32 @@ func TestOutboxReferencesCurrentStateAndAcknowledgesOnlyOneID(t *testing.T) {
 	if string(old.Entry.Versions[0].Data) != "one" {
 		t.Fatal("read returned shared storage")
 	}
-	current, _ := m.ReadOutbox()
-	if len(current.Entry.Versions) != 2 || current.Entry.Versions[0].Rev != one.Rev || current.Entry.Versions[1].Rev != two.Rev {
-		t.Fatalf("wrong versions: %v", current)
+	current, _ := m.ReadOutbox(&rpb.ReadOutboxRequest{TargetRegion: "b"})
+	if len(current.Entry.Versions) != 1 || current.Entry.Versions[0].Rev != one.Rev || string(current.Entry.Versions[0].Data) != "one" {
+		t.Fatalf("earlier outbox entry changed: %v", current)
 	}
-	if _, err := m.AckOutbox(&rpb.AckOutboxRequest{Id: 2}); status.Code(err) != codes.FailedPrecondition {
+	if _, err := m.AckOutbox(&rpb.AckOutboxRequest{TargetRegion: "b", Id: 2}); status.Code(err) != codes.FailedPrecondition {
 		t.Fatal("accepted out-of-order ACK", err)
 	}
-	if _, err := m.AckOutbox(&rpb.AckOutboxRequest{Id: 1}); err != nil {
+	if _, err := m.AckOutbox(&rpb.AckOutboxRequest{TargetRegion: "b", Id: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.AckOutbox(&rpb.AckOutboxRequest{Id: 1}); err != nil {
+	if _, err := m.AckOutbox(&rpb.AckOutboxRequest{TargetRegion: "b", Id: 1}); err != nil {
 		t.Fatal("ACK retry", err)
 	}
-	next, _ := m.ReadOutbox()
-	if next.Entry.GetId() != 2 {
+	next, _ := m.ReadOutbox(&rpb.ReadOutboxRequest{TargetRegion: "b"})
+	if next.Entry.GetId() != 2 || next.Entry.Versions[0].Rev != two.Rev {
 		t.Fatal("ACK erased a later change", next)
 	}
 	if _, err := m.Delete(ctx, &pb.DeleteRequest{Key: "k"}); err != nil {
 		t.Fatal(err)
 	}
-	absent, _ := m.ReadOutbox()
-	if len(absent.Entry.Versions) != 0 {
-		t.Fatal("deleted key must be sent as empty set")
+	if _, err := m.AckOutbox(&rpb.AckOutboxRequest{TargetRegion: "b", Id: 2}); err != nil {
+		t.Fatal(err)
+	}
+	absent, _ := m.ReadOutbox(&rpb.ReadOutboxRequest{TargetRegion: "b"})
+	if absent.Entry.GetMutation() != rpb.Mutation_MUTATION_DELETE || absent.Entry.GetDeleteRev() != 0 {
+		t.Fatal("expected whole-key deletion", absent)
 	}
 }
 
@@ -98,22 +102,23 @@ func TestOutboxCapacityAndOnlySuccessfulChanges(t *testing.T) {
 	if v := m.s.Peek("k", 0); v.LatestRev != first.Rev || string(v.Version.Data) != "one" {
 		t.Fatal("full outbox mutated storage", v)
 	}
-	if _, err := m.AckOutbox(&rpb.AckOutboxRequest{Id: 1}); err != nil {
+	if _, err := m.AckOutbox(&rpb.AckOutboxRequest{TargetRegion: "b", Id: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := m.Delete(ctx, &pb.DeleteRequest{Key: "k"}); err != nil {
 		t.Fatal(err)
 	}
-	pending, err := m.ReadOutbox()
+	pending, err := m.ReadOutbox(&rpb.ReadOutboxRequest{TargetRegion: "b"})
 	if err != nil || pending.Entry.GetId() != 2 {
 		t.Fatal("IDs must increase on deletion")
 	}
 }
 
-func TestPendingEvictedKeyIsSentAsDeletion(t *testing.T) {
+func TestReplicatedMutationsReproduceEviction(t *testing.T) {
 	ctx := context.Background()
 	m := replicationMachine(t, true, 10)
-	s, err := store.New(store.Config{MaxValueBytes: 16, MaxBytes: 128})
+	cfg := store.Config{MaxValueBytes: 16, MaxBytes: 128}
+	s, err := store.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,9 +132,27 @@ func TestPendingEvictedKeyIsSentAsDeletion(t *testing.T) {
 	if s.Peek("first", 0).Status != store.GetMiss {
 		t.Fatal("test did not evict first key")
 	}
-	pending, err := m.ReadOutbox()
-	if err != nil || pending.Entry.Key != "first" || len(pending.Entry.Versions) != 0 {
-		t.Fatal("evicted key must be replicated as deletion", pending, err)
+	dest := replicationMachine(t, false, 10)
+	dest.s, err = store.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"first", "second"} {
+		pending, err := m.ReadOutbox(&rpb.ReadOutboxRequest{TargetRegion: "b"})
+		if err != nil || pending.GetEntry().GetKey() != key || pending.GetEntry().GetMutation() != rpb.Mutation_MUTATION_PUT {
+			t.Fatal("expected original Put", pending, err)
+		}
+		req := incoming(pending.Entry.Id)
+		req.Entry = pending.Entry
+		if _, err := dest.Replicate(req); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.AckOutbox(&rpb.AckOutboxRequest{TargetRegion: "b", Id: pending.Entry.Id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if dest.s.Peek("first", 0).Status != store.GetMiss || dest.s.Peek("second", 0).Status != store.GetHit {
+		t.Fatal("replica did not reproduce source eviction")
 	}
 }
 
@@ -191,9 +214,9 @@ func TestSourceCheckpointIncludesQueueAndCounter(t *testing.T) {
 	m := replicationMachine(t, true, 10)
 	_, _ = m.Put(ctx, &pb.PutRequest{Key: "k", Data: []byte("one")})
 	_, _ = m.Put(ctx, &pb.PutRequest{Key: "other", Data: []byte("two")})
-	_, _ = m.AckOutbox(&rpb.AckOutboxRequest{Id: 1})
+	_, _ = m.AckOutbox(&rpb.AckOutboxRequest{TargetRegion: "b", Id: 1})
 	encode := m.CaptureCheckpoint()
-	if _, err := m.AckOutbox(&rpb.AckOutboxRequest{Id: 2}); err != nil {
+	if _, err := m.AckOutbox(&rpb.AckOutboxRequest{TargetRegion: "b", Id: 2}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := m.Delete(ctx, &pb.DeleteRequest{Key: "other"}); err != nil {
@@ -208,16 +231,16 @@ func TestSourceCheckpointIncludesQueueAndCounter(t *testing.T) {
 	if err := restored.Restore(data); err != nil {
 		t.Fatal(err)
 	}
-	next, _ := restored.ReadOutbox()
+	next, _ := restored.ReadOutbox(&rpb.ReadOutboxRequest{TargetRegion: "b"})
 	if next.Entry.GetId() != 2 || next.Entry.Key != "other" || len(next.Entry.Versions) != 1 || next.Entry.Versions[0].Rev != 2 || string(next.Entry.Versions[0].Data) != "two" {
 		t.Fatal(next)
 	}
 	_, _ = restored.Put(ctx, &pb.PutRequest{Key: "new"})
-	next, _ = restored.ReadOutbox()
-	if _, err := restored.AckOutbox(&rpb.AckOutboxRequest{Id: next.Entry.GetId()}); err != nil {
+	next, _ = restored.ReadOutbox(&rpb.ReadOutboxRequest{TargetRegion: "b"})
+	if _, err := restored.AckOutbox(&rpb.AckOutboxRequest{TargetRegion: "b", Id: next.Entry.GetId()}); err != nil {
 		t.Fatal(err)
 	}
-	next, _ = restored.ReadOutbox()
+	next, _ = restored.ReadOutbox(&rpb.ReadOutboxRequest{TargetRegion: "b"})
 	if next.Entry.GetId() != 3 {
 		t.Fatal("sequence was reused")
 	}
@@ -237,6 +260,50 @@ func TestSourceCheckpointIncludesQueueAndCounter(t *testing.T) {
 	after, _ := restored.Checkpoint()
 	if string(before) != string(after) {
 		t.Fatal("invalid restore changed state")
+	}
+}
+
+func TestRestoreSingleTargetCheckpointWithKeyReferences(t *testing.T) {
+	ctx := context.Background()
+	m := replicationMachine(t, true, 10)
+	if _, err := m.Put(ctx, &pb.PutRequest{Key: "key", Data: []byte("first")}); err != nil {
+		t.Fatal(err)
+	}
+	storeData, err := m.s.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(stateCheckpoint{
+		Format: 2,
+		Store:  storeData,
+		Replication: json.RawMessage(`{
+			"Identity":{"Region":"a","ShardID":0,"GroupID":"a/0/1",
+				"Config":{"TargetRegion":"b","SourceRegion":"","SourceGroupID":"","OutboxLimit":10}},
+			"NextID":1,"AckedID":0,"Outbox":[{"ID":1,"Key":"key"}],"AppliedID":0
+		}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := replicationMachine(t, true, 10)
+	if err := restored.Restore(data); err != nil {
+		t.Fatal(err)
+	}
+	read := &rpb.ReadOutboxRequest{TargetRegion: "b"}
+	before, err := restored.ReadOutbox(read)
+	if err != nil || len(before.GetEntry().GetVersions()) != 1 || string(before.Entry.Versions[0].Data) != "first" {
+		t.Fatal(before, err)
+	}
+	// A committed ACK from the previous format omitted the target region.
+	if _, err := restored.AckOutbox(&rpb.AckOutboxRequest{Id: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restored.Put(ctx, &pb.PutRequest{Key: "key", Data: []byte("second")}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := restored.ReadOutbox(read)
+	if err != nil || after.GetEntry().GetId() != 2 || after.Entry.GetMutation() != rpb.Mutation_MUTATION_PUT {
+		t.Fatal(after, err)
 	}
 }
 
@@ -260,7 +327,7 @@ func TestReplicationCheckpointRejectsOldFormatAndDifferentConfig(t *testing.T) {
 	if err := json.Unmarshal(checkpoint.Replication, &saved); err != nil {
 		t.Fatal(err)
 	}
-	if saved.Identity.Config != m.replication.Config() {
+	if !reflect.DeepEqual(saved.Identity.Config, m.replication.Config()) {
 		t.Fatal("checkpoint lost replication config")
 	}
 	checkpoint.Format = 1
@@ -273,7 +340,7 @@ func TestReplicationCheckpointRejectsOldFormatAndDifferentConfig(t *testing.T) {
 	}
 	restored := replicationMachine(t, true, 10)
 	cfg := restored.replication.Config()
-	cfg.TargetRegion = "c"
+	cfg.TargetRegions = []string{"c"}
 	restored.replication, err = replication.NewState(replication.StateOptions{
 		Region: "a", GroupID: "a/0/1", Config: cfg,
 	})
@@ -291,10 +358,10 @@ func TestReplicationCheckpointRejectsOldFormatAndDifferentConfig(t *testing.T) {
 // hasPending observes the queue through the same API used by the sender.
 func hasPending(t *testing.T, m *StateMachine) bool {
 	t.Helper()
-	if m.replication.Config().TargetRegion == "" {
+	if len(m.replication.Config().TargetRegions) == 0 {
 		return false
 	}
-	out, err := m.ReadOutbox()
+	out, err := m.ReadOutbox(&rpb.ReadOutboxRequest{TargetRegion: "b"})
 	if err != nil {
 		t.Fatal(err)
 	}

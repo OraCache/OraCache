@@ -28,36 +28,43 @@ func TestRegionReplication(t *testing.T) {
 		s.t = t
 		first := s.put("versions", []byte("first\x00\xff"))
 		second := s.put("versions", []byte("second"))
-		s.waitVersion("versions", first, []byte("first\x00\xff"), second)
-		s.waitVersion("versions", second, []byte("second"), second)
+		for _, replica := range [][]pb.CacheGatewayClient{s.b, s.c} {
+			s.waitVersion(replica, "versions", first, []byte("first\x00\xff"), second)
+			s.waitVersion(replica, "versions", second, []byte("second"), second)
+		}
 		s.delete("versions")
-		s.waitMissing("versions")
+		s.waitMissing(s.b, "versions")
+		s.waitMissing(s.c, "versions")
 	})
 
 	t.Run("AfterSlavePause", func(t *testing.T) {
 		s := *stack
 		s.t = t
 		seed := s.put("delete-while-paused", []byte("present in B"))
-		s.waitVersion("delete-while-paused", seed, []byte("present in B"), seed)
+		s.waitVersion(s.b, "delete-while-paused", seed, []byte("present in B"), seed)
+		s.waitVersion(s.c, "delete-while-paused", seed, []byte("present in B"), seed)
 
 		resume := s.pauseSlave()
 		first := s.put("written-while-paused", []byte("first"))
 		second := s.put("written-while-paused", []byte("second"))
 		s.delete("delete-while-paused")
+		s.waitVersion(s.c, "written-while-paused", first, []byte("first"), second)
+		s.waitVersion(s.c, "written-while-paused", second, []byte("second"), second)
+		s.waitMissing(s.c, "delete-while-paused")
 		resume()
 
-		s.waitVersion("written-while-paused", first, []byte("first"), second)
-		s.waitVersion("written-while-paused", second, []byte("second"), second)
-		s.waitMissing("delete-while-paused")
+		s.waitVersion(s.b, "written-while-paused", first, []byte("first"), second)
+		s.waitVersion(s.b, "written-while-paused", second, []byte("second"), second)
+		s.waitMissing(s.b, "delete-while-paused")
 	})
 }
 
 type replicationStack struct {
-	t      *testing.T
-	ctx    context.Context
-	docker *client.Client
-	stack  compose.ComposeStack
-	a, b   []pb.CacheGatewayClient
+	t       *testing.T
+	ctx     context.Context
+	docker  *client.Client
+	stack   compose.ComposeStack
+	a, b, c []pb.CacheGatewayClient
 }
 
 func newReplicationStack(t *testing.T) *replicationStack {
@@ -104,7 +111,8 @@ func newReplicationStack(t *testing.T) *replicationStack {
 	})
 	if err := stack.WithEnv(map[string]string{
 		"ORACACHE_CP_IMAGE": image, "ORACACHE_REPLICATION_PORT": "0",
-	}).Up(ctx, compose.Wait(true), compose.RunServices("cp-api", "a-1", "a-2", "a-3", "b-1", "b-2", "b-3")); err != nil {
+	}).Up(ctx, compose.Wait(true), compose.RunServices("cp-api", "a-1", "a-2", "a-3", "b-1", "b-2", "b-3",
+		"c-1", "c-2", "c-3", "api-gateway-c")); err != nil {
 		t.Fatalf("compose up: %v", err)
 	}
 	s := &replicationStack{t: t, ctx: ctx, docker: docker, stack: stack}
@@ -132,6 +140,20 @@ func newReplicationStack(t *testing.T) *replicationStack {
 	s.waitRead(s.b, &pb.GetRequest{Key: "readiness"}, func(r *pb.GetResponse) bool {
 		return r.Status == pb.GetStatus_GET_STATUS_MISS
 	})
+	gateway, err := stack.ServiceContainer(ctx, "api-gateway-c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoint, err := gateway.PortEndpoint(ctx, "28080/tcp", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	s.c = []pb.CacheGatewayClient{pb.NewCacheGatewayClient(conn)}
 	return s
 }
 
@@ -165,17 +187,17 @@ func (s *replicationStack) delete(key string) {
 	}
 }
 
-func (s *replicationStack) waitVersion(key string, rev uint64, data []byte, latest uint64) {
+func (s *replicationStack) waitVersion(clients []pb.CacheGatewayClient, key string, rev uint64, data []byte, latest uint64) {
 	s.t.Helper()
-	s.waitRead(s.b, &pb.GetRequest{Key: key, Rev: rev}, func(r *pb.GetResponse) bool {
+	s.waitRead(clients, &pb.GetRequest{Key: key, Rev: rev}, func(r *pb.GetResponse) bool {
 		return r.Status == pb.GetStatus_GET_STATUS_HIT && r.Rev == rev &&
 			r.LatestRev == latest && bytes.Equal(r.Data, data)
 	})
 }
 
-func (s *replicationStack) waitMissing(key string) {
+func (s *replicationStack) waitMissing(clients []pb.CacheGatewayClient, key string) {
 	s.t.Helper()
-	s.waitRead(s.b, &pb.GetRequest{Key: key}, func(r *pb.GetResponse) bool {
+	s.waitRead(clients, &pb.GetRequest{Key: key}, func(r *pb.GetResponse) bool {
 		return r.Status == pb.GetStatus_GET_STATUS_MISS
 	})
 }

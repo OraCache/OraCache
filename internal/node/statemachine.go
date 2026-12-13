@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
+	rpb "github.com/OraCache/oracache/gen/replication/v1"
 	"github.com/OraCache/oracache/internal/replication"
 	"github.com/OraCache/oracache/internal/store"
 	"github.com/OraCache/oracache/shardraft"
@@ -32,14 +33,19 @@ import (
 type StateMachine struct {
 	s             *store.Store
 	replication   *replication.State
-	outboxPending atomic.Int64
+	outboxPending map[string]*atomic.Uint64
 }
 
 var _ shardraft.StateMachine = (*StateMachine)(nil)
 
 // NewStateMachine wraps s. The store must be private to the Raft instance.
 func NewStateMachine(s *store.Store, replication *replication.State) *StateMachine {
-	return &StateMachine{s: s, replication: replication}
+	pending := make(map[string]*atomic.Uint64)
+	for _, target := range replication.Config().TargetRegions {
+		pending[target] = new(atomic.Uint64)
+		pending[target].Store(replication.Pending(target))
+	}
+	return &StateMachine{s: s, replication: replication, outboxPending: pending}
 }
 
 func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOption) (*pb.GetResponse, error) {
@@ -78,10 +84,8 @@ func (m *StateMachine) Put(_ context.Context, r *pb.PutRequest, _ ...grpc.CallOp
 	}
 	switch res.Status {
 	case store.PutOK:
-		if err := m.replication.Enqueue(r.Key); err != nil {
-			return nil, err
-		}
-		m.outboxPending.Store(int64(m.replication.Pending()))
+		m.replication.Enqueue(r.Key, rpb.Mutation_MUTATION_PUT, res.Rev, r.Data)
+		m.updateOutboxMetrics()
 		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_OK, Rev: res.Rev}, nil
 	case store.PutConflict:
 		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_CONFLICT, Rev: res.Rev}, nil
@@ -98,10 +102,8 @@ func (m *StateMachine) Delete(_ context.Context, r *pb.DeleteRequest, _ ...grpc.
 		return nil, err
 	}
 	if m.s.Delete(r.Key, r.Rev) {
-		if err := m.replication.Enqueue(r.Key); err != nil {
-			return nil, err
-		}
-		m.outboxPending.Store(int64(m.replication.Pending()))
+		m.replication.Enqueue(r.Key, rpb.Mutation_MUTATION_DELETE, r.Rev, nil)
+		m.updateOutboxMetrics()
 		return &pb.DeleteResponse{Status: pb.DeleteStatus_DELETE_STATUS_DELETED}, nil
 	}
 	return &pb.DeleteResponse{Status: pb.DeleteStatus_DELETE_STATUS_NOT_FOUND}, nil
@@ -168,7 +170,7 @@ func (m *StateMachine) Restore(data []byte) error {
 		return err
 	}
 	m.replication = restored
-	m.outboxPending.Store(int64(restored.Pending()))
+	m.updateOutboxMetrics()
 	return nil
 }
 

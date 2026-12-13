@@ -95,7 +95,7 @@ type Node struct {
 	cpConn  *grpc.ClientConn
 	httpCli *http.Client
 	once    sync.Once
-	sender  *replication.Sender
+	senders []*replication.Sender
 }
 
 // New validates the configuration, binds the listeners and builds the store and
@@ -110,7 +110,7 @@ func New(cfg Config) (*Node, error) {
 	if cfg.CPAddr != "" && cfg.ReadMode != shardraft.Linearizable {
 		return nil, errors.New("node: Control Plane integration requires linearizable reads")
 	}
-	if cfg.Replication.TargetRegion != "" && cfg.CPAddr == "" {
+	if len(cfg.Replication.TargetRegions) != 0 && cfg.CPAddr == "" {
 		return nil, errors.New("node: outgoing replication requires Control Plane discovery")
 	}
 	replState, err := replication.NewState(replication.StateOptions{
@@ -154,9 +154,7 @@ func New(cfg Config) (*Node, error) {
 	metrics.RegisterProcessCollectors()
 	raftMetrics := newRaftMetrics(metrics.Prometheus(), n)
 	sm := NewStateMachine(n.store, replState)
-	if rc.TargetRegion != "" {
-		registerOutboxMetrics(metrics.Prometheus(), cfg, replState.Config().OutboxLimit, sm)
-	}
+	registerOutboxMetrics(metrics.Prometheus(), cfg, sm)
 	n.inst, err = shardraft.NewInstance(shardraft.Config{
 		RegionID: cfg.Region, ShardID: cfg.ShardID, GroupID: cfg.GroupID,
 		PeerID: cfg.PeerID, Peers: raftPeers, Join: cfg.Join, ReadMode: cfg.ReadMode,
@@ -219,20 +217,21 @@ func New(cfg Config) (*Node, error) {
 	if rc.SourceRegion != "" {
 		replicationv1.RegisterReplicationServiceServer(n.grpcSrv, &replication.Receiver{Destination: n.inst})
 	}
-	if rc.TargetRegion != "" {
-		n.sender, err = replication.NewSender(
+	for _, target := range rc.TargetRegions {
+		sender, err := replication.NewSender(
 			n.inst,
 			cfg.Region,
-			rc.TargetRegion,
+			target,
 			cfg.GroupID,
 			cfg.ShardID,
-			n.replicationAddresses,
+			func() []string { return n.replicationAddresses(target) },
 			n.log,
 		)
 		if err != nil {
 			n.shutdown()
 			return nil, err
 		}
+		n.senders = append(n.senders, sender)
 	}
 	return n, nil
 }
@@ -364,9 +363,9 @@ func (n *Node) Run(ctx context.Context) error {
 		wg.Add(1)
 		go func() { defer wg.Done(); _ = n.agent.Run(ctx) }()
 	}
-	if n.sender != nil {
+	for _, sender := range n.senders {
 		wg.Go(func() {
-			n.sender.Run(ctx)
+			sender.Run(ctx)
 		})
 	}
 	n.log.Info("storage node started", "grpc", n.GRPCAddr(), "raft", n.RaftAddr(), "peer_id", n.cfg.PeerID)
@@ -412,8 +411,8 @@ func (n *Node) shutdown() {
 		if n.cpConn != nil {
 			_ = n.cpConn.Close()
 		}
-		if n.sender != nil {
-			n.sender.Close()
+		for _, sender := range n.senders {
+			sender.Close()
 		}
 	})
 }
@@ -422,12 +421,11 @@ func (n *Node) shutdown() {
 // snapshot. STORAGE_NODE views contain placement, not fresh leader observations:
 // try the configured leader first, then the remaining replicas of this shard.
 // This tolerates elections without changing the config revision or CP API.
-func (n *Node) replicationAddresses() []string {
+func (n *Node) replicationAddresses(target string) []string {
 	c := n.agent.Config()
 	if c == nil || c.MasterRegion() != n.cfg.Region {
 		return nil
 	}
-	target := n.cfg.Replication.TargetRegion
 	r, ok := c.RegionByID(target)
 	if !ok || r.Role != cpconfig.RegionRoleSlave {
 		return nil
