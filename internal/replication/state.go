@@ -19,6 +19,7 @@ type Config struct {
 	SourceRegion  string
 	SourceGroupID string
 	OutboxLimit   int // zero selects 10000 events
+	ReadLagLimit  int // zero selects half the outbox limit
 }
 
 // StateOptions supplies the local group identity and stream configuration.
@@ -46,12 +47,16 @@ type outboxItem struct {
 
 // stateData is the private snapshot representation. Its JSON shape is stable.
 type stateData struct {
-	Format    int
-	Identity  identity
-	NextID    uint64
-	AckedIDs  map[string]uint64
-	Outbox    []outboxItem
-	AppliedID uint64
+	Format            int
+	Identity          identity
+	NextID            uint64
+	AckedIDs          map[string]uint64
+	Outbox            []outboxItem
+	AppliedID         uint64
+	AppliedGeneration uint64
+	AbortedGeneration uint64
+	InstalledCut      uint64
+	Sync              map[string]targetSync
 }
 
 // State owns the outbox and incoming position. All methods must be called by
@@ -68,6 +73,12 @@ func NewState(opts StateOptions) (*State, error) {
 	}
 	if rc.OutboxLimit < 1 {
 		return nil, fmt.Errorf("replication: outbox limit must be positive")
+	}
+	if rc.ReadLagLimit == 0 {
+		rc.ReadLagLimit = max(1, rc.OutboxLimit/2)
+	}
+	if rc.ReadLagLimit < 1 || rc.ReadLagLimit > rc.OutboxLimit {
+		return nil, fmt.Errorf("replication: read lag limit must be within the outbox limit")
 	}
 	rc.TargetRegions = slices.Clone(rc.TargetRegions)
 	slices.Sort(rc.TargetRegions)
@@ -91,7 +102,7 @@ func NewState(opts StateOptions) (*State, error) {
 		}
 		id.Region, id.ShardID, id.GroupID = opts.Region, opts.ShardID, opts.GroupID
 	}
-	return &State{data: stateData{Format: 1, Identity: id, AckedIDs: ackedIDs}}, nil
+	return &State{data: stateData{Format: 1, Identity: id, AckedIDs: ackedIDs, Sync: make(map[string]targetSync)}}, nil
 }
 
 func (s *State) Config() Config {
@@ -114,8 +125,8 @@ func (s *State) CanWrite() error {
 	if cfg.SourceRegion != "" {
 		return status.Error(codes.FailedPrecondition, "replica region rejects client writes")
 	}
-	if len(cfg.TargetRegions) != 0 && (len(s.data.Outbox) >= cfg.OutboxLimit || s.data.NextID == math.MaxUint64) {
-		return status.Error(codes.ResourceExhausted, "replication outbox is full or sequence exhausted")
+	if len(cfg.TargetRegions) != 0 && s.data.NextID == math.MaxUint64 {
+		return status.Error(codes.ResourceExhausted, "replication sequence exhausted")
 	}
 	return nil
 }
@@ -127,9 +138,11 @@ func (s *State) Enqueue(key string, mutation pb.Mutation, rev uint64, data []byt
 		return
 	}
 	s.data.NextID++
+	s.updateLag()
 	s.data.Outbox = append(s.data.Outbox, outboxItem{
 		ID: s.data.NextID, Key: key, Mutation: mutation, Rev: rev, Data: bytes.Clone(data),
 	})
+	s.pruneOutbox()
 }
 
 func (s *State) targetCursor(target string) (string, uint64, error) {
@@ -145,11 +158,11 @@ func (s *State) targetCursor(target string) (string, uint64, error) {
 }
 
 func (s *State) Peek(target string) (*pb.Entry, error) {
-	_, cursor, err := s.targetCursor(target)
+	target, cursor, err := s.targetCursor(target)
 	if err != nil {
 		return nil, err
 	}
-	if cursor == s.data.NextID {
+	if s.NeedsSnapshot(target) || cursor == s.data.NextID {
 		return nil, nil
 	}
 	item := s.data.Outbox[cursor+1-s.data.Outbox[0].ID]
@@ -163,10 +176,14 @@ func (s *State) Peek(target string) (*pb.Entry, error) {
 	return entry, nil
 }
 
-func (s *State) Acknowledge(target string, id uint64) error {
+func (s *State) Acknowledge(target string, id, generation uint64) error {
 	target, cursor, err := s.targetCursor(target)
 	if err != nil {
 		return err
+	}
+	progress := s.data.Sync[target]
+	if progress.Generation != generation || s.NeedsSnapshot(target) {
+		return status.Error(codes.FailedPrecondition, "outbox ACK belongs to a stale replication attempt")
 	}
 	if id <= cursor {
 		return nil
@@ -175,20 +192,9 @@ func (s *State) Acknowledge(target string, id uint64) error {
 		return status.Error(codes.FailedPrecondition, "outbox ACK must confirm the target's next item")
 	}
 	s.data.AckedIDs[target] = id
-	if cursor+1 == s.data.Outbox[0].ID {
-		discard := minimumCursor(s.data.AckedIDs, s.data.NextID) - cursor
-		clear(s.data.Outbox[:discard])
-		s.data.Outbox = s.data.Outbox[discard:]
-	}
+	s.advanceReadiness(target)
+	s.pruneOutbox()
 	return nil
-}
-
-func minimumCursor(cursors map[string]uint64, nextID uint64) uint64 {
-	oldest := nextID
-	for _, id := range cursors {
-		oldest = min(oldest, id)
-	}
-	return oldest
 }
 
 func (s *State) Apply(req *pb.ReplicateRequest, apply func(*pb.Entry) error) (*pb.ReplicateResponse, error) {
@@ -199,6 +205,9 @@ func (s *State) Apply(req *pb.ReplicateRequest, apply func(*pb.Entry) error) (*p
 	}
 	if req.Entry == nil || req.Entry.Id == 0 || req.Entry.Key == "" {
 		return nil, status.Error(codes.InvalidArgument, "replication entry is required")
+	}
+	if req.Generation != s.data.AppliedGeneration {
+		return nil, status.Error(codes.FailedPrecondition, "replication generation mismatch")
 	}
 	if req.Entry.Id <= s.data.AppliedID {
 		return &pb.ReplicateResponse{AppliedId: s.data.AppliedID}, nil
@@ -218,6 +227,7 @@ func (s *State) Frozen() *State {
 	data := s.data
 	data.Outbox = slices.Clone(data.Outbox)
 	data.AckedIDs = maps.Clone(data.AckedIDs)
+	data.Sync = maps.Clone(data.Sync)
 	return &State{data: data}
 }
 
@@ -252,10 +262,17 @@ func (s *State) Restored(data []byte) (*State, error) {
 		}
 	}
 	got, want := r.Identity, s.data.Identity
+	if r.Sync == nil {
+		r.Sync = make(map[string]targetSync)
+	}
+	if got.Config.ReadLagLimit == 0 {
+		got.Config.ReadLagLimit = want.Config.ReadLagLimit
+		r.Identity.Config.ReadLagLimit = want.Config.ReadLagLimit
+	}
 	targets := got.Config.TargetRegions
 	if r.Format != 1 || got.Region != want.Region || got.ShardID != want.ShardID || got.GroupID != want.GroupID ||
 		got.Config.SourceRegion != want.Config.SourceRegion || got.Config.SourceGroupID != want.Config.SourceGroupID ||
-		got.Config.OutboxLimit != want.Config.OutboxLimit || !slices.Equal(targets, want.Config.TargetRegions) ||
+		got.Config.OutboxLimit != want.Config.OutboxLimit || got.Config.ReadLagLimit != want.Config.ReadLagLimit || !slices.Equal(targets, want.Config.TargetRegions) ||
 		len(r.AckedIDs) != len(targets) || len(r.Outbox) > got.Config.OutboxLimit {
 		return nil, fmt.Errorf("replication: invalid checkpoint or identity")
 	}
@@ -264,7 +281,19 @@ func (s *State) Restored(data []byte) (*State, error) {
 			return nil, fmt.Errorf("replication: invalid checkpoint cursor for %q", target)
 		}
 	}
-	base := minimumCursor(r.AckedIDs, r.NextID)
+	for target, progress := range r.Sync {
+		_, exists := r.AckedIDs[target]
+		if !exists || progress.Cut > r.NextID || progress.ReadyAt > r.NextID || progress.Phase > catchingUp ||
+			(progress.Phase != streaming && !progress.ReadPaused) ||
+			(progress.Phase == sendingSnapshot && progress.Generation == 0) ||
+			(progress.Phase == catchingUp && (progress.Generation == 0 || progress.ReadyAt <= r.AckedIDs[target])) {
+			return nil, fmt.Errorf("replication: invalid checkpoint recovery for %q", target)
+		}
+	}
+	if r.InstalledCut > r.AppliedID || (got.Config.SourceRegion == "" && (r.AppliedGeneration != 0 || r.AbortedGeneration != 0)) {
+		return nil, fmt.Errorf("replication: invalid checkpoint applied generation")
+	}
+	base := (&State{data: r}).retainedThrough()
 	if uint64(len(r.Outbox)) != r.NextID-base {
 		return nil, fmt.Errorf("replication: checkpoint outbox does not cover its cursors")
 	}

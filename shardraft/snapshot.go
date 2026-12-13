@@ -69,6 +69,9 @@ func (n *Instance) maybeCheckpoint() error {
 	if !due || n.checkpointDone != nil {
 		return nil
 	}
+	if machine, ok := n.cache.(interface{ CheckpointBlocked() bool }); ok && machine.CheckpointBlocked() {
+		return nil
+	}
 
 	result := checkpointResult{index: n.applied, conf: n.conf, start: time.Now()}
 	result.conf.Voters = slices.Clone(n.conf.Voters)

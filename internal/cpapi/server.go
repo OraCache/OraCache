@@ -223,6 +223,19 @@ func (s *Server) ReportHeartbeat(ctx context.Context, req *controlplanev1.Heartb
 			Ready:        p.GetReady(),
 			LastError:    p.GetLastError(),
 		}
+		if len(p.GetReplicaReads()) != 0 {
+			ps.ReplicaReads = make(map[string]bool, len(p.GetReplicaReads()))
+			for _, decision := range p.GetReplicaReads() {
+				region := decision.GetRegion()
+				if err := validateID("replica region", region); err != nil {
+					return nil, err
+				}
+				if _, exists := ps.ReplicaReads[region]; exists {
+					return nil, status.Error(codes.InvalidArgument, "duplicate replica read decision")
+				}
+				ps.ReplicaReads[region] = decision.GetPaused()
+			}
+		}
 		if wire := p.GetMembership(); wire != nil {
 			m := &cpconfig.GroupMembership{GroupID: wire.GetGroupId(), Region: wire.GetRegion(), PartitionID: wire.GetPartitionId(), ReporterID: wire.GetReporterPeerId(), Index: wire.GetConfigIndex(), Joint: wire.GetJoint(), RemovedIDs: append([]uint64(nil), wire.GetRemovedIds()...)}
 			for _, peer := range wire.GetMembers() {

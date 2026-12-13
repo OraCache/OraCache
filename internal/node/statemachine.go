@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"sync/atomic"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
@@ -34,6 +35,12 @@ type StateMachine struct {
 	s             *store.Store
 	replication   *replication.State
 	outboxPending map[string]*atomic.Uint64
+	readPaused    map[string]*atomic.Bool
+	readChanged   chan struct{}
+	snapshotMu    sync.RWMutex
+	snapshots     map[string]preparedSnapshot
+	importing     *snapshotImport
+	snapshotLimit uint64
 }
 
 var _ shardraft.StateMachine = (*StateMachine)(nil)
@@ -41,14 +48,22 @@ var _ shardraft.StateMachine = (*StateMachine)(nil)
 // NewStateMachine wraps s. The store must be private to the Raft instance.
 func NewStateMachine(s *store.Store, replication *replication.State) *StateMachine {
 	pending := make(map[string]*atomic.Uint64)
+	paused := make(map[string]*atomic.Bool)
 	for _, target := range replication.Config().TargetRegions {
 		pending[target] = new(atomic.Uint64)
 		pending[target].Store(replication.Pending(target))
+		paused[target] = new(atomic.Bool)
+		paused[target].Store(replication.ReadPaused(target))
 	}
-	return &StateMachine{s: s, replication: replication, outboxPending: pending}
+	return &StateMachine{s: s, replication: replication, outboxPending: pending, readPaused: paused,
+		readChanged: make(chan struct{}, 1),
+		snapshots:   make(map[string]preparedSnapshot), snapshotLimit: uint64(shardraft.DefaultMaxWireBytes)}
 }
 
 func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOption) (*pb.GetResponse, error) {
+	if m.importing != nil {
+		return nil, status.Error(codes.Unavailable, "replica is installing a replication snapshot")
+	}
 	if r.GetKey() == "" {
 		return nil, errEmptyKey
 	}
@@ -113,6 +128,7 @@ type stateCheckpoint struct {
 	Format      int
 	Store       json.RawMessage
 	Replication json.RawMessage
+	Import      *snapshotImport
 }
 
 // CaptureCheckpoint runs between applies. Both parts belong to the same
@@ -123,6 +139,12 @@ func (m *StateMachine) CaptureCheckpoint() func(context.Context, io.Writer) erro
 		return encodeStore
 	}
 	replica := m.replication.Frozen()
+	var importing *snapshotImport
+	if m.importing != nil {
+		frozen := *m.importing
+		frozen.Data = frozen.Data[:len(frozen.Data):len(frozen.Data)]
+		importing = &frozen
+	}
 	return func(ctx context.Context, w io.Writer) error {
 		if _, err := io.WriteString(w, `{"Format":2,"Store":`); err != nil {
 			return err
@@ -139,6 +161,14 @@ func (m *StateMachine) CaptureCheckpoint() func(context.Context, io.Writer) erro
 		}
 		if _, err = w.Write(data); err != nil {
 			return err
+		}
+		if importing != nil {
+			if _, err := io.WriteString(w, `,"Import":`); err != nil {
+				return err
+			}
+			if err := json.NewEncoder(w).Encode(importing); err != nil {
+				return err
+			}
 		}
 		_, err = io.WriteString(w, "}")
 		return err
@@ -166,10 +196,20 @@ func (m *StateMachine) Restore(data []byte) error {
 	if err != nil {
 		return err
 	}
+	if c.Import != nil {
+		point := &rpb.ResyncPoint{Generation: c.Import.Generation, Position: c.Import.Position}
+		if restored.Config().SourceRegion == "" || uint64(len(c.Import.Data)) > m.snapshotLimit || restored.CheckSnapshotPoint(point) != nil {
+			return fmt.Errorf("node: invalid in-progress replication snapshot")
+		}
+	}
 	if err := m.s.Restore(c.Store); err != nil {
 		return err
 	}
 	m.replication = restored
+	m.importing = c.Import
+	m.snapshotMu.Lock()
+	clear(m.snapshots)
+	m.snapshotMu.Unlock()
 	m.updateOutboxMetrics()
 	return nil
 }

@@ -76,4 +76,4 @@ docker compose -p oracache-demo-04 -f compose.replication.yaml down --volumes
 env GOWORK=off go -C integration/e2e test -tags=e2e -count=1 -v -timeout=10m -run '^TestRegionReplication$' .
 ```
 
-Ожидаются `PASS` для `VersionsAndDeletion` и `AfterSlavePause`. Второй сценарий проверяет доставку в C во время паузы B и сходимость B после её снятия. [Docker E2E](../../integration/e2e/replication_test.go)
+Ожидаются `PASS` для `VersionsAndDeletion`, `AfterSlavePause` и `AfterOutboxOverflow`. В последнем сценарии порог чтения равен трём записям, лимит журнала — восьми. Пока B на паузе, его Gateway направляет чтения в A, а C получает новые версии. B превышает лимит журнала и после возврата восстанавливается из снимка, затем локально возвращает `MISS` для ключа, удалённого во время паузы. [Docker E2E](../../integration/e2e/replication_test.go)

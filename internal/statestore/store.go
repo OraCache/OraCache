@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/OraCache/oracache/internal/cpconfig"
@@ -58,6 +59,7 @@ type PartitionStatus struct {
 	Ready        bool
 	LastError    string
 	Membership   *cpconfig.GroupMembership
+	ReplicaReads map[string]bool // explicit decisions from the master group leader
 }
 
 // Resources — последний полученный snapshot ёмкости ноды.
@@ -137,6 +139,7 @@ type Store interface {
 func CloneHeartbeat(h Heartbeat) Heartbeat {
 	h.Partitions = append([]PartitionStatus(nil), h.Partitions...)
 	for i := range h.Partitions {
+		h.Partitions[i].ReplicaReads = maps.Clone(h.Partitions[i].ReplicaReads)
 		if m := h.Partitions[i].Membership; m != nil {
 			copyOf := *m
 			copyOf.Members = append([]cpconfig.GroupMember(nil), m.Members...)

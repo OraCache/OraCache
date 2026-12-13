@@ -21,6 +21,8 @@ x-a: &a
     - --peer=3,a-3,a-3:28091,http://a-3:28191/raft
     - --replication-target-region=region-b
     - --replication-target-region=region-c
+    - --replication-outbox-limit=${ORACACHE_OUTBOX_LIMIT:-10000}
+    - --replication-read-lag-limit=${ORACACHE_READ_LAG_LIMIT:-0}
 
 x-b: &b
   <<: *app

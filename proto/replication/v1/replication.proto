@@ -6,6 +6,7 @@ option go_package = "github.com/OraCache/oracache/gen/replication/v1;replication
 // Internal, trusted-network API. A response means destination Raft commit+apply.
 service ReplicationService {
   rpc Replicate(ReplicateRequest) returns (ReplicateResponse);
+  rpc InstallSnapshot(InstallSnapshotRequest) returns (InstallSnapshotResponse);
 }
 
 message Version {
@@ -36,6 +37,7 @@ message ReplicateRequest {
   // Fixed source Raft GroupID, not the current leader or term.
   string stream_id = 4;
   Entry entry = 5;
+  uint64 generation = 6;
 }
 
 message ReplicateResponse {
@@ -48,9 +50,53 @@ message ReadOutboxRequest {
 }
 message ReadOutboxResponse {
   Entry entry = 1;
+  uint64 generation = 2;
+  bool needs_snapshot = 3;
 }
 message AckOutboxRequest {
   uint64 id = 1;
   string target_region = 2;
+  uint64 generation = 3;
 }
 message AckOutboxResponse {}
+
+message BeginResyncRequest {
+  string target_region = 1;
+  uint64 previous_generation = 2;
+}
+
+message ResyncPoint {
+  uint64 generation = 1;
+  uint64 position = 2;
+}
+
+message ConfirmSnapshotRequest {
+  string target_region = 1;
+  ResyncPoint point = 2;
+}
+
+enum SnapshotPhase {
+  SNAPSHOT_PHASE_UNSPECIFIED = 0;
+  SNAPSHOT_PHASE_PROBE = 1;
+  SNAPSHOT_PHASE_BEGIN = 2;
+  SNAPSHOT_PHASE_CHUNK = 3;
+  SNAPSHOT_PHASE_COMMIT = 4;
+  SNAPSHOT_PHASE_ABORT = 5;
+}
+
+message InstallSnapshotRequest {
+  string source_region = 1;
+  string source_group_id = 2;
+  string target_region = 3;
+  string target_group_id = 4;
+  uint32 shard_id = 5;
+  ResyncPoint point = 6;
+  SnapshotPhase phase = 7;
+  uint64 offset = 8;
+  bytes data = 9;
+  bytes sha256 = 10;
+}
+
+message InstallSnapshotResponse {
+  string target_group_id = 1;
+}

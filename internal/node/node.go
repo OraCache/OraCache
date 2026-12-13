@@ -86,6 +86,7 @@ type Node struct {
 	cfg     Config
 	log     *slog.Logger
 	store   *store.Store
+	machine *StateMachine
 	inst    *shardraft.Instance
 	grpcLis net.Listener
 	raftLis net.Listener
@@ -154,6 +155,10 @@ func New(cfg Config) (*Node, error) {
 	metrics.RegisterProcessCollectors()
 	raftMetrics := newRaftMetrics(metrics.Prometheus(), n)
 	sm := NewStateMachine(n.store, replState)
+	if cfg.MaxRaftWireBytes > 0 {
+		sm.snapshotLimit = uint64(cfg.MaxRaftWireBytes)
+	}
+	n.machine = sm
 	registerOutboxMetrics(metrics.Prometheus(), cfg, sm)
 	n.inst, err = shardraft.NewInstance(shardraft.Config{
 		RegionID: cfg.Region, ShardID: cfg.ShardID, GroupID: cfg.GroupID,
@@ -219,7 +224,7 @@ func New(cfg Config) (*Node, error) {
 	}
 	for _, target := range rc.TargetRegions {
 		sender, err := replication.NewSender(
-			n.inst,
+			replicationSource{Instance: n.inst, machine: sm},
 			cfg.Region,
 			target,
 			cfg.GroupID,
@@ -317,6 +322,11 @@ func (n *Node) PartitionStatuses(context.Context) ([]*controlplanev1.PartitionSt
 			wire.Members = append(wire.Members, &controlplanev1.GroupMember{PeerId: peer.ID, NodeId: peer.NodeID, Address: peer.Address, RaftAddress: peer.RaftAddress, Voter: peer.Voter, Learner: peer.Learner, OutgoingVoter: peer.OutgoingVoter})
 		}
 		ps.Membership = wire
+		for _, region := range n.cfg.Replication.TargetRegions {
+			ps.ReplicaReads = append(ps.ReplicaReads, &controlplanev1.ReplicaReadStatus{
+				Region: region, Paused: n.machine.readPaused[region].Load(),
+			})
+		}
 	}
 	return []*controlplanev1.PartitionStatus{ps}, nil
 }
@@ -356,6 +366,8 @@ func (n *Node) Run(ctx context.Context) error {
 				case <-ctx.Done():
 					return
 				case <-n.inst.MembershipEvents():
+					n.agent.TriggerHeartbeat()
+				case <-n.machine.readChanged:
 					n.agent.TriggerHeartbeat()
 				}
 			}

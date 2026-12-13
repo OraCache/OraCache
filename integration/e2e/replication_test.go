@@ -57,14 +57,50 @@ func TestRegionReplication(t *testing.T) {
 		s.waitVersion(s.b, "written-while-paused", second, []byte("second"), second)
 		s.waitMissing(s.b, "delete-while-paused")
 	})
+
+	t.Run("AfterOutboxOverflow", func(t *testing.T) {
+		s := *stack
+		s.t = t
+		const gone = "obsolete-at-snapshot"
+		seed := s.put(gone, []byte("old"))
+		s.waitVersion(s.b, gone, seed, []byte("old"), seed)
+		s.waitRead(s.bGateway, &pb.GetRequest{Key: gone}, func(r *pb.GetResponse) bool {
+			return r.GetRev() == seed && r.GetServedBy().GetRegion() == "region-b"
+		})
+		resume := s.pauseSlave()
+		s.delete(gone)
+		var latest uint64
+		for i := 1; i <= 9; i++ {
+			latest = s.put("outbox-overflow", fmt.Append(nil, i))
+			s.waitRead(s.c, &pb.GetRequest{Key: "outbox-overflow"}, func(r *pb.GetResponse) bool {
+				return r.GetRev() == latest && r.GetServedBy().GetRegion() == "region-c"
+			})
+			if i == 2 { // Delete and two writes reach the read threshold, below the outbox limit.
+				s.waitRead(s.bGateway, &pb.GetRequest{Key: gone}, func(r *pb.GetResponse) bool {
+					return r.GetStatus() == pb.GetStatus_GET_STATUS_MISS && r.GetServedBy().GetRegion() == "region-a"
+				})
+			}
+		}
+		s.waitRead(s.bGateway, &pb.GetRequest{Key: gone}, func(r *pb.GetResponse) bool {
+			return r.GetStatus() == pb.GetStatus_GET_STATUS_MISS && r.GetServedBy().GetRegion() == "region-a"
+		})
+		resume()
+		s.waitRead(s.bGateway, &pb.GetRequest{Key: gone}, func(r *pb.GetResponse) bool {
+			return r.GetStatus() == pb.GetStatus_GET_STATUS_MISS && r.GetServedBy().GetRegion() == "region-b"
+		})
+		s.waitRead(s.bGateway, &pb.GetRequest{Key: "outbox-overflow"}, func(r *pb.GetResponse) bool {
+			return r.GetRev() == latest && r.GetServedBy().GetRegion() == "region-b"
+		})
+	})
 }
 
 type replicationStack struct {
-	t       *testing.T
-	ctx     context.Context
-	docker  *client.Client
-	stack   compose.ComposeStack
-	a, b, c []pb.CacheGatewayClient
+	t        *testing.T
+	ctx      context.Context
+	docker   *client.Client
+	stack    compose.ComposeStack
+	a, b, c  []pb.CacheGatewayClient
+	bGateway []pb.CacheGatewayClient
 }
 
 func newReplicationStack(t *testing.T) *replicationStack {
@@ -111,8 +147,9 @@ func newReplicationStack(t *testing.T) *replicationStack {
 	})
 	if err := stack.WithEnv(map[string]string{
 		"ORACACHE_CP_IMAGE": image, "ORACACHE_REPLICATION_PORT": "0",
+		"ORACACHE_OUTBOX_LIMIT": "8", "ORACACHE_READ_LAG_LIMIT": "3",
 	}).Up(ctx, compose.Wait(true), compose.RunServices("cp-api", "a-1", "a-2", "a-3", "b-1", "b-2", "b-3",
-		"c-1", "c-2", "c-3", "api-gateway-c")); err != nil {
+		"c-1", "c-2", "c-3", "api-gateway-b", "api-gateway-c")); err != nil {
 		t.Fatalf("compose up: %v", err)
 	}
 	s := &replicationStack{t: t, ctx: ctx, docker: docker, stack: stack}
@@ -140,20 +177,25 @@ func newReplicationStack(t *testing.T) *replicationStack {
 	s.waitRead(s.b, &pb.GetRequest{Key: "readiness"}, func(r *pb.GetResponse) bool {
 		return r.Status == pb.GetStatus_GET_STATUS_MISS
 	})
-	gateway, err := stack.ServiceContainer(ctx, "api-gateway-c")
-	if err != nil {
-		t.Fatal(err)
+	for _, gateway := range []struct {
+		name string
+		out  *[]pb.CacheGatewayClient
+	}{{"api-gateway-b", &s.bGateway}, {"api-gateway-c", &s.c}} {
+		container, err := stack.ServiceContainer(ctx, gateway.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		endpoint, err := container.PortEndpoint(ctx, "28080/tcp", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		*gateway.out = []pb.CacheGatewayClient{pb.NewCacheGatewayClient(conn)}
 	}
-	endpoint, err := gateway.PortEndpoint(ctx, "28080/tcp", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-	s.c = []pb.CacheGatewayClient{pb.NewCacheGatewayClient(conn)}
 	return s
 }
 

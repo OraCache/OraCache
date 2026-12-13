@@ -64,7 +64,8 @@ func main() {
 	})
 	flag.StringVar(&cfg.Replication.SourceRegion, "replication-source-region", "", "accept incoming replication only from this region; reject client writes")
 	flag.StringVar(&cfg.Replication.SourceGroupID, "replication-source-group", "", "exact source Raft group incarnation ID")
-	flag.IntVar(&cfg.Replication.OutboxLimit, "replication-outbox-limit", 0, "pending changes allowed before rejecting writes (0: 10000)")
+	flag.IntVar(&cfg.Replication.OutboxLimit, "replication-outbox-limit", 0, "maximum retained changes per shard before lagging replicas need a snapshot (0: 10000)")
+	flag.IntVar(&cfg.Replication.ReadLagLimit, "replication-read-lag-limit", 0, "unacknowledged changes that suspend replica reads (0: half the outbox limit, at least 1)")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, "unexpected positional arguments")

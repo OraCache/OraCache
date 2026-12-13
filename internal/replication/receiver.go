@@ -7,6 +7,11 @@ import (
 
 type Destination interface {
 	Replicate(context.Context, *pb.ReplicateRequest) (*pb.ReplicateResponse, error)
+	InstallSnapshot(context.Context, *pb.InstallSnapshotRequest) (*pb.InstallSnapshotResponse, error)
+}
+
+func (r *Receiver) InstallSnapshot(ctx context.Context, req *pb.InstallSnapshotRequest) (*pb.InstallSnapshotResponse, error) {
+	return r.Destination.InstallSnapshot(ctx, req)
 }
 
 type Receiver struct {

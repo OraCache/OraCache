@@ -23,6 +23,10 @@ const (
 	opReadOutbox
 	opAckOutbox
 	opReplicate
+	opBeginResync
+	opConfirmSnapshot
+	opInstallSnapshot
+	opProbeSnapshot
 )
 
 // A versioned 18-byte header precedes the unmodified protobuf request:
@@ -47,7 +51,9 @@ func decodeCommand(data []byte) (operation, requestID, []byte, error) {
 		return 0, id, nil, fmt.Errorf("invalid command header")
 	}
 	op := operation(data[1])
-	if op != opPut && op != opDelete && op != opBatchPut && op != opAckOutbox && op != opReplicate {
+	switch op {
+	case opPut, opDelete, opBatchPut, opAckOutbox, opReplicate, opBeginResync, opConfirmSnapshot, opInstallSnapshot:
+	default:
 		return 0, id, nil, fmt.Errorf("invalid replicated operation %d", op)
 	}
 	copy(id[:], data[2:commandHeader])
@@ -76,6 +82,12 @@ func decodeRequest(op operation, data []byte) (proto.Message, error) {
 		message = &rpb.AckOutboxRequest{}
 	case opReplicate:
 		message = &rpb.ReplicateRequest{}
+	case opBeginResync:
+		message = &rpb.BeginResyncRequest{}
+	case opConfirmSnapshot:
+		message = &rpb.ConfirmSnapshotRequest{}
+	case opInstallSnapshot, opProbeSnapshot:
+		message = &rpb.InstallSnapshotRequest{}
 	default:
 		return nil, fmt.Errorf("unknown operation")
 	}
@@ -108,6 +120,21 @@ func validateRequest(message proto.Message) error {
 				return bad()
 			}
 			prev = v.Rev
+		}
+	case *rpb.BeginResyncRequest:
+		if r.TargetRegion == "" {
+			return bad()
+		}
+	case *rpb.ConfirmSnapshotRequest:
+		if r.TargetRegion == "" || r.Point.GetGeneration() == 0 {
+			return bad()
+		}
+	case *rpb.InstallSnapshotRequest:
+		if r.SourceRegion == "" || r.SourceGroupId == "" || r.TargetRegion == "" {
+			return bad()
+		}
+		if r.Phase != rpb.SnapshotPhase_SNAPSHOT_PHASE_PROBE && (r.TargetGroupId == "" || r.Point.GetGeneration() == 0) {
+			return bad()
 		}
 	case *pb.GetRequest:
 		if r.Key == "" {
@@ -169,6 +196,21 @@ func (n *Instance) execute(message proto.Message) (response proto.Message, err e
 	case *rpb.ReplicateRequest:
 		if sm, ok := n.cache.(ReplicationStateMachine); ok {
 			return sm.Replicate(r)
+		}
+		return nil, status.Error(codes.FailedPrecondition, "replication is not configured")
+	case *rpb.BeginResyncRequest:
+		if sm, ok := n.cache.(ReplicationSnapshotStateMachine); ok {
+			return sm.BeginResync(r)
+		}
+		return nil, status.Error(codes.FailedPrecondition, "replication is not configured")
+	case *rpb.ConfirmSnapshotRequest:
+		if sm, ok := n.cache.(ReplicationSnapshotStateMachine); ok {
+			return sm.ConfirmSnapshot(r)
+		}
+		return nil, status.Error(codes.FailedPrecondition, "replication is not configured")
+	case *rpb.InstallSnapshotRequest:
+		if sm, ok := n.cache.(ReplicationSnapshotStateMachine); ok {
+			return sm.InstallSnapshot(r)
 		}
 		return nil, status.Error(codes.FailedPrecondition, "replication is not configured")
 	case *pb.GetRequest:

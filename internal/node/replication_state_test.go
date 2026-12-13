@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"reflect"
 	"testing"
@@ -78,7 +79,7 @@ func TestOutboxKeepsOriginalMutationsAndAcknowledgesOnlyOneID(t *testing.T) {
 	}
 }
 
-func TestOutboxCapacityAndOnlySuccessfulChanges(t *testing.T) {
+func TestOutboxOverflowOnlyCountsSuccessfulChanges(t *testing.T) {
 	ctx := context.Background()
 	m := replicationMachine(t, true, 1)
 	expected := uint64(99)
@@ -89,28 +90,18 @@ func TestOutboxCapacityAndOnlySuccessfulChanges(t *testing.T) {
 	if _, err := m.Delete(ctx, &pb.DeleteRequest{Key: "absent"}); err != nil || hasPending(t, m) {
 		t.Fatal(err)
 	}
-	first, err := m.Put(ctx, &pb.PutRequest{Key: "k", Data: []byte("one")})
-	if err != nil {
+	if _, err := m.Put(ctx, &pb.PutRequest{Key: "k", Data: []byte("one")}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.Put(ctx, &pb.PutRequest{Key: "k", Data: []byte("lost")}); status.Code(err) != codes.ResourceExhausted {
-		t.Fatal(err)
-	}
-	if _, err := m.Delete(ctx, &pb.DeleteRequest{Key: "k"}); status.Code(err) != codes.ResourceExhausted {
-		t.Fatal(err)
-	}
-	if v := m.s.Peek("k", 0); v.LatestRev != first.Rev || string(v.Version.Data) != "one" {
-		t.Fatal("full outbox mutated storage", v)
-	}
-	if _, err := m.AckOutbox(&rpb.AckOutboxRequest{TargetRegion: "b", Id: 1}); err != nil {
-		t.Fatal(err)
+	conflict, err = m.Put(ctx, &pb.PutRequest{Key: "k", ExpectedRev: &expected})
+	if err != nil || conflict.Status != pb.PutStatus_PUT_STATUS_CONFLICT || m.replication.NeedsSnapshot("b") {
+		t.Fatal(conflict, err)
 	}
 	if _, err := m.Delete(ctx, &pb.DeleteRequest{Key: "k"}); err != nil {
 		t.Fatal(err)
 	}
-	pending, err := m.ReadOutbox(&rpb.ReadOutboxRequest{TargetRegion: "b"})
-	if err != nil || pending.Entry.GetId() != 2 {
-		t.Fatal("IDs must increase on deletion")
+	if m.s.Peek("k", 0).Status != store.GetMiss || !m.replication.NeedsSnapshot("b") || !m.replication.ReadPaused("b") {
+		t.Fatal("successful mutation should evict only the lagging target's journal cursor")
 	}
 }
 
@@ -153,6 +144,82 @@ func TestReplicatedMutationsReproduceEviction(t *testing.T) {
 	}
 	if dest.s.Peek("first", 0).Status != store.GetMiss || dest.s.Peek("second", 0).Status != store.GetHit {
 		t.Fatal("replica did not reproduce source eviction")
+	}
+}
+
+func TestSnapshotReplacesStaleKeysAndRetainsWritesAfterTheCut(t *testing.T) {
+	ctx := context.Background()
+	a, b := replicationMachine(t, true, 2), replicationMachine(t, false, 10)
+	read := &rpb.ReadOutboxRequest{TargetRegion: "b"}
+	deliver := func(generation uint64) {
+		t.Helper()
+		out, err := a.ReadOutbox(read)
+		if err != nil || out.GetEntry() == nil {
+			t.Fatal(out, err)
+		}
+		entry := incoming(out.Entry.Id)
+		entry.Entry, entry.Generation = out.Entry, generation
+		if _, err := b.Replicate(entry); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.AckOutbox(&rpb.AckOutboxRequest{TargetRegion: "b", Id: entry.Entry.Id, Generation: generation}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put := func(key, value string) {
+		t.Helper()
+		if _, err := a.Put(ctx, &pb.PutRequest{Key: key, Data: []byte(value)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("gone", "old value")
+	deliver(0)
+	if _, err := a.Delete(ctx, &pb.DeleteRequest{Key: "gone"}); err != nil {
+		t.Fatal(err)
+	}
+	put("changed", "before")
+	put("other", "forces overflow")
+	point, err := a.BeginResync(&rpb.BeginResyncRequest{TargetRegion: "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &rpb.InstallSnapshotRequest{
+		SourceRegion: "a", SourceGroupId: "a/0/1", TargetRegion: "b", TargetGroupId: "b/0/1",
+		Point: point, Phase: rpb.SnapshotPhase_SNAPSHOT_PHASE_BEGIN,
+	}
+	if _, err := b.InstallSnapshot(req); err != nil {
+		t.Fatal(err)
+	}
+	put("changed", "during transfer")
+	var data bytes.Buffer
+	if err := a.snapshots["b"].encode(ctx, &data); err != nil {
+		t.Fatal(err)
+	}
+	req.Phase, req.Data = rpb.SnapshotPhase_SNAPSHOT_PHASE_CHUNK, data.Bytes()
+	if _, err := b.InstallSnapshot(req); err != nil {
+		t.Fatal(err)
+	}
+	req.Phase, req.Offset, req.Data = rpb.SnapshotPhase_SNAPSHOT_PHASE_COMMIT, uint64(data.Len()), nil
+	if _, err := b.InstallSnapshot(req); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("accepted a snapshot without checksum: %v", err)
+	}
+	digest := sha256.Sum256(data.Bytes())
+	req.Sha256 = digest[:]
+	if _, err := b.InstallSnapshot(req); err != nil {
+		t.Fatal(err)
+	}
+	if b.s.Peek("gone", 0).Status != store.GetMiss || string(b.s.Peek("changed", 0).Version.Data) != "before" {
+		t.Fatal("snapshot must replace the old cache at the captured position")
+	}
+	if _, err := a.ConfirmSnapshot(&rpb.ConfirmSnapshotRequest{TargetRegion: "b", Point: point}); err != nil {
+		t.Fatal(err)
+	}
+	if !a.replication.ReadPaused("b") {
+		t.Fatal("resumed reads before reaching the catch-up watermark")
+	}
+	deliver(point.Generation)
+	if a.replication.ReadPaused("b") || string(b.s.Peek("changed", 0).Version.Data) != "during transfer" {
+		t.Fatal("failed to catch up from the first event after the snapshot")
 	}
 }
 

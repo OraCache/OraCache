@@ -21,6 +21,8 @@ func TestNewState(t *testing.T) {
 		{name: "disabled"},
 		{name: "source defaults", rc: Config{TargetRegions: []string{"b"}}},
 		{name: "source explicit limit", rc: Config{TargetRegions: []string{"b"}, OutboxLimit: 2}},
+		{name: "source explicit read lag limit", rc: Config{TargetRegions: []string{"b"}, OutboxLimit: 10, ReadLagLimit: 3}},
+		{name: "read limit exceeds outbox limit", rc: Config{OutboxLimit: 3, ReadLagLimit: 4}, wantError: true},
 		{name: "several targets", rc: Config{TargetRegions: []string{"d", "b", "c"}}},
 		{name: "duplicate target", rc: Config{TargetRegions: []string{"b", "b"}}, wantError: true},
 		{name: "empty target", rc: Config{TargetRegions: []string{"b", ""}}, wantError: true},
@@ -46,6 +48,9 @@ func TestNewState(t *testing.T) {
 			if wantConfig.OutboxLimit == 0 {
 				wantConfig.OutboxLimit = 10000
 			}
+			if wantConfig.ReadLagLimit == 0 {
+				wantConfig.ReadLagLimit = max(1, wantConfig.OutboxLimit/2)
+			}
 			wantConfig.TargetRegions = slices.Clone(wantConfig.TargetRegions)
 			slices.Sort(wantConfig.TargetRegions)
 			if !reflect.DeepEqual(state.data.Identity.Config, wantConfig) {
@@ -64,7 +69,7 @@ func TestNewState(t *testing.T) {
 	}
 }
 
-func TestStateQueueOwnsEventsAndChecksCapacity(t *testing.T) {
+func TestStateQueueOwnsEventsAndChecksSequence(t *testing.T) {
 	s, err := NewState(StateOptions{Region: "a", GroupID: "a/0/1", Config: Config{TargetRegions: []string{"b"}, OutboxLimit: 1}})
 	if err != nil {
 		t.Fatal(err)
@@ -78,10 +83,7 @@ func TestStateQueueOwnsEventsAndChecksCapacity(t *testing.T) {
 	}
 	entry.Id, entry.Key = 99, "changed"
 	entry.Versions[0].Data[0] = 'Y'
-	if err := s.CanWrite(); status.Code(err) != codes.ResourceExhausted {
-		t.Fatal(err)
-	}
-	if err := s.Acknowledge("b", 2); status.Code(err) != codes.FailedPrecondition {
+	if err := s.Acknowledge("b", 2, 0); status.Code(err) != codes.FailedPrecondition {
 		t.Fatal(err)
 	}
 	entry, err = s.Peek("b")
@@ -96,10 +98,10 @@ func TestStateQueueOwnsEventsAndChecksCapacity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := restored.Acknowledge("b", 1); err != nil {
+	if err := restored.Acknowledge("b", 1, 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := restored.Acknowledge("b", 1); err != nil {
+	if err := restored.Acknowledge("b", 1, 0); err != nil {
 		t.Fatal(err)
 	}
 	entry, err = s.Peek("b")
@@ -115,7 +117,7 @@ func TestStateQueueOwnsEventsAndChecksCapacity(t *testing.T) {
 		t.Fatal(entry, err)
 	}
 	// Even an empty, fully acknowledged queue cannot wrap its sequence to zero.
-	if err := restored.Acknowledge("b", 2); err != nil {
+	if err := restored.Acknowledge("b", 2, 0); err != nil {
 		t.Fatal(err)
 	}
 	restored.data.NextID = math.MaxUint64
@@ -135,11 +137,11 @@ func TestOutboxRetainsEntriesUntilEveryTargetAcknowledges(t *testing.T) {
 	s.Enqueue("key", pb.Mutation_MUTATION_PUT, 1, []byte("value"))
 	s.Enqueue("key", pb.Mutation_MUTATION_DELETE, 0, nil)
 	for _, id := range []uint64{1, 2, 1} {
-		if err := s.Acknowledge("c", id); err != nil {
+		if err := s.Acknowledge("c", id, 0); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := s.Acknowledge("", 1); status.Code(err) != codes.FailedPrecondition {
+	if err := s.Acknowledge("", 1, 0); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("ambiguous ACK: %v", err)
 	}
 	if entry, err := s.Peek("c"); err != nil || entry != nil {
@@ -148,11 +150,11 @@ func TestOutboxRetainsEntriesUntilEveryTargetAcknowledges(t *testing.T) {
 	if entry, err := s.Peek("b"); err != nil || entry.GetId() != 1 {
 		t.Fatalf("lagging target: %v, %v", entry, err)
 	}
-	if err := s.CanWrite(); status.Code(err) != codes.ResourceExhausted {
-		t.Fatalf("lagging target must retain both journal entries: %v", err)
+	if !s.ReadPaused("b") || s.ReadPaused("c") || len(s.data.Outbox) != 2 {
+		t.Fatal("only lagging target should be paused and retain the outbox")
 	}
 	frozen := s.Frozen()
-	if err := s.Acknowledge("b", 1); err != nil {
+	if err := s.Acknowledge("b", 1, 0); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.CanWrite(); err != nil {
@@ -172,6 +174,95 @@ func TestOutboxRetainsEntriesUntilEveryTargetAcknowledges(t *testing.T) {
 	}
 	if restored.Pending("b") != 2 || restored.Pending("c") != 0 {
 		t.Fatalf("snapshot did not preserve independent cursors: %+v", restored.data.AckedIDs)
+	}
+}
+
+func TestSnapshotPinCanExpireAndRestartWithoutReleasingReads(t *testing.T) {
+	s, err := NewState(StateOptions{Region: "a", GroupID: "a/0/1", Config: Config{
+		TargetRegions: []string{"b"}, OutboxLimit: 1,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func() { s.Enqueue("key", pb.Mutation_MUTATION_DELETE, 0, nil) }
+	write()
+	write()
+	first, err := s.BeginResync("b", 0)
+	if err != nil || first.GetPosition() != 2 {
+		t.Fatal(first, err)
+	}
+	write()
+	write()
+	if err := s.ConfirmSnapshot("b", first); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("confirmation from expired snapshot: %v", err)
+	}
+	second, err := s.BeginResync("b", first.Generation)
+	if err != nil || second.GetPosition() != 4 || second.GetGeneration() <= first.Generation {
+		t.Fatal(second, err)
+	}
+	write()
+	saved, err := s.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err = s.Restored(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ConfirmSnapshot("b", second); err != nil || !s.ReadPaused("b") {
+		t.Fatalf("installed snapshot still needs the tail: %v", err)
+	}
+	event, err := s.Peek("b")
+	if err != nil || event.GetId() != 5 {
+		t.Fatal(event, err)
+	}
+	if err := s.Acknowledge("b", 5, first.Generation); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("ACK from expired generation: %v", err)
+	}
+	if err := s.Acknowledge("b", 5, second.Generation); err != nil || s.ReadPaused("b") {
+		t.Fatalf("ready after catch-up: %v", err)
+	}
+}
+
+func TestReadPausePrecedesSnapshotAtOutboxLimit(t *testing.T) {
+	s, err := NewState(StateOptions{Region: "a", GroupID: "a/0/1", Config: Config{
+		TargetRegions: []string{"b", "c"}, ReadLagLimit: 2, OutboxLimit: 4,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func() {
+		t.Helper()
+		s.Enqueue("key", pb.Mutation_MUTATION_DELETE, 0, nil)
+		if err := s.Acknowledge("c", s.data.NextID, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for id := uint64(1); id <= 5; id++ {
+		write()
+		if s.ReadPaused("b") != (id >= 2) || s.NeedsSnapshot("b") != (id > 4) {
+			t.Fatalf("unexpected state at lag %d: %+v", id, s.data.Sync["b"])
+		}
+		if s.ReadPaused("c") || s.NeedsSnapshot("c") {
+			t.Fatal("caught-up region should continue serving reads")
+		}
+	}
+	if len(s.data.Outbox) != 0 {
+		t.Fatal("only the caught-up recipient should retain the outbox")
+	}
+	point, err := s.BeginResync("b", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 4 {
+		write()
+	}
+	if err := s.ConfirmSnapshot("b", point); err != nil {
+		t.Fatalf("snapshot tail fits the outbox budget: %v", err)
+	}
+	entry, err := s.Peek("b")
+	if err != nil || entry.GetId() != point.Position+1 {
+		t.Fatalf("catch-up keeps the tail up to the outbox limit: %v, %v", entry, err)
 	}
 }
 

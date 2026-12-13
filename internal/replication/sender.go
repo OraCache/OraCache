@@ -20,7 +20,7 @@ import (
 type Source interface {
 	Status() shardraft.Status
 	ReadOutbox(context.Context, string) (*pb.ReadOutboxResponse, error)
-	AckOutbox(context.Context, string, uint64) error
+	AckOutbox(context.Context, string, uint64, uint64) error
 }
 
 type Sender struct {
@@ -127,7 +127,16 @@ func (s *Sender) Run(ctx context.Context) {
 				break
 			}
 			pending, err := s.source.ReadOutbox(ctx, s.targetRegion)
-			if err != nil || pending.Entry == nil {
+			if err != nil {
+				break
+			}
+			if pending.NeedsSnapshot {
+				if err := s.resync(ctx, clients, pending.Generation); err != nil && s.logger != nil {
+					s.logger.Debug("replication snapshot attempt failed", "target", s.targetRegion, "error", err)
+				}
+				break
+			}
+			if pending.Entry == nil {
 				break
 			}
 			req := &pb.ReplicateRequest{
@@ -136,6 +145,7 @@ func (s *Sender) Run(ctx context.Context) {
 				StreamId:     s.streamID,
 				ShardId:      s.shardID,
 				Entry:        pending.Entry,
+				Generation:   pending.Generation,
 			}
 			delivered := false
 			for _, client := range clients {
@@ -156,7 +166,7 @@ func (s *Sender) Run(ctx context.Context) {
 			if !delivered {
 				break
 			}
-			if err := s.source.AckOutbox(ctx, s.targetRegion, req.Entry.Id); err != nil {
+			if err := s.source.AckOutbox(ctx, s.targetRegion, req.Entry.Id, req.Generation); err != nil {
 				break
 			}
 		}

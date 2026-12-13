@@ -18,11 +18,12 @@ func (m *StateMachine) ReadOutbox(req *pb.ReadOutboxRequest) (*pb.ReadOutboxResp
 			entry.Versions = append(entry.Versions, &pb.Version{Rev: v.Rev, Data: v.Data})
 		}
 	}
-	return &pb.ReadOutboxResponse{Entry: entry}, nil
+	return &pb.ReadOutboxResponse{Entry: entry, Generation: m.replication.Generation(req.GetTargetRegion()),
+		NeedsSnapshot: m.replication.NeedsSnapshot(req.GetTargetRegion())}, nil
 }
 
 func (m *StateMachine) AckOutbox(req *pb.AckOutboxRequest) (*pb.AckOutboxResponse, error) {
-	if err := m.replication.Acknowledge(req.GetTargetRegion(), req.GetId()); err != nil {
+	if err := m.replication.Acknowledge(req.GetTargetRegion(), req.GetId(), req.GetGeneration()); err != nil {
 		return nil, err
 	}
 	m.updateOutboxMetrics()
@@ -32,10 +33,27 @@ func (m *StateMachine) AckOutbox(req *pb.AckOutboxRequest) (*pb.AckOutboxRespons
 func (m *StateMachine) updateOutboxMetrics() {
 	for target, pending := range m.outboxPending {
 		pending.Store(m.replication.Pending(target))
+		paused := m.replication.ReadPaused(target)
+		if m.readPaused[target].Swap(paused) != paused {
+			select {
+			case m.readChanged <- struct{}{}:
+			default:
+			}
+		}
 	}
+	m.snapshotMu.Lock()
+	for target, snapshot := range m.snapshots {
+		if !m.replication.SnapshotPinned(target, snapshot.generation) {
+			delete(m.snapshots, target)
+		}
+	}
+	m.snapshotMu.Unlock()
 }
 
 func (m *StateMachine) Replicate(req *pb.ReplicateRequest) (*pb.ReplicateResponse, error) {
+	if m.importing != nil {
+		return nil, status.Error(codes.FailedPrecondition, "replica is installing a replication snapshot")
+	}
 	return m.replication.Apply(req, func(entry *pb.Entry) error {
 		switch entry.Mutation {
 		case pb.Mutation_MUTATION_PUT:

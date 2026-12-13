@@ -74,7 +74,7 @@ func (s *testSource) ReadOutbox(context.Context, string) (*pb.ReadOutboxResponse
 	}
 	return out, nil
 }
-func (s *testSource) AckOutbox(_ context.Context, _ string, id uint64) error {
+func (s *testSource) AckOutbox(_ context.Context, _ string, id, _ uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.queue) == 0 || s.queue[0] != id {
