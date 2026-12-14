@@ -19,6 +19,8 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
+const replicationTestTTL = 15 * time.Second
+
 // Keep both scenarios on one Compose stack: separate stacks in the same Go
 // process share a Ryuk session, which can remove the next stack during cleanup.
 func TestRegionReplication(t *testing.T) {
@@ -50,6 +52,131 @@ func TestRegionReplication(t *testing.T) {
 		s.waitVersion("written-while-paused", second, []byte("second"), second)
 		s.waitMissing("delete-while-paused")
 	})
+
+	t.Run("TTLAndLRU", func(t *testing.T) {
+		s := *stack
+		s.t = t
+		const hotKey = "e2e:ttl:a"
+		const coldKey = "e2e:ttl:b"
+		const nextKey = "e2e:ttl:c"
+		oldData := bytes.Repeat([]byte("a"), 10*1024)
+		newData := bytes.Repeat([]byte("b"), 10*1024)
+		otherData := bytes.Repeat([]byte("c"), 10*1024)
+		oldRev := s.put(hotKey, oldData)
+		newRev := s.put(hotKey, newData)
+		coldWritten := time.Now()
+		coldRev := s.put(coldKey, otherData)
+		s.waitVersion(hotKey, oldRev, oldData, newRev)
+		s.waitVersion(hotKey, newRev, newData, newRev)
+		s.waitVersion(coldKey, coldRev, otherData, coldRev)
+		slave := s.waitRead(
+			s.b,
+			&pb.GetRequest{Key: "ttl-test-readiness"},
+			func(r *pb.GetResponse) bool {
+				return r.Status == pb.GetStatus_GET_STATUS_MISS
+			},
+		)
+
+		keepHot := func(duration time.Duration) {
+			t.Helper()
+			ticker := time.NewTicker(100 * time.Millisecond)
+			defer ticker.Stop()
+
+			until := time.Now().Add(duration)
+			for time.Now().Before(until) {
+				ctx, cancel := context.WithTimeout(s.ctx, 2*time.Second)
+				res, err := slave.Get(ctx, &pb.GetRequest{
+					Key: hotKey,
+					Rev: oldRev,
+				})
+				cancel()
+
+				if err != nil ||
+					res.GetStatus() != pb.GetStatus_GET_STATUS_HIT ||
+					res.GetRev() != oldRev ||
+					res.GetLatestRev() != newRev ||
+					!bytes.Equal(res.GetData(), oldData) {
+					t.Fatalf("read old version from slave: %v, %v", res, err)
+				}
+
+				select {
+				case <-ticker.C:
+				case <-s.ctx.Done():
+					t.Fatal(s.ctx.Err())
+				}
+			}
+		}
+		keepHot(2 * time.Second)
+		nextRev := s.put(nextKey, otherData)
+		s.waitMissing(coldKey)
+		if time.Since(coldWritten) >= replicationTestTTL {
+			t.Fatal("LRU verification took too long to distinguish it from TTL")
+		}
+		s.waitVersion(hotKey, oldRev, oldData, newRev)
+		s.waitVersion(hotKey, newRev, newData, newRev)
+		s.waitVersion(nextKey, nextRev, otherData, nextRev)
+		leader := s.sourceLeader()
+		killed := false
+		for i, candidate := range s.a {
+			if candidate != leader {
+				continue
+			}
+
+			service := fmt.Sprintf("a-%d", i+1)
+			container, err := s.stack.ServiceContainer(s.ctx, service)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+			err = s.docker.ContainerKill(
+				ctx, container.GetContainerID(), "SIGKILL",
+			)
+			cancel()
+			if err != nil {
+				t.Fatalf("kill master leader %s: %v", service, err)
+			}
+			t.Logf("killed master leader %s", service)
+			killed = true
+			break
+		}
+		if !killed {
+			t.Fatal("could not identify master leader")
+		}
+		keepHot(2 * replicationTestTTL)
+		s.waitVersion(hotKey, newRev, newData, newRev)
+		for attempt := 0; attempt < 3; attempt++ {
+			timer := time.NewTimer(replicationTestTTL + 2*time.Second)
+			select {
+			case <-timer.C:
+			case <-s.ctx.Done():
+				timer.Stop()
+				t.Fatal(s.ctx.Err())
+			}
+
+			allMissing := true
+			for _, clients := range [][]pb.CacheGatewayClient{s.a, s.b} {
+				for _, rev := range []uint64{0, oldRev, newRev} {
+					var response *pb.GetResponse
+					s.waitRead(
+						clients,
+						&pb.GetRequest{Key: hotKey, Rev: rev},
+						func(r *pb.GetResponse) bool {
+							response = r
+							return true
+						},
+					)
+					if response.Status != pb.GetStatus_GET_STATUS_MISS {
+						allMissing = false
+					}
+				}
+			}
+			if allMissing {
+				return
+			}
+		}
+		t.Fatal("key did not expire in both regions after reads stopped")
+	})
 }
 
 type replicationStack struct {
@@ -62,7 +189,7 @@ type replicationStack struct {
 
 func newReplicationStack(t *testing.T) *replicationStack {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	t.Cleanup(cancel)
 	docker, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
 	if err != nil {
@@ -88,8 +215,23 @@ func newReplicationStack(t *testing.T) *replicationStack {
 	} else if _, _, err := docker.ImageInspectWithRaw(ctx, image); err != nil {
 		t.Fatalf("prebuilt ORACACHE_CP_IMAGE %q required: %v", image, err)
 	}
+	override := "services:\n"
+	for _, region := range []string{"a", "b"} {
+		for i := 1; i <= 3; i++ {
+			override += fmt.Sprintf(
+				"  %s-%d:\n"+
+					"    command: [\"--node-id=%s-%d\", \"--peer-id=%d\", "+
+					"\"--ttl=%s\", \"--max-bytes=32000\"]\n",
+				region, i, region, i, i, replicationTestTTL.String(),
+			)
+		}
+	}
+	overridePath := filepath.Join(t.TempDir(), "ttl-override.yaml")
+	if err := os.WriteFile(overridePath, []byte(override), 0600); err != nil {
+		t.Fatal(err)
+	}
 	stack, err := compose.NewDockerComposeWith(
-		compose.WithStackFiles(manifest),
+		compose.WithStackFiles(manifest, overridePath),
 		compose.StackIdentifier(project),
 	)
 	if err != nil {
