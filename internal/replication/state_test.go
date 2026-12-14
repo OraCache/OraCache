@@ -2,11 +2,12 @@ package replication
 
 import (
 	"fmt"
+	"math"
+	"testing"
+
 	pb "github.com/OraCache/oracache/gen/replication/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"math"
-	"testing"
 )
 
 func TestNewState(t *testing.T) {
@@ -144,5 +145,63 @@ func TestStateApplyAdvancesOnlyAfterSuccessfulCallback(t *testing.T) {
 	req.Entry.Id = 3
 	if _, err := s.Apply(req, apply); status.Code(err) != codes.FailedPrecondition || calls != 1 {
 		t.Fatal("gap reached callback", err, calls)
+	}
+}
+
+func TestEnqueueBatchRejectsWithoutChangingState(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		keys      []string
+		exhausted bool
+		code      codes.Code
+	}{
+		{
+			name: "capacity",
+			keys: []string{"a", "b", "c", "d"},
+			code: codes.ResourceExhausted,
+		},
+		{
+			name: "invalid key",
+			keys: []string{"a", ""},
+			code: codes.InvalidArgument,
+		},
+		{
+			name:      "sequence exhaustion",
+			keys:      []string{"a", "b"},
+			exhausted: true,
+			code:      codes.ResourceExhausted,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, err := NewState(StateOptions{
+				Region:  "a",
+				GroupID: "a/0/1",
+				Config: Config{
+					TargetRegion: "b",
+					OutboxLimit:  3,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.exhausted {
+				s.data.NextID = math.MaxUint64 - 1
+				s.data.AckedID = math.MaxUint64 - 1
+			}
+
+			before, err := s.Checkpoint()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := s.Enqueue(tt.keys...); status.Code(err) != tt.code {
+				t.Fatalf("Enqueue returned %v, want %v", err, tt.code)
+			}
+
+			after, err := s.Checkpoint()
+			if err != nil || string(before) != string(after) {
+				t.Fatal("rejected batch changed outbox or sequence", err)
+			}
+		})
 	}
 }

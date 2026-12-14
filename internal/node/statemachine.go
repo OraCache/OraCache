@@ -10,6 +10,7 @@ import (
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	"github.com/OraCache/oracache/internal/replication"
 	"github.com/OraCache/oracache/internal/store"
+	"github.com/OraCache/oracache/internal/ttl"
 	"github.com/OraCache/oracache/shardraft"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -31,14 +32,14 @@ type StateMachine struct {
 	s             *store.Store
 	replication   *replication.State
 	outboxPending atomic.Int64
-	reads         *readBuffer
+	reads         *ttl.Buffer
 }
 
 var _ shardraft.StateMachine = (*StateMachine)(nil)
 
 // NewStateMachine wraps s. The store must be private to the Raft instance.
 func NewStateMachine(s *store.Store, replication *replication.State) *StateMachine {
-	return &StateMachine{s: s, replication: replication, reads: newReadBuffer(defaultReadBufferCapacity)}
+	return &StateMachine{s: s, replication: replication, reads: ttl.NewBuffer(ttl.DefaultBufferCapacity)}
 }
 
 func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOption) (*pb.GetResponse, error) {
@@ -48,7 +49,7 @@ func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOp
 	res := m.s.Peek(r.Key, r.Rev)
 	switch res.Status {
 	case store.GetHit:
-		m.reads.record(r.Key, res.Version.Rev)
+		m.reads.Record(r.Key, res.Version.Rev)
 		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_HIT, Rev: res.Version.Rev, Data: res.Version.Data, LatestRev: res.LatestRev}, nil
 	case store.GetVersionNotFound:
 		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_VERSION_NOT_FOUND, LatestRev: res.LatestRev}, nil
@@ -153,7 +154,12 @@ func (m *StateMachine) Restore(data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := m.s.Restore(c.Store); err != nil {
+	if restored.Config().SourceRegion != "" {
+		err = m.s.RestoreReplica(c.Store)
+	} else {
+		err = m.s.Restore(c.Store)
+	}
+	if err != nil {
 		return err
 	}
 	m.replication = restored

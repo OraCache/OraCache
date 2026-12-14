@@ -1,12 +1,14 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"testing"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	rpb "github.com/OraCache/oracache/gen/replication/v1"
+	spb "github.com/OraCache/oracache/gen/shardraft/v1"
 	"github.com/OraCache/oracache/internal/replication"
 	"github.com/OraCache/oracache/internal/store"
 	"google.golang.org/grpc/codes"
@@ -279,7 +281,6 @@ func TestReplicationCheckpointRejectsOldFormatAndDifferentConfig(t *testing.T) {
 	}
 }
 
-// hasPending observes the queue through the same API used by the sender.
 func hasPending(t *testing.T, m *StateMachine) bool {
 	t.Helper()
 	if m.replication.Config().TargetRegion == "" {
@@ -341,11 +342,260 @@ func TestFailedStoreRestoreDoesNotInstallReplicationPosition(t *testing.T) {
 	if err != nil || string(before) != string(after) {
 		t.Fatal("failed restore changed state", err)
 	}
-	// Event 1 must still be applied, rather than being mistaken for a duplicate.
 	if _, err := restored.Replicate(incoming(1, &rpb.Version{Rev: 42, Data: []byte("one")})); err != nil {
 		t.Fatal(err)
 	}
 	if got := restored.s.Peek("k", 42); got.Status != store.GetHit {
 		t.Fatal(got)
+	}
+}
+
+func TestReplicaPreservesContentsOverBudgetAndRestores(t *testing.T) {
+	cfg := store.Config{
+		MaxVersions:   3,
+		MaxValueBytes: 16,
+		MaxBytes:      128,
+	}
+
+	newReplica := func() *StateMachine {
+		t.Helper()
+		m := replicationMachine(t, false, 10)
+		s, err := store.New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.s = s
+		return m
+	}
+
+	entries := []*rpb.Entry{
+		{
+			Id:  1,
+			Key: "a",
+			Versions: []*rpb.Version{
+				{Rev: 1, Data: bytes.Repeat([]byte("a"), 16)},
+			},
+		},
+		{
+			Id:  2,
+			Key: "b",
+			Versions: []*rpb.Version{
+				{Rev: 2, Data: bytes.Repeat([]byte("b"), 16)},
+				{Rev: 3, Data: bytes.Repeat([]byte("c"), 16)},
+			},
+		},
+	}
+
+	m := newReplica()
+	for _, entry := range entries {
+		res, err := m.Replicate(&rpb.ReplicateRequest{
+			SourceRegion: "a",
+			TargetRegion: "b",
+			StreamId:     "a/0/1",
+			Entry:        entry,
+		})
+		if err != nil || res.GetAppliedId() != entry.Id {
+			t.Fatalf("replicate %d: %v, %v", entry.Id, res, err)
+		}
+	}
+
+	checkContents := func(m *StateMachine) {
+		t.Helper()
+		for _, entry := range entries {
+			for _, version := range entry.Versions {
+				got := m.s.Peek(entry.Key, version.Rev)
+				if got.Status != store.GetHit ||
+					!bytes.Equal(got.Version.Data, version.Data) {
+					t.Fatalf(
+						"lost key %q revision %d: %+v",
+						entry.Key, version.Rev, got,
+					)
+				}
+			}
+		}
+		if m.s.Stats().Bytes <= cfg.MaxBytes {
+			t.Fatal("test must exceed the local memory budget")
+		}
+		if m.replication.Pending() != 0 {
+			t.Fatal("replica generated outgoing events")
+		}
+	}
+	checkContents(m)
+
+	storeCheckpoint, err := m.s.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	strict := newReplica()
+	if err := strict.s.Restore(storeCheckpoint); err == nil {
+		t.Fatal("ordinary restore accepted an over-budget checkpoint")
+	}
+
+	checkpoint, err := m.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := newReplica()
+	if err := restored.Restore(checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	checkContents(restored)
+
+	again, err := restored.Checkpoint()
+	if err != nil || !bytes.Equal(checkpoint, again) {
+		t.Fatal("checkpoint changed after restore", err)
+	}
+}
+
+func TestTTLDeletionReplicatesAfterSourceRestore(t *testing.T) {
+	source := replicationMachine(t, true, 10)
+	target := replicationMachine(t, false, 10)
+
+	for _, value := range []string{"old", "new"} {
+		res, err := source.PutWithExpiration(&spb.PutWithExpirationRequest{
+			Request:         &pb.PutRequest{Key: "k", Data: []byte(value)},
+			ExpiresAtUnixMs: 10_000,
+		})
+		if err != nil || res.GetStatus() != pb.PutStatus_PUT_STATUS_OK {
+			t.Fatalf("put: %v, %v", res, err)
+		}
+	}
+
+	drain := func(source *StateMachine) int {
+		t.Helper()
+		count := 0
+		for {
+			out, err := source.ReadOutbox()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out.Entry == nil {
+				return count
+			}
+
+			if _, err := target.Replicate(&rpb.ReplicateRequest{
+				SourceRegion: "a",
+				TargetRegion: "b",
+				StreamId:     "a/0/1",
+				Entry:        out.Entry,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := source.AckOutbox(&rpb.AckOutboxRequest{
+				Id: out.Entry.Id,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			count++
+		}
+	}
+
+	drain(source)
+	if len(target.s.Versions("k")) != 2 {
+		t.Fatal("both versions must reach the slave before expiration")
+	}
+
+	res, err := source.Expire(&spb.ExpireRequest{
+		CutoffUnixMs: 10_000,
+		Limit:        10,
+	})
+	if err != nil || len(res.GetExpiredKeys()) != 1 ||
+		res.ExpiredKeys[0] != "k" {
+		t.Fatalf("expire: %v, %v", res, err)
+	}
+	if source.s.Peek("k", 0).Status != store.GetMiss {
+		t.Fatal("expired key remains on master")
+	}
+	if source.outboxPending.Load() != 1 {
+		t.Fatal("TTL deletion was not counted in outbox")
+	}
+
+	checkpoint, err := source.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := replicationMachine(t, true, 10)
+	if err := restored.Restore(checkpoint); err != nil {
+		t.Fatal(err)
+	}
+
+	if count := drain(restored); count != 1 {
+		t.Fatalf("delivered %d events, want one TTL deletion", count)
+	}
+	if len(target.s.Versions("k")) != 0 {
+		t.Fatal("TTL deletion did not remove all versions on slave")
+	}
+	if restored.outboxPending.Load() != 0 {
+		t.Fatal("ACK did not update outbox metric")
+	}
+}
+
+func TestTTLExpirationRejectsWholeBatchWhenOutboxCannotFit(t *testing.T) {
+	source := replicationMachine(t, true, 2)
+
+	for _, key := range []string{"a", "b"} {
+		res, err := source.PutWithExpiration(&spb.PutWithExpirationRequest{
+			Request:         &pb.PutRequest{Key: key, Data: []byte("value")},
+			ExpiresAtUnixMs: 10_000,
+		})
+		if err != nil || res.GetStatus() != pb.PutStatus_PUT_STATUS_OK {
+			t.Fatalf("put: %v, %v", res, err)
+		}
+
+		out, err := source.ReadOutbox()
+		if err != nil || out.Entry == nil {
+			t.Fatalf("read outbox: %v, %v", out, err)
+		}
+		if _, err := source.AckOutbox(&rpb.AckOutboxRequest{
+			Id: out.Entry.Id,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := source.Put(context.Background(), &pb.PutRequest{
+		Key: "pending",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := source.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &spb.ExpireRequest{CutoffUnixMs: 10_000, Limit: 10}
+	if _, err := source.Expire(req); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("expected full-outbox rejection, got %v", err)
+	}
+
+	after, err := source.Checkpoint()
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatal("rejected expiration changed Store or outbox", err)
+	}
+	if source.outboxPending.Load() != 1 {
+		t.Fatal("rejected expiration changed outbox metric")
+	}
+
+	out, err := source.ReadOutbox()
+	if err != nil || out.Entry == nil {
+		t.Fatalf("read outbox: %v, %v", out, err)
+	}
+	if _, err := source.AckOutbox(&rpb.AckOutboxRequest{
+		Id: out.Entry.Id,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := source.Expire(req)
+	if err != nil || len(res.GetExpiredKeys()) != 2 {
+		t.Fatalf("retry: %v, %v", res, err)
+	}
+	if source.s.Peek("a", 0).Status != store.GetMiss ||
+		source.s.Peek("b", 0).Status != store.GetMiss {
+		t.Fatal("retry did not remove expired keys")
+	}
+	if source.replication.Pending() != 2 ||
+		source.outboxPending.Load() != 2 {
+		t.Fatal("retry did not enqueue both TTL deletions")
 	}
 }

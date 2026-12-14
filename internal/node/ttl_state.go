@@ -3,12 +3,11 @@ package node
 import (
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	spb "github.com/OraCache/oracache/gen/shardraft/v1"
+	"github.com/OraCache/oracache/internal/ttl"
 	"github.com/OraCache/oracache/shardraft"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
-
-const maxTTLBatch = 1000
 
 var _ shardraft.TTLStateMachine = (*StateMachine)(nil)
 
@@ -36,7 +35,7 @@ func (m *StateMachine) BatchPutWithExpiration(r *spb.BatchPutWithExpirationReque
 	if r == nil || r.Request == nil || r.ExpiresAtUnixMs <= 0 {
 		return nil, status.Error(codes.InvalidArgument, "batch put request and positive expiration deadline are required")
 	}
-	if len(r.Request.Items) > maxTTLBatch {
+	if len(r.Request.Items) > ttl.MaxBatchSize {
 		return nil, status.Error(codes.InvalidArgument, "batch exceeds 1000 items")
 	}
 
@@ -61,7 +60,7 @@ func (m *StateMachine) TouchBatch(r *spb.TouchBatchRequest) (*spb.TouchBatchResp
 	if err := m.requireTTLMaster(); err != nil {
 		return nil, err
 	}
-	if r == nil || r.ExpiresAtUnixMs <= 0 || len(r.Touches) == 0 || len(r.Touches) > maxTTLBatch {
+	if r == nil || r.ExpiresAtUnixMs <= 0 || len(r.Touches) == 0 || len(r.Touches) > ttl.MaxBatchSize {
 		return nil, status.Error(codes.InvalidArgument, "invalid touch batch")
 	}
 
@@ -84,13 +83,25 @@ func (m *StateMachine) Expire(r *spb.ExpireRequest) (*spb.ExpireResponse, error)
 	if err := m.requireTTLMaster(); err != nil {
 		return nil, err
 	}
-	if r == nil || r.CutoffUnixMs <= 0 || r.Limit == 0 || r.Limit > maxTTLBatch {
+	if r == nil || r.CutoffUnixMs <= 0 || r.Limit == 0 || r.Limit > ttl.MaxBatchSize {
 		return nil, status.Error(codes.InvalidArgument, "invalid expiration request")
 	}
 
-	keys, err := m.s.Expire(r.CutoffUnixMs, int(r.Limit))
+	limit := int(r.Limit)
+	cfg := m.replication.Config()
+	if cfg.TargetRegion != "" && limit > cfg.OutboxLimit {
+		limit = cfg.OutboxLimit
+	}
+
+	keys, err := m.s.ExpireWithAdmission(r.CutoffUnixMs, limit,
+		func(keys []string) error {
+			return m.replication.Enqueue(keys...)
+		},
+	)
 	if err != nil {
 		return nil, err
 	}
+
+	m.outboxPending.Store(int64(m.replication.Pending()))
 	return &spb.ExpireResponse{ExpiredKeys: keys}, nil
 }

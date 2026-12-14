@@ -56,6 +56,17 @@ func (s *Store) Checkpoint() ([]byte, error) {
 // error the current state is untouched. The checkpoint must have been taken
 // with the same Config, otherwise eviction would no longer be deterministic.
 func (s *Store) Restore(data []byte) error {
+	return s.restore(data, true)
+}
+
+// RestoreReplica restores a replica's local checkpoint without enforcing the
+// memory budget. Only the master decides which replicated contents to evict.
+// Structural and configuration validation remains unchanged.
+func (s *Store) RestoreReplica(data []byte) error {
+	return s.restore(data, false)
+}
+
+func (s *Store) restore(data []byte, enforceBudget bool) error {
 	var c checkpoint
 	if err := json.Unmarshal(data, &c); err != nil {
 		return fmt.Errorf("store: decode checkpoint: %w", err)
@@ -96,7 +107,9 @@ func (s *Store) Restore(data []byte) error {
 		e.elem = lru.PushBack(e)
 		entries[k.Key] = e
 	}
-	if used > s.cfg.MaxBytes && !(len(entries) == 1 && len(c.Keys[0].Versions) == 1) {
+	if enforceBudget &&
+		used > s.cfg.MaxBytes &&
+		!(len(entries) == 1 && len(c.Keys[0].Versions) == 1) {
 		return fmt.Errorf("store: checkpoint uses %d bytes, over the %d limit", used, s.cfg.MaxBytes)
 	}
 

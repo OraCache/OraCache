@@ -1,6 +1,9 @@
 package store
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 func TestExpireRemovesWholeKeyWithoutVersionFallback(t *testing.T) {
 	s := newStore(t, Config{})
@@ -44,6 +47,64 @@ func TestExpireRemovesWholeKeyWithoutVersionFallback(t *testing.T) {
 	}
 	if stats := s.Stats(); stats.Keys != 0 || stats.Bytes != 0 {
 		t.Fatalf("expired key still consumes store budget: %+v", stats)
+	}
+	checkInvariants(t, s)
+}
+
+func TestExpireAdmissionRejectsWithoutChangingStore(t *testing.T) {
+	s := newStore(t, Config{})
+
+	for _, key := range []string{"a", "b"} {
+		if _, err := s.PutWithExpiration(
+			key, []byte("value"), nil, 10_000,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	before, err := s.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	refused := errors.New("outbox is full")
+	calls := 0
+	keys, err := s.ExpireWithAdmission(
+		10_000,
+		10,
+		func(keys []string) error {
+			calls++
+			if len(keys) != 2 || keys[0] != "a" || keys[1] != "b" {
+				t.Fatalf("unexpected expiration order: %v", keys)
+			}
+			return refused
+		},
+	)
+	if !errors.Is(err, refused) || len(keys) != 0 || calls != 1 {
+		t.Fatalf("rejected expiration: keys=%v, err=%v, calls=%d",
+			keys, err, calls)
+	}
+
+	after, err := s.Checkpoint()
+	if err != nil || string(before) != string(after) {
+		t.Fatal("rejected expiration changed store state", err)
+	}
+
+	keys, err = s.ExpireWithAdmission(
+		10_000,
+		10,
+		func(keys []string) error {
+			if len(keys) != 2 || keys[0] != "a" || keys[1] != "b" {
+				t.Fatalf("retry selected different keys: %v", keys)
+			}
+			return nil
+		},
+	)
+	if err != nil || len(keys) != 2 {
+		t.Fatalf("accepted expiration: keys=%v, err=%v", keys, err)
+	}
+	if stats := s.Stats(); stats.Keys != 0 || stats.Bytes != 0 {
+		t.Fatalf("expired keys remain in store: %+v", stats)
 	}
 	checkInvariants(t, s)
 }
