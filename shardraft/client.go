@@ -12,6 +12,10 @@ import (
 
 var _ pb.CacheGatewayClient = (*Instance)(nil)
 
+func (n *Instance) MaxRequestBytes() int {
+	return n.cfg.MaxCommandBytes - commandHeader
+}
+
 func (n *Instance) call(ctx context.Context, op operation, message proto.Message, opts []grpc.CallOption) (proto.Message, error) {
 	// Transport options cannot be implemented faithfully by an in-process API.
 	// Reject explicitly rather than silently ignoring headers, credentials, etc.
@@ -21,7 +25,7 @@ func (n *Instance) call(ctx context.Context, op operation, message proto.Message
 	if err := validateRequest(message); err != nil {
 		return nil, err
 	}
-	if proto.Size(message) > n.cfg.MaxCommandBytes-commandHeader {
+	if proto.Size(message) > n.MaxRequestBytes() {
 		return nil, status.Error(codes.ResourceExhausted, "request exceeds command-size limit")
 	}
 	data, err := proto.Marshal(message)

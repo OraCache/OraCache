@@ -5,10 +5,12 @@ import (
 	"crypto/rand"
 	"fmt"
 	"log/slog"
+	"math"
 	"time"
 
 	spb "github.com/OraCache/oracache/gen/shardraft/v1"
 	"github.com/OraCache/oracache/shardraft"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -19,6 +21,7 @@ const (
 
 type Raft interface {
 	Status() shardraft.Status
+	MaxRequestBytes() int
 	TouchBatch(context.Context, *spb.TouchBatchRequest) (*spb.TouchBatchResponse, error)
 }
 
@@ -53,10 +56,53 @@ func NewBatcher(opts BatcherOptions) (*Batcher, error) {
 		opts.ResolveTarget == nil || opts.CanApplyLocally == nil {
 		return nil, fmt.Errorf("ttl: buffer, Raft and topology callbacks are required")
 	}
+	if opts.Raft.MaxRequestBytes() <= 0 {
+		return nil, fmt.Errorf("ttl: Raft request-size limit must be positive")
+	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
 	return &Batcher{opts: opts}, nil
+}
+
+func (b *Batcher) nextBatch(target Target, events []ReadEvent) (*spb.ReportReadsRequest, []ReadEvent) {
+	if len(events) == 0 {
+		return nil, nil
+	}
+	report := &spb.ReportReadsRequest{
+		SourceRegion:  b.opts.Region,
+		SourceGroupId: b.opts.GroupID,
+		SourceNodeId:  b.opts.NodeID,
+		TargetRegion:  target.Region,
+		TargetGroupId: target.GroupID,
+		ShardId:       b.opts.ShardID,
+		BatchId:       rand.Text(),
+	}
+	reportBytes := proto.Size(report)
+	touchBytes := proto.Size(&spb.TouchBatchRequest{ExpiresAtUnixMs: math.MaxInt64})
+	requestLimit := b.opts.Raft.MaxRequestBytes()
+	for i, event := range events {
+		touch := &spb.KeyTouch{Key: event.Key, ObservedRev: event.ObservedRev}
+		reportDelta := proto.Size(&spb.ReportReadsRequest{Touches: []*spb.KeyTouch{touch}})
+		touchDelta := proto.Size(&spb.TouchBatchRequest{Touches: []*spb.KeyTouch{touch}})
+		if reportBytes+reportDelta > MaxReadReportBytes || touchBytes+touchDelta > requestLimit {
+			if len(report.Touches) > 0 {
+				return report, events[i:]
+			}
+			b.opts.Logger.Warn("dropping read observation exceeding batch-size limits", "key_bytes", len(event.Key))
+			continue
+		}
+		report.Touches = append(report.Touches, touch)
+		reportBytes += reportDelta
+		touchBytes += touchDelta
+		if len(report.Touches) == MaxBatchSize {
+			return report, events[i+1:]
+		}
+	}
+	if len(report.Touches) == 0 {
+		return nil, nil
+	}
+	return report, nil
 }
 
 func (b *Batcher) Run(ctx context.Context) {
@@ -67,6 +113,7 @@ func (b *Batcher) Run(ctx context.Context) {
 	defer sender.Close()
 
 	var pending *spb.ReportReadsRequest
+	var remaining []ReadEvent
 	var deadline int64
 
 	for {
@@ -91,6 +138,7 @@ func (b *Batcher) Run(ctx context.Context) {
 				pending.TargetGroupId != target.GroupID) {
 			b.opts.Logger.Warn("discarding read batch for outdated target")
 			pending = nil
+			remaining = nil
 			deadline = 0
 		}
 
@@ -100,24 +148,11 @@ func (b *Batcher) Run(ctx context.Context) {
 				continue
 			}
 
-			pending = &spb.ReportReadsRequest{
-				SourceRegion:  b.opts.Region,
-				SourceGroupId: b.opts.GroupID,
-				SourceNodeId:  b.opts.NodeID,
-				TargetRegion:  target.Region,
-				TargetGroupId: target.GroupID,
-				ShardId:       b.opts.ShardID,
-				BatchId:       rand.Text(),
-				Touches:       make([]*spb.KeyTouch, 0, len(events)),
-			}
-
-			for _, event := range events {
-				pending.Touches = append(pending.Touches, &spb.KeyTouch{
-					Key:         event.Key,
-					ObservedRev: event.ObservedRev,
-				})
-			}
+			pending, remaining = b.nextBatch(target, events)
 			deadline = 0
+			if pending == nil {
+				continue
+			}
 		}
 
 		var err error
@@ -149,7 +184,7 @@ func (b *Batcher) Run(ctx context.Context) {
 			continue
 		}
 
-		pending = nil
+		pending, remaining = b.nextBatch(target, remaining)
 		deadline = 0
 	}
 }

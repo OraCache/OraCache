@@ -11,7 +11,10 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-const DefaultSendTimeout = time.Second
+const (
+	DefaultSendTimeout = time.Second
+	MaxReadReportBytes = 16 << 20
+)
 
 type Target struct {
 	Region    string
@@ -85,8 +88,8 @@ func (s *Sender) Send(ctx context.Context, target Target, req *spb.ReportReadsRe
 				address,
 				grpc.WithTransportCredentials(insecure.NewCredentials()),
 				grpc.WithDefaultCallOptions(
-					grpc.MaxCallSendMsgSize(16<<20),
-					grpc.MaxCallRecvMsgSize(16<<20),
+					grpc.MaxCallSendMsgSize(MaxReadReportBytes),
+					grpc.MaxCallRecvMsgSize(MaxReadReportBytes),
 				),
 			)
 			if err != nil {

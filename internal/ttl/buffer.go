@@ -18,7 +18,7 @@ type Buffer struct {
 	mu       sync.Mutex
 	capacity int
 	byKey    map[string]*list.Element
-	order    *list.List // oldest observation first
+	order    *list.List // first pending observation first
 }
 
 func NewBuffer(capacity int) *Buffer {
@@ -40,8 +40,9 @@ func (b *Buffer) Record(key string, observedRev uint64) bool {
 	event := ReadEvent{Key: key, ObservedRev: observedRev}
 
 	if el := b.byKey[key]; el != nil {
-		el.Value = event
-		b.order.MoveToBack(el)
+		if observedRev > el.Value.(ReadEvent).ObservedRev {
+			el.Value = event
+		}
 		return true
 	}
 
@@ -100,8 +101,9 @@ func (b *Buffer) RecordBatch(events []ReadEvent) bool {
 
 	for _, event := range events {
 		if el := b.byKey[event.Key]; el != nil {
-			el.Value = event
-			b.order.MoveToBack(el)
+			if event.ObservedRev > el.Value.(ReadEvent).ObservedRev {
+				el.Value = event
+			}
 		} else {
 			b.byKey[event.Key] = b.order.PushBack(event)
 		}
