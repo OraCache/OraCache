@@ -16,6 +16,7 @@ import (
 	"syscall"
 
 	"github.com/OraCache/oracache/internal/node"
+	"github.com/OraCache/oracache/internal/store"
 	"github.com/OraCache/oracache/shardraft"
 )
 
@@ -40,7 +41,7 @@ func (p *peerFlags) Set(v string) error {
 func main() {
 	var peers peerFlags
 	cfg := node.Config{ShardID: 0}
-	var readMode string
+	var readMode, staleVersionPolicy string
 	flag.StringVar(&cfg.NodeID, "node-id", "", "Control Plane node ID, e.g. node-1")
 	flag.StringVar(&cfg.Region, "region", "region-a", "region ID")
 	flag.StringVar(&cfg.GroupID, "group-id", "region-a/shard-0/poc-1", "Raft group incarnation ID; identical on all members")
@@ -53,6 +54,7 @@ func main() {
 	flag.DurationVar(&cfg.HeartbeatInterval, "heartbeat-interval", 0, "CP heartbeat interval (zero follows the Control Plane hint)")
 	flag.StringVar(&readMode, "read-mode", "linearizable", "linearizable (leader ReadIndex) or local (possibly stale)")
 	flag.IntVar(&cfg.Store.MaxVersions, "max-versions", 0, "versions kept per key (0: store default)")
+	flag.StringVar(&staleVersionPolicy, "stale-version-policy", string(store.RejectStale), "IGNORE_STALE, REJECT_STALE or KEEP_HISTORY (same on all Raft members)")
 	flag.Int64Var(&cfg.Store.MaxBytes, "max-bytes", 0, "store budget in bytes (0: 1280 MiB)")
 	flag.Int64Var(&cfg.MaxRaftWireBytes, "max-raft-wire-bytes", 0, "Raft message limit in bytes (0: 2 GiB)")
 	flag.DurationVar(&cfg.TickInterval, "tick", 0, "Raft tick (0: default 100ms)")
@@ -68,6 +70,7 @@ func main() {
 		os.Exit(2)
 	}
 	cfg.Peers = peers
+	cfg.Store.StaleVersionPolicy = store.StaleVersionPolicy(staleVersionPolicy)
 	switch readMode {
 	case "linearizable":
 		cfg.ReadMode = shardraft.Linearizable

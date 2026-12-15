@@ -94,7 +94,7 @@ message GetResponse {
   GetStatus status = 1;
   uint64 rev = 2;               // какая версия отдана
   bytes data = 3;               // упакованный Profile, только при HIT
-  uint64 latest_rev = 4;        // последняя версия ключа; rev < latest_rev = отдана не последняя
+  uint64 latest_rev = 4;        // максимальная внутренняя ревизия ключа для expected_rev
 
   // Срок жизни после этого чтения (TTL уже продлён) и потолок,
   // после которого версия удалится в любом случае.
@@ -122,19 +122,21 @@ message PutRequest {
   optional uint64 expected_rev = 3;
 
   RoutingHints hints = 4;
+  optional int64 version = 5;
 }
 
 enum PutStatus {
   PUT_STATUS_UNSPECIFIED = 0;
   PUT_STATUS_OK = 1;            // записано, rev — назначенный номер
-  PUT_STATUS_CONFLICT = 2;      // expected_rev не совпал: кто-то записал раньше
+  PUT_STATUS_CONFLICT = 2;      // не совпал expected_rev или конфликт версий данных
   PUT_STATUS_TOO_LARGE = 3;     // data больше 10 КБ
+  PUT_STATUS_IGNORED = 4;
 }
 
 message PutResponse {
   PutStatus status = 1;
-  uint64 rev = 2;               // при OK — номер новой версии;
-                                // при CONFLICT — текущая последняя версия
+  uint64 rev = 2;               // при OK — ревизия принятого значения, включая повтор;
+                                // при CONFLICT или IGNORED — текущая внутренняя ревизия
   ServedBy served_by = 3;
 
   // УТОЧНИТЬ: ответ приходит после записи в локальный регион, а во второй

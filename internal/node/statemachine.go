@@ -42,6 +42,10 @@ func NewStateMachine(s *store.Store, replication *replication.State) *StateMachi
 	return &StateMachine{s: s, replication: replication}
 }
 
+func (m *StateMachine) UsesPutTimestamps() bool {
+	return m.s.Config().StaleVersionPolicy != store.IgnoreStale
+}
+
 func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOption) (*pb.GetResponse, error) {
 	if r.GetKey() == "" {
 		return nil, errEmptyKey
@@ -71,7 +75,7 @@ func (m *StateMachine) Put(_ context.Context, r *pb.PutRequest, _ ...grpc.CallOp
 	}
 	// Admission and the store mutation run in the same Raft apply. Reserve the
 	// entire change, including LRU victims, before any values or revs change.
-	res, err := m.s.PutWithAdmission(r.Key, r.Data, r.ExpectedRev, func(keys []string) error {
+	res, err := m.s.PutVersionedWithAdmission(r.Key, r.Data, r.ExpectedRev, r.Version, func(keys []string) error {
 		return m.replication.Enqueue(keys...)
 	})
 	if err != nil {
@@ -86,6 +90,10 @@ func (m *StateMachine) Put(_ context.Context, r *pb.PutRequest, _ ...grpc.CallOp
 		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_OK, Rev: res.Rev}, nil
 	case store.PutConflict:
 		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_CONFLICT, Rev: res.Rev}, nil
+	case store.PutIgnored:
+		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_IGNORED, Rev: res.Rev}, nil
+	case store.PutUnchanged:
+		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_OK, Rev: res.Rev}, nil
 	default:
 		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_TOO_LARGE}, nil
 	}

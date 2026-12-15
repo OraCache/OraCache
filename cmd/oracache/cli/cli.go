@@ -72,6 +72,7 @@ type arguments struct {
 		Key         string  `arg:"" help:"Nonempty cache key."`
 		Value       string  `arg:"" help:"Literal bytes, @path for a file, @- for stdin, @@text for literal @text."`
 		ExpectedRev *uint64 `help:"Conditional write: omitted is unconditional; 0 is create only."`
+		Version     *int64  `help:"Source version as Unix nanoseconds; omitted uses the server clock."`
 	} `cmd:"" help:"Write a value and return its assigned revision."`
 	Delete     revisionCommand    `cmd:"" help:"Delete one revision or all revisions."`
 	Membership membershipCommands `cmd:"" help:"Manage a Raft group."`
@@ -155,7 +156,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	case "delete":
 		response, err = client.Delete(ctx, &pb.DeleteRequest{Key: key, Rev: opts.Delete.Rev})
 	case "put":
-		response, err = client.Put(ctx, &pb.PutRequest{Key: key, Data: data, ExpectedRev: opts.Put.ExpectedRev})
+		response, err = client.Put(ctx, &pb.PutRequest{Key: key, Data: data, ExpectedRev: opts.Put.ExpectedRev, Version: opts.Put.Version})
 	}
 	if err != nil {
 		return err

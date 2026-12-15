@@ -115,6 +115,11 @@ func TestGatewayRoutesRealRaftThroughLeaderAndControlPlaneLoss(t *testing.T) {
 	if err != nil || seed.GetStatus() != gatewayv1.PutStatus_PUT_STATUS_OK {
 		t.Fatalf("initial PUT: %v, %v", seed, err)
 	}
+	zero := int64(0)
+	stale, err := client.Put(ctx, &gatewayv1.PutRequest{Key: key, ExpectedRev: &seed.Rev, Version: &zero})
+	if err != nil || stale.GetStatus() != gatewayv1.PutStatus_PUT_STATUS_CONFLICT || stale.GetRev() != seed.GetRev() {
+		t.Fatalf("explicit zero version through Gateway: %v, %v", stale, err)
+	}
 
 	cpUnavailable.Store(true)
 	oldTerm := members[oldLeader].Status().Term

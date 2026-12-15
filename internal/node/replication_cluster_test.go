@@ -314,7 +314,7 @@ func TestCrossRegionReplicationEvictsKeysWithLargerDestination(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	a, b := newRegionGroup(t, ctx), newRegionGroup(t, ctx)
-	a.storeConfig = store.Config{MaxVersions: 1, MaxBytes: 420, MaxValueBytes: 256}
+	a.storeConfig = store.Config{MaxVersions: 1, MaxBytes: 460, MaxValueBytes: 256}
 	cpListener := storageListen(t)
 	cpStore := statestore.NewMemory()
 	config := &cpconfig.Config{Revision: 1, PartitionCount: 1, Regions: []cpconfig.Region{{ID: "a", Role: cpconfig.RegionRoleMaster}, {ID: "b", Role: cpconfig.RegionRoleSlave}}}

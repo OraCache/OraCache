@@ -11,6 +11,7 @@ service ReplicationService {
 message Version {
   uint64 rev = 1;
   bytes data = 2;
+  optional int64 version = 3;
 }
 
 message Entry {
@@ -18,6 +19,7 @@ message Entry {
   string key = 2;
   // Complete current retained version set. Empty means delete the key.
   repeated Version versions = 3;
+  optional int64 max_version = 4;
 }
 
 message ReplicateRequest {
