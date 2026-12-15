@@ -93,27 +93,38 @@ func (s *State) Configured() bool {
 func (s *State) Pending() int { return len(s.data.Outbox) }
 
 func (s *State) CanWrite() error {
+	return s.canWrite(1)
+}
+
+func (s *State) canWrite(count int) error {
 	if s.Config().SourceRegion != "" {
 		return status.Error(codes.FailedPrecondition, "replica region rejects client writes")
 	}
-	if s.Config().TargetRegion != "" && (len(s.data.Outbox) >= s.Config().OutboxLimit || s.data.NextID == math.MaxUint64) {
+	if s.Config().TargetRegion != "" && (count > s.Config().OutboxLimit-len(s.data.Outbox) || uint64(count) > math.MaxUint64-s.data.NextID) {
 		return status.Error(codes.ResourceExhausted, "replication outbox is full or sequence exhausted")
 	}
 	return nil
 }
 
-func (s *State) Enqueue(key string) error {
-	if err := s.CanWrite(); err != nil {
+// Enqueue appends all affected keys, or none if the whole change cannot fit.
+// Evictions precede the written key so the receiver can release their space
+// before importing the write. Entries still reference the current key state.
+func (s *State) Enqueue(keys ...string) error {
+	if err := s.canWrite(len(keys)); err != nil {
 		return err
 	}
 	if s.Config().TargetRegion == "" {
 		return nil
 	}
-	if key == "" {
-		return status.Error(codes.InvalidArgument, "replication key is required")
+	for _, key := range keys {
+		if key == "" {
+			return status.Error(codes.InvalidArgument, "replication key is required")
+		}
 	}
-	s.data.NextID++
-	s.data.Outbox = append(s.data.Outbox, outboxItem{ID: s.data.NextID, Key: key})
+	for _, key := range keys {
+		s.data.NextID++
+		s.data.Outbox = append(s.data.Outbox, outboxItem{ID: s.data.NextID, Key: key})
+	}
 	return nil
 }
 

@@ -15,8 +15,12 @@ import (
 )
 
 func replicationMachine(t *testing.T, source bool, limit int) *StateMachine {
+	return replicationMachineWithStore(t, source, limit, store.Config{})
+}
+
+func replicationMachineWithStore(t *testing.T, source bool, limit int, storeConfig store.Config) *StateMachine {
 	t.Helper()
-	s, err := store.New(store.Config{})
+	s, err := store.New(storeConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
