@@ -1,6 +1,7 @@
 package replication
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"reflect"
@@ -28,6 +29,7 @@ func TestNewState(t *testing.T) {
 		{name: "empty target", rc: Config{TargetRegions: []string{"b", ""}}, wantError: true},
 		{name: "destination", rc: Config{SourceRegion: "b", SourceGroupID: "b/0/1"}},
 		{name: "negative limit", rc: Config{OutboxLimit: -1}, wantError: true},
+		{name: "negative bytes limit", rc: Config{OutboxBytesLimit: -1}, wantError: true},
 		{name: "target is own region", rc: Config{TargetRegions: []string{"a"}}, wantError: true},
 		{name: "both directions", rc: Config{TargetRegions: []string{"b"}, SourceRegion: "c", SourceGroupID: "c/0/1"}, wantError: true},
 		{name: "outgoing with source group", rc: Config{TargetRegions: []string{"b"}, SourceGroupID: "b/0/1"}, wantError: true},
@@ -47,6 +49,9 @@ func TestNewState(t *testing.T) {
 			wantConfig := tt.rc
 			if wantConfig.OutboxLimit == 0 {
 				wantConfig.OutboxLimit = 10000
+			}
+			if wantConfig.OutboxBytesLimit == 0 {
+				wantConfig.OutboxBytesLimit = DefaultOutboxBytesLimit
 			}
 			if wantConfig.ReadLagLimit == 0 {
 				wantConfig.ReadLagLimit = max(1, wantConfig.OutboxLimit/2)
@@ -263,6 +268,101 @@ func TestReadPausePrecedesSnapshotAtOutboxLimit(t *testing.T) {
 	entry, err := s.Peek("b")
 	if err != nil || entry.GetId() != point.Position+1 {
 		t.Fatalf("catch-up keeps the tail up to the outbox limit: %v, %v", entry, err)
+	}
+}
+
+func TestOutboxByteLimitKeepsFastTargetAndExpiresSnapshotTail(t *testing.T) {
+	const key = "line\n<>&\"\\é\u2028"
+	payload := []byte{1, 2, 3, 4}
+	// Set the exact JSON size of one entry as the budget. Its key requires
+	// JSON escaping and its value requires padded base64.
+	encoded, err := json.Marshal([]outboxItem{{ID: 1, Key: key, Mutation: pb.Mutation_MUTATION_PUT, Rev: 1, Data: payload}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewState(StateOptions{Region: "a", GroupID: "a/0/1", Config: Config{
+		TargetRegions: []string{"b", "c"}, OutboxBytesLimit: int64(len(encoded)),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(id uint64) {
+		t.Helper()
+		if err := s.CanWrite(); err != nil {
+			t.Fatal(err)
+		}
+		s.Enqueue(key, pb.Mutation_MUTATION_PUT, id, payload)
+		entry, err := s.Peek("c")
+		if err != nil || entry.GetId() != id {
+			t.Fatalf("caught-up target lost entry %d: %v, %v", id, entry, err)
+		}
+		if err := s.Acknowledge("c", id, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(1)
+	if s.NeedsSnapshot("b") {
+		t.Fatal("entry that exactly fits the budget forced a snapshot")
+	}
+	write(2)
+	if !s.NeedsSnapshot("b") || !s.ReadPaused("b") || len(s.data.Outbox) != 0 {
+		t.Fatal("lagging target still retains the outbox")
+	}
+	point, err := s.BeginResync("b", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(3)
+	if !s.SnapshotPinned("b", point.Generation) {
+		t.Fatal("snapshot pin expired with a tail that fits the budget")
+	}
+	write(4)
+	if err := s.ConfirmSnapshot("b", point); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("snapshot with an over-budget tail was accepted: %v", err)
+	}
+}
+
+func TestRestoreEnforcesOutboxByteLimit(t *testing.T) {
+	opts := StateOptions{Region: "a", GroupID: "a/0/1", Config: Config{TargetRegions: []string{"b", "c"}}}
+	s, err := NewState(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Enqueue("key", pb.Mutation_MUTATION_PUT, 1, make([]byte, 1024))
+	s.Enqueue("key", pb.Mutation_MUTATION_DELETE, 0, nil)
+	if err := s.Acknowledge("c", 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	data := s.data
+	data.Identity.Config.OutboxBytesLimit = 0 // checkpoint from before the byte limit
+	encoded, err := json.Marshal(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.Config.OutboxBytesLimit = 80
+	s, err = NewState(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err = s.Restored(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := s.Peek("c")
+	if err != nil || entry.GetId() != 2 || !s.NeedsSnapshot("b") || len(s.data.Outbox) != 1 {
+		t.Fatalf("expected restore to retain only the fast target's tail: %v, %v, %+v", entry, err, s.data)
+	}
+	encoded, err = s.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err = s.Restored(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Enqueue("key", pb.Mutation_MUTATION_DELETE, 0, nil)
+	if !s.NeedsSnapshot("c") || len(s.data.Outbox) != 0 {
+		t.Fatal("restored outbox entries did not count against the byte limit")
 	}
 }
 

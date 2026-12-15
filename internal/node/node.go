@@ -114,6 +114,16 @@ func New(cfg Config) (*Node, error) {
 	if len(cfg.Replication.TargetRegions) != 0 && cfg.CPAddr == "" {
 		return nil, errors.New("node: outgoing replication requires Control Plane discovery")
 	}
+	if limit := shardraft.CheckpointByteLimit(cfg.MaxRaftWireBytes); len(cfg.Replication.TargetRegions) != 0 && limit > 0 {
+		// Leave room for the Store and metadata, including on shards with a
+		// smaller transport limit.
+		if cfg.Replication.OutboxBytesLimit == 0 {
+			cfg.Replication.OutboxBytesLimit = min(replication.DefaultOutboxBytesLimit, max(1, limit/8))
+		}
+		if cfg.Replication.OutboxBytesLimit >= limit {
+			return nil, errors.New("node: replication outbox byte limit must be below the Raft checkpoint limit")
+		}
+	}
 	replState, err := replication.NewState(replication.StateOptions{
 		Region: cfg.Region, ShardID: cfg.ShardID, GroupID: cfg.GroupID,
 		Config: cfg.Replication,

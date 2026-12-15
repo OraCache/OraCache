@@ -22,6 +22,7 @@ x-a: &a
     - --replication-target-region=region-b
     - --replication-target-region=region-c
     - --replication-outbox-limit=${ORACACHE_OUTBOX_LIMIT:-10000}
+    - --replication-outbox-bytes-limit=${ORACACHE_OUTBOX_BYTES_LIMIT:-0}
     - --replication-read-lag-limit=${ORACACHE_READ_LAG_LIMIT:-0}
 
 x-b: &b

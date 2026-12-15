@@ -64,11 +64,33 @@ func (s *State) pruneOutbox() {
 		return
 	}
 	discard := s.retainedThrough() - (s.data.Outbox[0].ID - 1)
+	if discard == 0 {
+		return
+	}
+	s.outboxBase = s.data.Outbox[discard-1].endOffset
 	clear(s.data.Outbox[:discard])
 	s.data.Outbox = s.data.Outbox[discard:]
+	if len(s.data.Outbox) == 0 {
+		s.outboxBase = 0
+	}
 }
 
-// The outbox limit applies to both normal delivery and the tail after a snapshot.
+func (s *State) outboxExceedsByteLimit(cursor uint64) bool {
+	n := len(s.data.Outbox)
+	if n == 0 || cursor == s.data.NextID {
+		return false
+	}
+	offset := s.outboxBase
+	if first := s.data.Outbox[0].ID; cursor >= first {
+		offset = s.data.Outbox[cursor-first].endOffset
+	}
+	// Each entry's offset includes a separator. For a nonempty array the two
+	// brackets and one fewer separator add one byte to the offset difference.
+	size := s.data.Outbox[n-1].endOffset - offset + 1
+	return size > uint64(s.data.Identity.Config.OutboxBytesLimit)
+}
+
+// Both outbox limits apply to normal delivery and the tail after a snapshot.
 func (s *State) updateLag() {
 	cfg := s.data.Identity.Config
 	next := s.data.NextID
@@ -79,7 +101,7 @@ func (s *State) updateLag() {
 		}
 		previous := s.data.Sync[target]
 		progress := previous
-		if next-cursor > uint64(cfg.OutboxLimit) {
+		if next-cursor > uint64(cfg.OutboxLimit) || s.outboxExceedsByteLimit(cursor) {
 			progress.Phase, progress.ReadPaused = needsSnapshot, true
 		}
 		if next-ack >= uint64(cfg.ReadLagLimit) {

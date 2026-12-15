@@ -2,6 +2,7 @@ package replication
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -13,13 +14,16 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+const DefaultOutboxBytesLimit int64 = 128 << 20
+
 // Config describes fixed incoming or outgoing replication for one shard.
 type Config struct {
-	TargetRegions []string
-	SourceRegion  string
-	SourceGroupID string
-	OutboxLimit   int // zero selects 10000 events
-	ReadLagLimit  int // zero selects half the outbox limit
+	TargetRegions    []string
+	SourceRegion     string
+	SourceGroupID    string
+	OutboxLimit      int   // zero selects 10000 events
+	ReadLagLimit     int   // zero selects half the outbox limit
+	OutboxBytesLimit int64 // zero selects DefaultOutboxBytesLimit
 }
 
 // StateOptions supplies the local group identity and stream configuration.
@@ -43,6 +47,21 @@ type outboxItem struct {
 	Mutation pb.Mutation
 	Rev      uint64
 	Data     []byte
+
+	endOffset uint64 // cumulative JSON size of entries, with one separator per entry
+}
+
+func (item outboxItem) encodedSize() uint64 {
+	// All fields have infallible JSON encodings. Let encoding/json account for
+	// key escaping and metadata, and size the payload without encoding it.
+	payload := item.Data
+	item.Data = nil
+	metadata, _ := json.Marshal(item)
+	size := len(metadata)
+	if payload != nil {
+		size += base64.StdEncoding.EncodedLen(len(payload)) + 2 - len("null")
+	}
+	return uint64(size)
 }
 
 // stateData is the private snapshot representation. Its JSON shape is stable.
@@ -63,7 +82,8 @@ type stateData struct {
 // the Raft owner loop; State does not provide concurrent access.
 // The zero value represents disabled replication.
 type State struct {
-	data stateData
+	data       stateData
+	outboxBase uint64 // end offset of the last pruned entry
 }
 
 func NewState(opts StateOptions) (*State, error) {
@@ -73,6 +93,12 @@ func NewState(opts StateOptions) (*State, error) {
 	}
 	if rc.OutboxLimit < 1 {
 		return nil, fmt.Errorf("replication: outbox limit must be positive")
+	}
+	if rc.OutboxBytesLimit == 0 {
+		rc.OutboxBytesLimit = DefaultOutboxBytesLimit
+	}
+	if rc.OutboxBytesLimit < 1 {
+		return nil, fmt.Errorf("replication: outbox bytes limit must be positive")
 	}
 	if rc.ReadLagLimit == 0 {
 		rc.ReadLagLimit = max(1, rc.OutboxLimit/2)
@@ -138,11 +164,17 @@ func (s *State) Enqueue(key string, mutation pb.Mutation, rev uint64, data []byt
 		return
 	}
 	s.data.NextID++
+	item := outboxItem{ID: s.data.NextID, Key: key, Mutation: mutation, Rev: rev, Data: data}
+	if n := len(s.data.Outbox); n > 0 {
+		item.endOffset = s.data.Outbox[n-1].endOffset
+	}
+	item.endOffset += item.encodedSize() + 1
+	s.data.Outbox = append(s.data.Outbox, item)
 	s.updateLag()
-	s.data.Outbox = append(s.data.Outbox, outboxItem{
-		ID: s.data.NextID, Key: key, Mutation: mutation, Rev: rev, Data: bytes.Clone(data),
-	})
 	s.pruneOutbox()
+	if n := len(s.data.Outbox); n > 0 {
+		s.data.Outbox[n-1].Data = bytes.Clone(data)
+	}
 }
 
 func (s *State) targetCursor(target string) (string, uint64, error) {
@@ -228,7 +260,7 @@ func (s *State) Frozen() *State {
 	data.Outbox = slices.Clone(data.Outbox)
 	data.AckedIDs = maps.Clone(data.AckedIDs)
 	data.Sync = maps.Clone(data.Sync)
-	return &State{data: data}
+	return &State{data: data, outboxBase: s.outboxBase}
 }
 
 func (s *State) Checkpoint() ([]byte, error) {
@@ -269,10 +301,15 @@ func (s *State) Restored(data []byte) (*State, error) {
 		got.Config.ReadLagLimit = want.Config.ReadLagLimit
 		r.Identity.Config.ReadLagLimit = want.Config.ReadLagLimit
 	}
+	if got.Config.OutboxBytesLimit == 0 {
+		got.Config.OutboxBytesLimit = want.Config.OutboxBytesLimit
+		r.Identity.Config.OutboxBytesLimit = want.Config.OutboxBytesLimit
+	}
 	targets := got.Config.TargetRegions
 	if r.Format != 1 || got.Region != want.Region || got.ShardID != want.ShardID || got.GroupID != want.GroupID ||
 		got.Config.SourceRegion != want.Config.SourceRegion || got.Config.SourceGroupID != want.Config.SourceGroupID ||
-		got.Config.OutboxLimit != want.Config.OutboxLimit || got.Config.ReadLagLimit != want.Config.ReadLagLimit || !slices.Equal(targets, want.Config.TargetRegions) ||
+		got.Config.OutboxLimit != want.Config.OutboxLimit || got.Config.ReadLagLimit != want.Config.ReadLagLimit ||
+		got.Config.OutboxBytesLimit != want.Config.OutboxBytesLimit || !slices.Equal(targets, want.Config.TargetRegions) ||
 		len(r.AckedIDs) != len(targets) || len(r.Outbox) > got.Config.OutboxLimit {
 		return nil, fmt.Errorf("replication: invalid checkpoint or identity")
 	}
@@ -300,10 +337,14 @@ func (s *State) Restored(data []byte) (*State, error) {
 	if (len(targets) == 0 && r.NextID != 0) || (got.Config.SourceRegion == "" && r.AppliedID != 0) {
 		return nil, fmt.Errorf("replication: checkpoint has wrong role")
 	}
-	for i, item := range r.Outbox {
+	var offset uint64
+	for i := range r.Outbox {
+		item := &r.Outbox[i]
 		if item.Key == "" || item.ID != base+uint64(i)+1 {
 			return nil, fmt.Errorf("replication: invalid checkpoint outbox order")
 		}
+		offset += item.encodedSize() + 1
+		item.endOffset = offset
 		switch item.Mutation {
 		case pb.Mutation_MUTATION_PUT:
 			if item.Rev != 0 {
@@ -320,5 +361,11 @@ func (s *State) Restored(data []byte) (*State, error) {
 		}
 		return nil, fmt.Errorf("replication: invalid checkpoint outbox mutation")
 	}
-	return &State{data: r}, nil
+	restored := &State{data: r}
+	// Older checkpoints may contain a queue larger than the current byte limit.
+	if restored.outboxExceedsByteLimit(base) {
+		restored.updateLag()
+		restored.pruneOutbox()
+	}
+	return restored, nil
 }
