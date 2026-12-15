@@ -1,10 +1,12 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sync/atomic"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
@@ -76,10 +78,17 @@ func (m *StateMachine) put(r *pb.PutRequest, expiresAt int64) (*pb.PutResponse, 
 	}
 	var res store.PutResult
 	var err error
+	admit := func(keys []string) error {
+		return m.replication.Enqueue(keys...)
+	}
 	if expiresAt > 0 {
-		res, err = m.s.PutWithExpiration(r.Key, r.Data, r.ExpectedRev, expiresAt)
+		res, err = m.s.PutWithExpirationAndAdmission(
+			r.Key, r.Data, r.ExpectedRev, expiresAt, admit,
+		)
 	} else {
-		res, err = m.s.Put(r.Key, r.Data, r.ExpectedRev)
+		res, err = m.s.PutWithAdmission(
+			r.Key, r.Data, r.ExpectedRev, admit,
+		)
 	}
 	if err != nil {
 		if errors.Is(err, store.ErrRevisionsExhausted) {
@@ -89,9 +98,6 @@ func (m *StateMachine) put(r *pb.PutRequest, expiresAt int64) (*pb.PutResponse, 
 	}
 	switch res.Status {
 	case store.PutOK:
-		if err := m.replication.Enqueue(r.Key); err != nil {
-			return nil, err
-		}
 		m.outboxPending.Store(int64(m.replication.Pending()))
 		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_OK, Rev: res.Rev}, nil
 	case store.PutConflict:
@@ -124,19 +130,40 @@ type stateCheckpoint struct {
 	Replication json.RawMessage
 }
 
-func (m *StateMachine) Checkpoint() ([]byte, error) {
-	data, err := m.s.Checkpoint()
-	if err != nil {
-		return nil, err
-	}
+// CaptureCheckpoint runs between applies. Both parts belong to the same
+// committed index, including when the owner subsequently installs a snapshot.
+func (m *StateMachine) CaptureCheckpoint() func(context.Context, io.Writer) error {
+	encodeStore := m.s.CaptureCheckpoint()
 	if !m.replication.Configured() {
-		return data, nil
+		return encodeStore
 	}
-	replicationData, err := m.replication.Checkpoint()
-	if err != nil {
-		return nil, err
+	replica := m.replication.Frozen()
+	return func(ctx context.Context, w io.Writer) error {
+		if _, err := io.WriteString(w, `{"Format":2,"Store":`); err != nil {
+			return err
+		}
+		if err := encodeStore(ctx, w); err != nil {
+			return err
+		}
+		data, err := replica.Checkpoint()
+		if err != nil {
+			return err
+		}
+		if _, err = io.WriteString(w, `,"Replication":`); err != nil {
+			return err
+		}
+		if _, err = w.Write(data); err != nil {
+			return err
+		}
+		_, err = io.WriteString(w, "}")
+		return err
 	}
-	return json.Marshal(stateCheckpoint{Format: 2, Store: data, Replication: replicationData})
+}
+
+func (m *StateMachine) Checkpoint() ([]byte, error) {
+	var buf bytes.Buffer
+	err := m.CaptureCheckpoint()(context.Background(), &buf)
+	return buf.Bytes(), err
 }
 
 func (m *StateMachine) Restore(data []byte) error {

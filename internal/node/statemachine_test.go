@@ -151,6 +151,16 @@ func newMemCluster(t *testing.T) *memCluster {
 
 func newMemClusterWithTTL(t *testing.T, ttl time.Duration) *memCluster {
 	t.Helper()
+	return newMemClusterWithOptions(t, ttl, func(_ int, sm *node.StateMachine) shardraft.StateMachine { return sm })
+}
+
+func newMemClusterWith(t *testing.T, wrap func(int, *node.StateMachine) shardraft.StateMachine) *memCluster {
+	t.Helper()
+	return newMemClusterWithOptions(t, 0, wrap)
+}
+
+func newMemClusterWithOptions(t *testing.T, ttl time.Duration, wrap func(int, *node.StateMachine) shardraft.StateMachine) *memCluster {
+	t.Helper()
 	c := &memCluster{network: shardraft.NewMemoryNetwork()}
 	peers := []shardraft.Peer{{ID: 1}, {ID: 2}, {ID: 3}}
 	for i := range peers {
@@ -161,7 +171,7 @@ func newMemClusterWithTTL(t *testing.T, ttl time.Duration) *memCluster {
 			RequestTimeout: 3 * time.Second, SendTimeout: 100 * time.Millisecond, SnapshotEntries: 8,
 			Logger: &raft.DefaultLogger{Logger: log.New(io.Discard, "", 0)},
 			TTL:    ttl,
-		}, sm, c.network)
+		}, wrap(i, sm), c.network)
 		if err != nil {
 			t.Fatal(err)
 		}

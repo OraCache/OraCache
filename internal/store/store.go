@@ -164,20 +164,29 @@ func (s *Store) lookup(key string, rev uint64, touch bool) GetResult {
 // Put stores data without expiration metadata.
 // The master StateMachine will use PutWithExpiration instead.
 func (s *Store) Put(key string, data []byte, expectedRev *uint64) (PutResult, error) {
-	return s.put(key, data, expectedRev, 0)
+	return s.put(key, data, expectedRev, 0, nil)
 }
 
-// PutWithExpiration stores a version and extends the shared key deadline.
-// expiresAt is an absolute deadline in Unix milliseconds.
-// The caller must supply a replicated deadline.
+// PutWithAdmission admits the evicted keys followed by the written key before mutation.
+// The callback runs under the store lock and must not call Store methods.
+func (s *Store) PutWithAdmission(key string, data []byte, expectedRev *uint64, admit func([]string) error) (PutResult, error) {
+	return s.put(key, data, expectedRev, 0, admit)
+}
+
+// PutWithExpiration uses a replicated absolute deadline shared by all versions.
 func (s *Store) PutWithExpiration(key string, data []byte, expectedRev *uint64, expiresAt int64) (PutResult, error) {
+	return s.PutWithExpirationAndAdmission(key, data, expectedRev, expiresAt, nil)
+}
+
+// PutWithExpirationAndAdmission combines TTL with atomic admission of evictions and the write.
+func (s *Store) PutWithExpirationAndAdmission(key string, data []byte, expectedRev *uint64, expiresAt int64, admit func([]string) error) (PutResult, error) {
 	if expiresAt <= 0 {
 		return PutResult{}, fmt.Errorf("store: expiration deadline must be positive")
 	}
-	return s.put(key, data, expectedRev, expiresAt)
+	return s.put(key, data, expectedRev, expiresAt, admit)
 }
 
-func (s *Store) put(key string, data []byte, expectedRev *uint64, expiresAt int64) (PutResult, error) {
+func (s *Store) put(key string, data []byte, expectedRev *uint64, expiresAt int64, admit func([]string) error) (PutResult, error) {
 	if len(data) > s.cfg.MaxValueBytes {
 		return PutResult{Status: PutTooLarge}, nil
 	}
@@ -196,27 +205,55 @@ func (s *Store) put(key string, data []byte, expectedRev *uint64, expiresAt int6
 	if s.seq == math.MaxUint64 {
 		return PutResult{}, ErrRevisionsExhausted
 	}
-	s.seq++
-	rev := s.seq
 
-	if e == nil {
-		e = &entry{key: key}
-		e.elem = s.lru.PushFront(e)
-		s.entries[key] = e
-	} else {
-		s.lru.MoveToFront(e.elem)
+	rev := s.seq + 1
+	next := &entry{key: key, expiresAt: expiresAt}
+	used := s.used
+	if e != nil {
+		next.expiresAt = max(next.expiresAt, e.expiresAt)
+		next.versions = append(next.versions, e.versions...)
+		used -= e.size
+	}
+	next.versions = append(next.versions, Version{Rev: rev, Data: clone(data)})
+	if extra := len(next.versions) - s.cfg.MaxVersions; extra > 0 {
+		next.versions = append([]Version(nil), next.versions[extra:]...)
 	}
 
-	if expiresAt > e.expiresAt {
-		e.expiresAt = expiresAt
+	used += next.computeSize()
+	var victims []*entry
+	for el := s.lru.Back(); used > s.cfg.MaxBytes && el != nil; el = el.Prev() {
+		victim := el.Value.(*entry)
+		if victim == e {
+			continue
+		}
+		victims = append(victims, victim)
+		used -= victim.size
+	}
+	for used > s.cfg.MaxBytes && len(next.versions) > 1 {
+		used -= int64(versionOverhead + len(next.versions[0].Data))
+		next.versions = append([]Version(nil), next.versions[1:]...)
 	}
 
-	e.versions = append(e.versions, Version{Rev: rev, Data: clone(data)})
-	if extra := len(e.versions) - s.cfg.MaxVersions; extra > 0 {
-		e.versions = append([]Version(nil), e.versions[extra:]...)
+	if admit != nil {
+		keys := make([]string, 0, len(victims)+1)
+		for _, victim := range victims {
+			keys = append(keys, victim.key)
+		}
+		if err := admit(append(keys, key)); err != nil {
+			return PutResult{}, err
+		}
 	}
-	s.resize(e)
-	s.evict(e)
+
+	for _, victim := range victims {
+		s.remove(victim)
+	}
+	if e != nil {
+		s.remove(e)
+	}
+	next.elem = s.lru.PushFront(next)
+	s.entries[key] = next
+	s.resize(next)
+	s.seq = rev
 	return PutResult{Status: PutOK, Rev: rev}, nil
 }
 

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 
 	pb "github.com/OraCache/oracache/gen/replication/v1"
 	"google.golang.org/grpc/codes"
@@ -99,13 +100,15 @@ func (s *State) canWrite(count int) error {
 	if s.Config().SourceRegion != "" {
 		return status.Error(codes.FailedPrecondition, "replica region rejects client writes")
 	}
-
 	if s.Config().TargetRegion != "" && (count > s.Config().OutboxLimit-len(s.data.Outbox) || uint64(count) > math.MaxUint64-s.data.NextID) {
 		return status.Error(codes.ResourceExhausted, "replication outbox is full or sequence exhausted")
 	}
 	return nil
 }
 
+// Enqueue appends all affected keys, or none if the whole change cannot fit.
+// Evictions precede the written key so the receiver can release their space
+// before importing the write. Entries still reference the current key state.
 func (s *State) Enqueue(keys ...string) error {
 	if err := s.canWrite(len(keys)); err != nil {
 		return err
@@ -113,13 +116,11 @@ func (s *State) Enqueue(keys ...string) error {
 	if s.Config().TargetRegion == "" {
 		return nil
 	}
-
 	for _, key := range keys {
 		if key == "" {
 			return status.Error(codes.InvalidArgument, "replication key is required")
 		}
 	}
-
 	for _, key := range keys {
 		s.data.NextID++
 		s.data.Outbox = append(s.data.Outbox, outboxItem{ID: s.data.NextID, Key: key})
@@ -174,6 +175,13 @@ func (s *State) Apply(req *pb.ReplicateRequest, apply func(*pb.Entry) error) (*p
 	}
 	s.data.AppliedID = req.Entry.Id
 	return &pb.ReplicateResponse{AppliedId: s.data.AppliedID}, nil
+}
+
+// Frozen returns a detached view for encoding after the next Raft apply.
+func (s *State) Frozen() *State {
+	data := s.data
+	data.Outbox = slices.Clone(data.Outbox)
+	return &State{data: data}
 }
 
 func (s *State) Checkpoint() ([]byte, error) {

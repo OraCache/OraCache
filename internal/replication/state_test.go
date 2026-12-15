@@ -148,59 +148,35 @@ func TestStateApplyAdvancesOnlyAfterSuccessfulCallback(t *testing.T) {
 	}
 }
 
-func TestEnqueueBatchRejectsWithoutChangingState(t *testing.T) {
+func TestEnqueueMultipleKeysIsAtomic(t *testing.T) {
 	for _, tt := range []struct {
-		name      string
-		keys      []string
-		exhausted bool
-		code      codes.Code
+		name           string
+		keys           []string
+		nearExhaustion bool
+		code           codes.Code
 	}{
-		{
-			name: "capacity",
-			keys: []string{"a", "b", "c", "d"},
-			code: codes.ResourceExhausted,
-		},
-		{
-			name: "invalid key",
-			keys: []string{"a", ""},
-			code: codes.InvalidArgument,
-		},
-		{
-			name:      "sequence exhaustion",
-			keys:      []string{"a", "b"},
-			exhausted: true,
-			code:      codes.ResourceExhausted,
-		},
+		{name: "capacity", keys: []string{"a", "b", "c", "d"}, code: codes.ResourceExhausted},
+		{name: "invalid key", keys: []string{"a", ""}, code: codes.InvalidArgument},
+		{name: "sequence", keys: []string{"a", "b"}, nearExhaustion: true, code: codes.ResourceExhausted},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			s, err := NewState(StateOptions{
-				Region:  "a",
-				GroupID: "a/0/1",
-				Config: Config{
-					TargetRegion: "b",
-					OutboxLimit:  3,
-				},
-			})
+			s, err := NewState(StateOptions{Region: "a", GroupID: "a/0/1", Config: Config{TargetRegion: "b", OutboxLimit: 3}})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tt.exhausted {
-				s.data.NextID = math.MaxUint64 - 1
-				s.data.AckedID = math.MaxUint64 - 1
+			if tt.nearExhaustion {
+				s.data.NextID, s.data.AckedID = math.MaxUint64-1, math.MaxUint64-1
 			}
-
 			before, err := s.Checkpoint()
 			if err != nil {
 				t.Fatal(err)
 			}
-
 			if err := s.Enqueue(tt.keys...); status.Code(err) != tt.code {
 				t.Fatalf("Enqueue returned %v, want %v", err, tt.code)
 			}
-
 			after, err := s.Checkpoint()
 			if err != nil || string(before) != string(after) {
-				t.Fatal("rejected batch changed outbox or sequence", err)
+				t.Fatal("failed enqueue changed outbox or sequence", err)
 			}
 		})
 	}
