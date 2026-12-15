@@ -75,3 +75,25 @@ func (m *MemoryNetwork) Send(ctx context.Context, group string, to uint64, data 
 	}
 	return n.Step(ctx, group, data)
 }
+
+// SendSnapshot passes the same framed stream a real transport sends, through a
+// pipe, so in-process clusters exercise the streaming receiver.
+func (m *MemoryNetwork) SendSnapshot(ctx context.Context, group string, to uint64, data []byte, image SnapshotImage) error {
+	var message raftpb.Message
+	if err := message.Unmarshal(data); err != nil {
+		return err
+	}
+	m.mu.RLock()
+	n := m.nodes[endpoint{group, to}]
+	blocked := m.blocked[link{group, message.From, to}]
+	m.mu.RUnlock()
+	if n == nil || blocked {
+		return fmt.Errorf("peer unavailable")
+	}
+	body, length, err := snapshotBody(ctx, data, image)
+	if err != nil {
+		return err
+	}
+	defer body.Close()
+	return n.ReceiveSnapshot(ctx, group, body, length)
+}

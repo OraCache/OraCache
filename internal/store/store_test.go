@@ -33,14 +33,24 @@ func checkInvariants(t *testing.T, s *Store) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var used int64
-	if s.lru.Len() != len(s.entries) {
-		t.Fatalf("lru has %d keys, map has %d", s.lru.Len(), len(s.entries))
+	if s.order.Len() != len(s.entries) {
+		t.Fatalf("order has %d keys, map has %d", s.order.Len(), len(s.entries))
 	}
-	for el := s.lru.Front(); el != nil; el = el.Next() {
-		e := el.Value.(*entry)
-		if s.entries[e.key] != e {
-			t.Fatalf("lru key %q is not in map", e.key)
+	var orderBytes int64
+	var lastRec uint64 = math.MaxUint64
+	s.order.Descend(func(it recency) bool {
+		e := s.entries[it.key]
+		if e == nil || e.rec != it.rec || it.rec >= lastRec || it.rec > s.clock {
+			t.Fatalf("order item %+v does not match the map or is out of order", it)
 		}
+		lastRec = it.rec
+		orderBytes += 4 + int64(len(it.key))
+		return true
+	})
+	if orderBytes != s.orderBytes {
+		t.Fatalf("orderBytes %d, want %d", s.orderBytes, orderBytes)
+	}
+	for _, e := range s.entries {
 		if len(e.versions) == 0 || len(e.versions) > s.cfg.MaxVersions {
 			t.Fatalf("key %q has %d versions", e.key, len(e.versions))
 		}

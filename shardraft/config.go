@@ -216,6 +216,8 @@ type MembershipTransport interface {
 }
 
 // CheckpointStats describes the last successfully published local checkpoint.
+// Bytes is the encoded size of a Checkpoint-path snapshot; a streamed image is
+// not encoded at publication, so it is 0 there.
 type CheckpointStats struct {
 	Index                      uint64
 	Bytes                      int

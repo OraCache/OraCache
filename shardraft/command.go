@@ -35,10 +35,16 @@ type requestID [16]byte
 
 func encodeCommand(op operation, id requestID, data []byte) []byte {
 	out := make([]byte, commandHeader+len(data))
-	out[0], out[1] = 1, byte(op)
-	copy(out[2:commandHeader], id[:])
 	copy(out[commandHeader:], data)
+	putCommandHeader(out, op, id)
 	return out
+}
+
+// putCommandHeader fills the reserved first commandHeader bytes of a frame whose
+// body was marshalled in place, so the body is never copied behind a header.
+func putCommandHeader(frame []byte, op operation, id requestID) {
+	frame[0], frame[1] = 1, byte(op)
+	copy(frame[2:commandHeader], id[:])
 }
 
 func decodeCommand(data []byte) (operation, requestID, []byte, error) {
@@ -148,7 +154,10 @@ func validateRequest(message proto.Message) error {
 // execute is called only by the owner loop, never by transport or client goroutines.
 // Returned status errors must be deterministic application outcomes. Unexpected
 // backend failures stop the instance rather than silently skipping a command.
-func (n *Instance) execute(message proto.Message) (response proto.Message, err error) {
+//
+// borrow applies to a single Get only: when the state machine implements
+// BorrowingStateMachine the payload is not copied. BatchGet always copies.
+func (n *Instance) execute(message proto.Message, borrow bool) (response proto.Message, err error) {
 	defer func() {
 		if err == nil && (response == nil || !response.ProtoReflect().IsValid()) {
 			response, err = nil, fmt.Errorf("cache returned a nil response without an error")
@@ -172,6 +181,9 @@ func (n *Instance) execute(message proto.Message) (response proto.Message, err e
 		}
 		return nil, status.Error(codes.FailedPrecondition, "replication is not configured")
 	case *pb.GetRequest:
+		if bc, ok := n.cache.(BorrowingStateMachine); ok && borrow {
+			return bc.GetBorrowed(ctx, r)
+		}
 		return n.cache.Get(ctx, r)
 	case *pb.PutRequest:
 		return n.cache.Put(ctx, r)
