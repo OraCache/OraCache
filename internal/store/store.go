@@ -218,6 +218,19 @@ func (s *Store) Put(key string, data []byte, expectedRev *uint64) (PutResult, er
 }
 
 func (s *Store) PutVersioned(key string, data []byte, expectedRev *uint64, timestamp *int64) (PutResult, error) {
+	return s.PutVersionedWithAdmission(key, data, expectedRev, timestamp, nil)
+}
+
+func (s *Store) PutWithAdmission(key string, data []byte, expectedRev *uint64, admit func([]string) error) (PutResult, error) {
+	return s.PutVersionedWithAdmission(key, data, expectedRev, nil, admit)
+}
+
+// PutVersionedWithAdmission plans the write and its evictions before changing any state.
+// After validation, admit is called once with the evicted keys in LRU order,
+// followed by the written key. An error leaves values, revisions and
+// LRU order unchanged. The callback runs under the store lock and must not call
+// back into Store. After admission the write cannot fail.
+func (s *Store) PutVersionedWithAdmission(key string, data []byte, expectedRev *uint64, timestamp *int64, admit func([]string) error) (PutResult, error) {
 	if len(data) > s.cfg.MaxValueBytes {
 		return PutResult{Status: PutTooLarge}, nil
 	}
@@ -256,24 +269,55 @@ func (s *Store) PutVersioned(key string, data []byte, expectedRev *uint64, times
 	if s.seq == math.MaxUint64 {
 		return PutResult{}, ErrRevisionsExhausted
 	}
-	s.seq++
-	rev := s.seq
+	rev := s.seq + 1
+	next := &entry{key: key, maxVersion: copyTimestamp(maxVersion)}
+	used := s.used
+	if e != nil {
+		next.versions = append(next.versions, e.versions...)
+		used -= e.size
+	}
+	next.insert(copyVersion(Version{Rev: rev, Data: data, Timestamp: timestamp}))
+	if len(next.versions) > s.cfg.MaxVersions {
+		next.dropOldest()
+	}
+	used += next.computeSize()
+	var victims []*entry
+	for el := s.lru.Back(); used > s.cfg.MaxBytes && el != nil; el = el.Prev() {
+		victim := el.Value.(*entry)
+		if victim == e {
+			continue
+		}
+		victims = append(victims, victim)
+		used -= victim.size
+	}
+	for used > s.cfg.MaxBytes && len(next.versions) > 1 {
+		used -= next.versions[0].size()
+		next.dropOldest()
+	}
+	if admit != nil {
+		keys := make([]string, 0, len(victims)+1)
+		for _, victim := range victims {
+			keys = append(keys, victim.key)
+		}
+		if err := admit(append(keys, key)); err != nil {
+			return PutResult{}, err
+		}
+	}
 
+	for _, victim := range victims {
+		s.remove(victim)
+	}
 	if e == nil {
-		e = &entry{key: key}
 		s.forget(key)
-		e.elem = s.lru.PushFront(e)
-		s.entries[key] = e
+		next.elem = s.lru.PushFront(next)
+		s.entries[key] = next
+		s.resize(next)
 	} else {
+		e.versions, e.maxVersion = next.versions, next.maxVersion
 		s.lru.MoveToFront(e.elem)
+		s.resize(e)
 	}
-	e.maxVersion = copyTimestamp(maxVersion)
-	e.insert(copyVersion(Version{Rev: rev, Data: data, Timestamp: timestamp}))
-	if len(e.versions) > s.cfg.MaxVersions {
-		e.dropOldest()
-	}
-	s.resize(e)
-	s.evict(e)
+	s.seq = rev
 	s.trimTombstones()
 	return PutResult{Status: PutOK, Rev: rev}, nil
 }

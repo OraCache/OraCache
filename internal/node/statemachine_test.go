@@ -149,6 +149,16 @@ func newMemCluster(t *testing.T) *memCluster {
 
 func newMemClusterWithStoreConfig(t *testing.T, cfg store.Config) *memCluster {
 	t.Helper()
+	return newMemClusterWithConfigAndWrapper(t, cfg, nil)
+}
+
+func newMemClusterWith(t *testing.T, wrap func(int, *node.StateMachine) shardraft.StateMachine) *memCluster {
+	t.Helper()
+	return newMemClusterWithConfigAndWrapper(t, smallStoreConfig(), wrap)
+}
+
+func newMemClusterWithConfigAndWrapper(t *testing.T, cfg store.Config, wrap func(int, *node.StateMachine) shardraft.StateMachine) *memCluster {
+	t.Helper()
 	c := &memCluster{network: shardraft.NewMemoryNetwork()}
 	peers := []shardraft.Peer{{ID: 1}, {ID: 2}, {ID: 3}}
 	for i := range peers {
@@ -157,12 +167,16 @@ func newMemClusterWithStoreConfig(t *testing.T, cfg store.Config) *memCluster {
 			t.Fatal(err)
 		}
 		sm := node.NewStateMachine(s, &replication.State{})
+		var machine shardraft.StateMachine = sm
+		if wrap != nil {
+			machine = wrap(i, sm)
+		}
 		inst, err := shardraft.NewInstance(shardraft.Config{
 			RegionID: "r", ShardID: 1, GroupID: "r/s1/test", PeerID: peers[i].ID, Peers: peers,
 			TickInterval: 10 * time.Millisecond, ElectionTicks: 15, HeartbeatTicks: 1,
 			RequestTimeout: 3 * time.Second, SendTimeout: 100 * time.Millisecond, SnapshotEntries: 8,
 			Logger: &raft.DefaultLogger{Logger: log.New(io.Discard, "", 0)},
-		}, sm, c.network)
+		}, machine, c.network)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -326,6 +340,56 @@ func TestRaftIgnoreStaleAssignsIdenticalVersions(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventually(t, "replicas converge with logical versions", func() bool { return cluster.converged(checkpoint) })
+}
+
+func TestFrozenCheckpointKeepsVersionHistoryAndTombstone(t *testing.T) {
+	cfg := store.Config{StaleVersionPolicy: store.KeepHistory}
+	source, err := store.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(key string, version int64) {
+		t.Helper()
+		result, err := source.PutVersioned(key, []byte(fmt.Sprint(version)), nil, &version)
+		if err != nil || result.Status != store.PutOK {
+			t.Fatal(result, err)
+		}
+	}
+	put("history", 30)
+	put("history", 10)
+	put("history", 20)
+	put("deleted", 50)
+	source.Delete("deleted", 0)
+	machine := node.NewStateMachine(source, &replication.State{})
+	encode := machine.CaptureCheckpoint()
+	put("history", 40)
+	source.Delete("history", 3)
+	put("deleted", 60)
+
+	var checkpoint bytes.Buffer
+	if err := encode(t.Context(), &checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := store.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restored.Restore(checkpoint.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	versions, maximum := restored.VersionState("history")
+	if len(versions) != 3 || maximum == nil || *maximum != 30 {
+		t.Fatal(versions, maximum)
+	}
+	for index, expectedVersion := range []int64{10, 20, 30} {
+		version := versions[index]
+		if version.Timestamp == nil || *version.Timestamp != expectedVersion || string(version.Data) != fmt.Sprint(expectedVersion) {
+			t.Fatal(versions)
+		}
+	}
+	if versions, maximum := restored.VersionState("deleted"); len(versions) != 0 || maximum == nil || *maximum != 50 {
+		t.Fatal(versions, maximum)
+	}
 }
 
 func TestLaggingFollowerRestoresStoreSnapshot(t *testing.T) {
