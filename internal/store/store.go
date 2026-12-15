@@ -221,7 +221,8 @@ func (s *Store) PutVersioned(key string, data []byte, expectedRev *uint64, times
 	if len(data) > s.cfg.MaxValueBytes {
 		return PutResult{Status: PutTooLarge}, nil
 	}
-	if timestamp != nil && entrySize(key, Version{Data: data, Timestamp: timestamp}) > s.cfg.MaxBytes {
+	assignVersion := s.cfg.StaleVersionPolicy == IgnoreStale
+	if (assignVersion || timestamp != nil) && entrySize(key, Version{Data: data, Timestamp: new(int64)}) > s.cfg.MaxBytes {
 		return PutResult{Status: PutTooLarge}, nil
 	}
 
@@ -237,7 +238,16 @@ func (s *Store) PutVersioned(key string, data []byte, expectedRev *uint64, times
 		return PutResult{Status: PutConflict, Rev: latest}, nil
 	}
 	maxVersion := s.maxVersion(key, e)
-	if timestamp != nil {
+	if assignVersion {
+		assigned := int64(1)
+		if maxVersion != nil {
+			if *maxVersion == math.MaxInt64 {
+				return PutResult{Status: PutConflict, Rev: latest}, nil
+			}
+			assigned = *maxVersion + 1
+		}
+		timestamp, maxVersion = &assigned, &assigned
+	} else if timestamp != nil {
 		if outcome, done := s.checkVersion(key, e, data, *timestamp, maxVersion, latest); done {
 			return outcome, nil
 		}

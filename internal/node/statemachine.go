@@ -40,6 +40,10 @@ func NewStateMachine(s *store.Store, replication *replication.State) *StateMachi
 	return &StateMachine{s: s, replication: replication}
 }
 
+func (m *StateMachine) UsesPutTimestamps() bool {
+	return m.s.Config().StaleVersionPolicy != store.IgnoreStale
+}
+
 func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOption) (*pb.GetResponse, error) {
 	if r.GetKey() == "" {
 		return nil, errEmptyKey

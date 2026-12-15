@@ -144,10 +144,19 @@ type memCluster struct {
 
 func newMemCluster(t *testing.T) *memCluster {
 	t.Helper()
+	return newMemClusterWithStoreConfig(t, smallStoreConfig())
+}
+
+func newMemClusterWithStoreConfig(t *testing.T, cfg store.Config) *memCluster {
+	t.Helper()
 	c := &memCluster{network: shardraft.NewMemoryNetwork()}
 	peers := []shardraft.Peer{{ID: 1}, {ID: 2}, {ID: 3}}
 	for i := range peers {
-		sm, s := newSM(t)
+		s, err := store.New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sm := node.NewStateMachine(s, &replication.State{})
 		inst, err := shardraft.NewInstance(shardraft.Config{
 			RegionID: "r", ShardID: 1, GroupID: "r/s1/test", PeerID: peers[i].ID, Peers: peers,
 			TickInterval: 10 * time.Millisecond, ElectionTicks: 15, HeartbeatTicks: 1,
@@ -221,8 +230,17 @@ func TestReplicatedStoresStayIdentical(t *testing.T) {
 }
 
 func TestRaftAssignsAndReplicatesPutVersions(t *testing.T) {
+	for _, policy := range []store.StaleVersionPolicy{store.RejectStale, store.KeepHistory} {
+		t.Run(string(policy), func(t *testing.T) { testRaftTimestampVersions(t, policy) })
+	}
+}
+
+func testRaftTimestampVersions(t *testing.T, policy store.StaleVersionPolicy) {
+	t.Helper()
 	ctx := t.Context()
-	cluster := newMemCluster(t)
+	cfg := smallStoreConfig()
+	cfg.StaleVersionPolicy = policy
+	cluster := newMemClusterWithStoreConfig(t, cfg)
 	leader := cluster.leader(t)
 	before := time.Now().UnixNano()
 	seed, err := leader.Put(ctx, &pb.PutRequest{Key: "clock", Data: []byte("auto")})
@@ -258,6 +276,56 @@ func TestRaftAssignsAndReplicatesPutVersions(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventually(t, "replicas converge including assigned and explicit timestamps", func() bool { return cluster.converged(checkpoint) })
+}
+
+func TestRaftIgnoreStaleAssignsIdenticalVersions(t *testing.T) {
+	ctx := t.Context()
+	cluster := newMemClusterWithStoreConfig(t, store.Config{StaleVersionPolicy: store.IgnoreStale})
+	leader := cluster.leader(t)
+	var expected uint64
+	for range 30 {
+		result, err := leader.Put(ctx, &pb.PutRequest{Key: "key", Data: []byte("seed"), ExpectedRev: &expected})
+		if err != nil || result.GetStatus() != pb.PutStatus_PUT_STATUS_OK || result.GetRev() != expected+1 {
+			t.Fatal(result, err)
+		}
+		expected = result.GetRev()
+	}
+	below, above := int64(20), int64(50)
+	result, err := leader.Put(ctx, &pb.PutRequest{Key: "key", Data: []byte("below"), ExpectedRev: &expected, Version: &below})
+	if err != nil || result.GetStatus() != pb.PutStatus_PUT_STATUS_OK || result.GetRev() != 31 {
+		t.Fatal(result, err)
+	}
+	conflict, err := leader.Put(ctx, &pb.PutRequest{Key: "key", Data: []byte("wrong CAS"), ExpectedRev: &expected})
+	if err != nil || conflict.GetStatus() != pb.PutStatus_PUT_STATUS_CONFLICT || conflict.GetRev() != 31 {
+		t.Fatal(conflict, err)
+	}
+	batch, err := leader.BatchPut(ctx, &pb.BatchPutRequest{Items: []*pb.PutRequest{
+		{Key: "key", Data: []byte("above"), Version: &above},
+		{Key: "key", Data: []byte("omitted")},
+	}})
+	if err != nil || len(batch.GetItems()) != 2 {
+		t.Fatal(batch, err)
+	}
+	for index, item := range batch.Items {
+		if item.GetStatus() != pb.PutStatus_PUT_STATUS_OK || item.GetRev() != uint64(32+index) {
+			t.Fatal(batch)
+		}
+	}
+	source := cluster.stores[leader.Status().PeerID-1]
+	versions := source.Versions("key")
+	if len(versions) != 3 {
+		t.Fatal(versions)
+	}
+	for index, version := range versions {
+		if version.Timestamp == nil || *version.Timestamp != int64(31+index) || version.Rev != uint64(31+index) {
+			t.Fatal(versions)
+		}
+	}
+	checkpoint, err := source.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "replicas converge with logical versions", func() bool { return cluster.converged(checkpoint) })
 }
 
 func TestLaggingFollowerRestoresStoreSnapshot(t *testing.T) {

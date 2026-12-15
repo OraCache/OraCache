@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"math"
 	"testing"
 )
 
@@ -19,7 +20,6 @@ func TestStaleVersionPolicies(t *testing.T) {
 		policy StaleVersionPolicy
 		want   PutStatus
 	}{
-		{IgnoreStale, PutIgnored},
 		{RejectStale, PutConflict},
 		{KeepHistory, PutOK},
 	} {
@@ -35,7 +35,7 @@ func TestStaleVersionPolicies(t *testing.T) {
 			if result := putAt(t, s, "key", "late", 20, ptr(2)); result.Status != test.want {
 				t.Fatal(result)
 			}
-			if got := s.Peek("key", 0); got.Version.Rev != 2 || string(got.Version.Data) != "newest" {
+			if got := s.Peek("key", 0); got.Version.Rev != 2 || got.Version.Timestamp == nil || *got.Version.Timestamp != 30 || string(got.Version.Data) != "newest" {
 				t.Fatal(got)
 			}
 			after, _ := s.Checkpoint()
@@ -43,6 +43,51 @@ func TestStaleVersionPolicies(t *testing.T) {
 				t.Fatal("unexpected state mutation")
 			}
 		})
+	}
+}
+
+func TestIgnoreStaleAssignsVersionRegardlessOfInput(t *testing.T) {
+	s := newStore(t, Config{StaleVersionPolicy: IgnoreStale})
+	seed, below, above, equal := int64(30), int64(20), int64(50), int64(33)
+	if err := s.ReplaceVersionState("key", []Version{{Rev: 7, Data: []byte("seed"), Timestamp: &seed}}, &seed); err != nil {
+		t.Fatal(err)
+	}
+	for index, version := range []*int64{&below, &above, nil, &equal} {
+		expected := uint64(7 + index)
+		result, err := s.PutVersioned("key", []byte("data"), &expected, version)
+		if err != nil || result != (PutResult{PutOK, expected + 1}) {
+			t.Fatal(result, err)
+		}
+		if got := s.Peek("key", 0); got.Version.Timestamp == nil || *got.Version.Timestamp != int64(31+index) || got.Version.Rev != expected+1 {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestIgnoreStaleUsesWatermarkAndPreservesCAS(t *testing.T) {
+	s := newStore(t, Config{StaleVersionPolicy: IgnoreStale})
+	putAt(t, s, "key", "first", 30, ptr(0))
+	if got := s.Peek("key", 0); got.Version.Timestamp == nil || *got.Version.Timestamp != 1 {
+		t.Fatal(got)
+	}
+	if result := putAt(t, s, "key", "late", 20, ptr(0)); result != (PutResult{PutConflict, 1}) {
+		t.Fatal(result)
+	}
+	if !s.Delete("key", 0) {
+		t.Fatal("expected deletion")
+	}
+	if result := putAt(t, s, "key", "late", 20, ptr(0)); result != (PutResult{PutOK, 2}) {
+		t.Fatal(result)
+	}
+	if got := s.Peek("key", 0); got.Version.Timestamp == nil || *got.Version.Timestamp != 2 {
+		t.Fatal(got)
+	}
+	maxVersion := int64(math.MaxInt64)
+	if err := s.ReplaceVersionState("key", []Version{{Rev: 2, Timestamp: &maxVersion}}, &maxVersion); err != nil {
+		t.Fatal(err)
+	}
+	if result := putAt(t, s, "key", "overflow", 20, ptr(2)); result != (PutResult{PutConflict, 2}) {
+		t.Fatal(result)
 	}
 }
 

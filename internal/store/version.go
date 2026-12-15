@@ -92,7 +92,7 @@ func (s *Store) checkVersion(key string, e *entry, data []byte, timestamp int64,
 	if timestamp == *maxVersion || s.cfg.StaleVersionPolicy == RejectStale {
 		return conflict, true
 	}
-	if s.cfg.StaleVersionPolicy == IgnoreStale || e == nil {
+	if e == nil {
 		return ignored, true
 	}
 	candidate := Version{Data: data, Timestamp: &timestamp}

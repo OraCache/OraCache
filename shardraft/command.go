@@ -33,6 +33,9 @@ const commandHeader = 18
 const maxBatch = 1000
 
 func (n *Instance) assignPutVersions(op operation, data []byte) ([]byte, error) {
+	if policy, ok := n.cache.(interface{ UsesPutTimestamps() bool }); ok && !policy.UsesPutTimestamps() {
+		return data, nil
+	}
 	message, err := decodeRequest(op, data)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
