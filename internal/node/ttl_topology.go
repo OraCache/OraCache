@@ -136,11 +136,6 @@ func (n *Node) validateReadReportSource(r *spb.ReportReadsRequest) error {
 		return status.Error(codes.FailedPrecondition, "source region is not a slave")
 	}
 
-	source, ok := cfg.NodeByID(r.SourceNodeId)
-	if !ok || source.Region != r.SourceRegion {
-		return status.Error(codes.FailedPrecondition, "source node region mismatch")
-	}
-
 	assignment, ok := cfg.Assignment(r.SourceRegion, r.ShardId)
 	if !ok {
 		return status.Error(codes.FailedPrecondition, "source shard is not assigned")
@@ -148,9 +143,29 @@ func (n *Node) validateReadReportSource(r *spb.ReportReadsRequest) error {
 	if assignment.GroupID == "" {
 		return status.Error(codes.Unavailable, "source group identity is not yet known")
 	}
-	if assignment.GroupID != r.SourceGroupId ||
-		!slices.Contains(assignment.ReplicaNodeIDs, r.SourceNodeId) {
-		return status.Error(codes.FailedPrecondition, "source group or placement mismatch")
+	if assignment.GroupID != r.SourceGroupId {
+		return status.Error(codes.FailedPrecondition, "source group mismatch")
+	}
+
+	if membership, ok := cfg.Membership(r.SourceRegion, r.ShardId); ok {
+		if membership.GroupID != r.SourceGroupId {
+			return status.Error(codes.FailedPrecondition, "source membership group mismatch")
+		}
+		for _, member := range membership.Members {
+			if member.NodeID == r.SourceNodeId && member.Voter {
+				return nil
+			}
+		}
+		return status.Error(codes.FailedPrecondition, "source is not a voting member")
+	}
+
+	source, ok := cfg.NodeByID(r.SourceNodeId)
+	if !ok || source.Region != r.SourceRegion {
+		return status.Error(codes.FailedPrecondition, "source node region mismatch")
+	}
+
+	if !slices.Contains(assignment.ReplicaNodeIDs, r.SourceNodeId) {
+		return status.Error(codes.FailedPrecondition, "source placement mismatch")
 	}
 
 	return nil

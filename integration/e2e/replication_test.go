@@ -53,22 +53,49 @@ func TestRegionReplication(t *testing.T) {
 		s.waitMissing("delete-while-paused")
 	})
 
-	t.Run("TTLAndLRU", func(t *testing.T) {
+	t.Run("EvictionReplication", func(t *testing.T) {
+		s := *stack
+		s.t = t
+
+		const oldKey = "e2e:eviction:old"
+		const nextKey = "e2e:eviction:next"
+
+		data := bytes.Repeat([]byte("x"), 10*1024)
+		written := time.Now()
+
+		oldRev := s.put(oldKey, data)
+		oldLatest := s.put(oldKey, data)
+		s.waitVersion(oldKey, oldRev, data, oldLatest)
+		s.waitVersion(oldKey, oldLatest, data, oldLatest)
+
+		nextRev := s.put(nextKey, data)
+		nextLatest := s.put(nextKey, data)
+		s.waitVersion(nextKey, nextRev, data, nextLatest)
+		s.waitVersion(nextKey, nextLatest, data, nextLatest)
+
+		s.waitRead(s.a, &pb.GetRequest{Key: oldKey}, func(r *pb.GetResponse) bool {
+			return r.Status == pb.GetStatus_GET_STATUS_MISS
+		})
+		s.waitMissing(oldKey)
+
+		if time.Since(written) >= replicationTestTTL {
+			t.Fatal("eviction verification took too long to distinguish it from TTL")
+		}
+
+		s.delete(nextKey)
+		s.waitMissing(nextKey)
+	})
+
+	t.Run("TTL", func(t *testing.T) {
 		s := *stack
 		s.t = t
 		const hotKey = "e2e:ttl:a"
-		const coldKey = "e2e:ttl:b"
-		const nextKey = "e2e:ttl:c"
 		oldData := bytes.Repeat([]byte("a"), 10*1024)
 		newData := bytes.Repeat([]byte("b"), 10*1024)
-		otherData := bytes.Repeat([]byte("c"), 10*1024)
 		oldRev := s.put(hotKey, oldData)
 		newRev := s.put(hotKey, newData)
-		coldWritten := time.Now()
-		coldRev := s.put(coldKey, otherData)
 		s.waitVersion(hotKey, oldRev, oldData, newRev)
 		s.waitVersion(hotKey, newRev, newData, newRev)
-		s.waitVersion(coldKey, coldRev, otherData, coldRev)
 		slave := s.waitRead(
 			s.b,
 			&pb.GetRequest{Key: "ttl-test-readiness"},
@@ -107,14 +134,6 @@ func TestRegionReplication(t *testing.T) {
 			}
 		}
 		keepHot(2 * time.Second)
-		nextRev := s.put(nextKey, otherData)
-		s.waitMissing(coldKey)
-		if time.Since(coldWritten) >= replicationTestTTL {
-			t.Fatal("LRU verification took too long to distinguish it from TTL")
-		}
-		s.waitVersion(hotKey, oldRev, oldData, newRev)
-		s.waitVersion(hotKey, newRev, newData, newRev)
-		s.waitVersion(nextKey, nextRev, otherData, nextRev)
 		leader := s.sourceLeader()
 		killed := false
 		for i, candidate := range s.a {

@@ -4,13 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"reflect"
 	"testing"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	rpb "github.com/OraCache/oracache/gen/replication/v1"
 	spb "github.com/OraCache/oracache/gen/shardraft/v1"
+	"github.com/OraCache/oracache/internal/cpagent"
+	"github.com/OraCache/oracache/internal/cpconfig"
+	"github.com/OraCache/oracache/internal/cpconfig/cpconfigtest"
 	"github.com/OraCache/oracache/internal/replication"
 	"github.com/OraCache/oracache/internal/store"
+	"github.com/OraCache/oracache/internal/ttl"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -610,4 +615,95 @@ func TestTTLExpirationRejectsWholeBatchWhenOutboxCannotFit(t *testing.T) {
 		source.outboxPending.Load() != 2 {
 		t.Fatal("retry did not enqueue both TTL deletions")
 	}
+}
+
+func TestRemoteReadReportsFollowAppliedMembership(t *testing.T) {
+	t.Parallel()
+
+	cfg := cpconfigtest.ConfigWithCount(1, 1)
+	cfg.Partitions[1].GroupID = "us/0/1"
+	holder := cpconfig.NewHolder()
+	if err := holder.Apply(cfg); err != nil {
+		t.Fatal(err)
+	}
+	n := &Node{cfg: Config{NodeID: "eu-1", Region: "eu", GroupID: "eu/0/1"}}
+	var err error
+	n.agent, err = cpagent.New(cpagent.Options{
+		NodeID: "eu-1", Region: "eu", Client: noControlPlaneIO{},
+		Statuses: n, Holder: holder,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	buffer := ttl.NewBuffer(10)
+	receiver, err := ttl.NewReceiver(ttl.ReceiverOptions{
+		Region: "eu", GroupID: "eu/0/1", ShardID: 0,
+		Buffer: buffer,
+		// Leader readiness is covered by TestReadBatchReceiverTopology.
+		CanAccept:      func() bool { return true },
+		ValidateSource: n.validateReadReportSource,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	checkReport := func(t *testing.T, source string, wantCode codes.Code) {
+		t.Helper()
+		// Retry the same batch across membership updates: rejection must not
+		// remember it, and previous acceptance must not bypass source validation.
+		response, err := receiver.ReportReads(context.Background(), &spb.ReportReadsRequest{
+			SourceRegion: "us", SourceGroupId: "us/0/1", SourceNodeId: source,
+			TargetRegion: "eu", TargetGroupId: "eu/0/1", ShardId: 0,
+			BatchId: "reads-" + source,
+			Touches: []*spb.KeyTouch{{Key: "key", ObservedRev: 7}},
+		})
+		if got := status.Code(err); got != wantCode {
+			t.Fatalf("report from %s: code = %v, want %v; error: %v", source, got, wantCode, err)
+		}
+		var want []ttl.ReadEvent
+		if wantCode == codes.OK {
+			if response.GetAccepted() != 1 {
+				t.Fatalf("accepted = %d, want 1", response.GetAccepted())
+			}
+			want = []ttl.ReadEvent{{Key: "key", ObservedRev: 7}}
+		}
+		if got := buffer.Drain(10); !reflect.DeepEqual(got, want) {
+			t.Fatalf("buffered reads = %+v, want %+v", got, want)
+		}
+	}
+
+	t.Run("bootstrap accepts initial replica", func(t *testing.T) {
+		checkReport(t, "us-2", codes.OK)
+	})
+	t.Run("reject new node before membership update", func(t *testing.T) {
+		checkReport(t, "us-3", codes.FailedPrecondition)
+	})
+
+	// Raft replaces us-2 with us-3 without changing CP revision or placement.
+	next := cfg.Clone()
+	next.Nodes = append(next.Nodes, cpconfig.Node{
+		ID: "us-3", Region: "us", Address: "10.0.1.3:7000", State: cpconfig.NodeStateReady,
+	})
+	next.Memberships = []cpconfig.GroupMembership{{
+		GroupID: "us/0/1", Region: "us", PartitionID: 0,
+		ReporterID: 1, Term: 2, Index: 10, Confirmed: true,
+		Members: []cpconfig.GroupMember{
+			{PeerID: 1, NodeID: "us-1", Address: "10.0.1.1:7000", RaftAddress: "http://us-1:7001/raft", Voter: true},
+			{PeerID: 3, NodeID: "us-3", Address: "10.0.1.3:7000", RaftAddress: "http://us-3:7001/raft", Voter: true},
+		},
+		RemovedIDs: []uint64{2},
+	}}
+	if err := holder.ApplyView(next); err != nil {
+		t.Fatalf("apply membership at the same revision: %v", err)
+	}
+	if !reflect.DeepEqual(holder.Current().Partitions, cfg.Partitions) || holder.Revision() != cfg.Revision {
+		t.Fatal("membership update changed static placement or revision")
+	}
+
+	t.Run("accept new voter outside initial placement", func(t *testing.T) {
+		checkReport(t, "us-3", codes.OK)
+	})
+	t.Run("reject removed voter still in initial placement", func(t *testing.T) {
+		checkReport(t, "us-2", codes.FailedPrecondition)
+	})
 }

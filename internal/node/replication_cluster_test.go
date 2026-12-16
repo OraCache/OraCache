@@ -229,7 +229,7 @@ func TestCrossRegionReplicationBacklogSnapshotsAndBothLeaderChanges(t *testing.T
 	cpb.RegisterControlPlaneAPIServer(server, cpapi.New(cpStore, cpapi.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))))
 	go func() { _ = server.Serve(cpListener) }()
 	defer server.Stop()
-	a.cpAddr = cpListener.Addr().String()
+	a.cpAddr, b.cpAddr = cpListener.Addr().String(), cpListener.Addr().String()
 	a.configure("a", replication.Config{TargetRegion: "b"})
 	b.configure("b", replication.Config{SourceRegion: "a", SourceGroupID: "a/0/test"})
 	a.start(0)
@@ -340,7 +340,7 @@ func TestCrossRegionReplicationEvictsKeysWithLargerDestination(t *testing.T) {
 	cpb.RegisterControlPlaneAPIServer(server, cpapi.New(cpStore, cpapi.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))))
 	go func() { _ = server.Serve(cpListener) }()
 	defer server.Stop()
-	a.cpAddr = cpListener.Addr().String()
+	a.cpAddr, b.cpAddr = cpListener.Addr().String(), cpListener.Addr().String()
 	a.configure("a", replication.Config{TargetRegion: "b"})
 	b.configure("b", replication.Config{SourceRegion: "a", SourceGroupID: "a/0/test"})
 	for i := range a.nodes {
