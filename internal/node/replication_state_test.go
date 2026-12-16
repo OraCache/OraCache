@@ -165,7 +165,9 @@ func TestReplicatedMutationsReproduceEviction(t *testing.T) {
 
 func TestSnapshotReplacesStaleKeysAndRetainsWritesAfterTheCut(t *testing.T) {
 	ctx := context.Background()
-	a, b := replicationMachine(t, true, 2), replicationMachine(t, false, 10)
+	replicaCfg := store.Config{MaxVersions: 1, MaxBytes: 128, MaxValueBytes: 16}
+	a := replicationMachine(t, true, 2)
+	b := replicationMachineWithStore(t, false, 10, replicaCfg)
 	read := &rpb.ReadOutboxRequest{TargetRegion: "b"}
 	deliver := func(generation uint64) {
 		t.Helper()
@@ -182,18 +184,17 @@ func TestSnapshotReplacesStaleKeysAndRetainsWritesAfterTheCut(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	put := func(key, value string) {
+	put := func(key, value string) uint64 {
 		t.Helper()
-		if _, err := a.Put(ctx, &pb.PutRequest{Key: key, Data: []byte(value)}); err != nil {
-			t.Fatal(err)
-		}
+		return putReplicationKey(t, a, key, []byte(value))
 	}
 	put("gone", "old value")
 	deliver(0)
 	if _, err := a.Delete(ctx, &pb.DeleteRequest{Key: "gone"}); err != nil {
 		t.Fatal(err)
 	}
-	put("changed", "before")
+	olderRev := put("changed", "older")
+	beforeRev := put("changed", "before")
 	put("other", "forces overflow")
 	point, err := a.BeginResync(&rpb.BeginResyncRequest{TargetRegion: "b"})
 	if err != nil {
@@ -206,7 +207,7 @@ func TestSnapshotReplacesStaleKeysAndRetainsWritesAfterTheCut(t *testing.T) {
 	if _, err := b.InstallSnapshot(req); err != nil {
 		t.Fatal(err)
 	}
-	put("changed", "during transfer")
+	afterRev := put("changed", "during transfer")
 	var data bytes.Buffer
 	if err := a.snapshots["b"].encode(ctx, &data); err != nil {
 		t.Fatal(err)
@@ -224,8 +225,25 @@ func TestSnapshotReplacesStaleKeysAndRetainsWritesAfterTheCut(t *testing.T) {
 	if _, err := b.InstallSnapshot(req); err != nil {
 		t.Fatal(err)
 	}
-	if b.s.Peek("gone", 0).Status != store.GetMiss || string(b.s.Peek("changed", 0).Version.Data) != "before" {
-		t.Fatal("snapshot must replace the old cache at the captured position")
+	if b.s.Peek("gone", 0).Status != store.GetMiss || b.s.Peek("other", 0).Status != store.GetHit {
+		t.Fatal("snapshot must replace stale keys with the master's retained keys")
+	}
+	if got := b.s.Peek("changed", 0); got.Version.Rev != beforeRev || string(got.Version.Data) != "before" {
+		t.Fatalf("snapshot did not install the newest revision at the cut: %+v", got)
+	}
+	if b.s.Peek("changed", olderRev).Status != store.GetVersionNotFound {
+		t.Fatal("snapshot ignored the replica's version limit")
+	}
+	if b.s.Stats().Bytes <= replicaCfg.MaxBytes {
+		t.Fatal("a replica must preserve the master's keys even above its local memory budget")
+	}
+	checkpoint, err := b.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = replicationMachineWithStore(t, false, 10, replicaCfg)
+	if err := b.Restore(checkpoint); err != nil {
+		t.Fatalf("restore replica's own checkpoint after import: %v", err)
 	}
 	if _, err := a.ConfirmSnapshot(&rpb.ConfirmSnapshotRequest{TargetRegion: "b", Point: point}); err != nil {
 		t.Fatal(err)
@@ -234,8 +252,8 @@ func TestSnapshotReplacesStaleKeysAndRetainsWritesAfterTheCut(t *testing.T) {
 		t.Fatal("resumed reads before reaching the catch-up watermark")
 	}
 	deliver(point.Generation)
-	if a.replication.ReadPaused("b") || string(b.s.Peek("changed", 0).Version.Data) != "during transfer" {
-		t.Fatal("failed to catch up from the first event after the snapshot")
+	if got := b.s.Peek("changed", 0); a.replication.ReadPaused("b") || got.Version.Rev != afterRev || string(got.Version.Data) != "during transfer" {
+		t.Fatalf("failed to catch up from the first event after the snapshot: %+v", got)
 	}
 }
 

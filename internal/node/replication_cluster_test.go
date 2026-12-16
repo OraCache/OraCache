@@ -207,6 +207,7 @@ func TestCrossRegionReplicationBacklogSnapshotsAndLeaderChanges(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	a, b, c := newRegionGroup(t, ctx), newRegionGroup(t, ctx), newRegionGroup(t, ctx)
+	b.storeConfig = store.Config{MaxVersions: 4, MaxBytes: 2 * store.DefaultMaxBytes}
 	cpListener := storageListen(t)
 	cpStore := statestore.NewMemory()
 	config := &cpconfig.Config{Revision: 1, PartitionCount: 1, Regions: []cpconfig.Region{

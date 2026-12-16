@@ -40,6 +40,19 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
+func (c Config) validate() error {
+	switch {
+	case c.MaxVersions < 1:
+		return fmt.Errorf("store: MaxVersions must be >= 1, got %d", c.MaxVersions)
+	case c.MaxValueBytes < 1:
+		return fmt.Errorf("store: MaxValueBytes must be >= 1, got %d", c.MaxValueBytes)
+	case c.MaxBytes < keyOverhead+versionOverhead ||
+		c.MaxBytes-(keyOverhead+versionOverhead) < int64(c.MaxValueBytes):
+		return fmt.Errorf("store: MaxBytes %d is too small for a %d-byte value", c.MaxBytes, c.MaxValueBytes)
+	}
+	return nil
+}
+
 type Version struct {
 	Rev  uint64
 	Data []byte
@@ -106,14 +119,8 @@ type Store struct {
 
 func New(cfg Config) (*Store, error) {
 	cfg = cfg.withDefaults()
-	switch {
-	case cfg.MaxVersions < 1:
-		return nil, fmt.Errorf("store: MaxVersions must be >= 1, got %d", cfg.MaxVersions)
-	case cfg.MaxValueBytes < 1:
-		return nil, fmt.Errorf("store: MaxValueBytes must be >= 1, got %d", cfg.MaxValueBytes)
-	case cfg.MaxBytes < int64(keyOverhead+versionOverhead+cfg.MaxValueBytes):
-
-		return nil, fmt.Errorf("store: MaxBytes %d is too small for a %d-byte value", cfg.MaxBytes, cfg.MaxValueBytes)
+	if err := cfg.validate(); err != nil {
+		return nil, err
 	}
 	return &Store{
 		cfg:     cfg,
