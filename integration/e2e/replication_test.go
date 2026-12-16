@@ -398,9 +398,6 @@ func newReplicationStack(t *testing.T) *replicationStack {
 		}
 	}
 
-	s.waitRead(s.b, &pb.GetRequest{Key: "readiness"}, func(r *pb.GetResponse) bool {
-		return r.Status == pb.GetStatus_GET_STATUS_MISS
-	})
 	for _, gateway := range []struct {
 		name string
 		out  *[]pb.CacheGatewayClient
@@ -416,7 +413,34 @@ func newReplicationStack(t *testing.T) *replicationStack {
 		t.Cleanup(func() { _ = conn.Close() })
 		*gateway.out = []pb.CacheGatewayClient{pb.NewCacheGatewayClient(conn)}
 	}
+	s.waitForReplication()
 	return s
+}
+
+func (s *replicationStack) waitForReplication() {
+	s.t.Helper()
+	const key = "replication-readiness"
+	rev := s.put(key, []byte("ready"))
+	read := &pb.GetRequest{Key: key, Rev: rev, Hints: &pb.RoutingHints{LocalOnly: true}}
+	// A read on the master refreshes the probe's TTL while the sender is
+	// still discovering the replicas. Each gateway must serve the probe locally.
+	s.waitRead(s.a, read, func(master *pb.GetResponse) bool {
+		if master.GetStatus() != pb.GetStatus_GET_STATUS_HIT || master.GetRev() != rev {
+			return false
+		}
+		for _, gateway := range []pb.CacheGatewayClient{s.bGateway[0], s.c[0]} {
+			ctx, cancel := context.WithTimeout(s.ctx, time.Second)
+			got, err := gateway.Get(ctx, read)
+			cancel()
+			if err != nil || got.GetStatus() != pb.GetStatus_GET_STATUS_HIT || got.GetRev() != rev {
+				return false
+			}
+		}
+		return true
+	})
+	s.delete(key)
+	s.waitMissing(s.bGateway, key)
+	s.waitMissing(s.c, key)
 }
 
 func (s *replicationStack) containerID(service string) string {
@@ -468,7 +492,7 @@ func (s *replicationStack) delete(key string) {
 
 func (s *replicationStack) waitVersion(clients []pb.CacheGatewayClient, key string, rev uint64, data []byte, latest uint64) {
 	s.t.Helper()
-	s.waitRead(clients, &pb.GetRequest{Key: key, Rev: rev}, func(r *pb.GetResponse) bool {
+	s.waitRead(clients, &pb.GetRequest{Key: key, Rev: rev, Hints: &pb.RoutingHints{LocalOnly: true}}, func(r *pb.GetResponse) bool {
 		return r.Status == pb.GetStatus_GET_STATUS_HIT && r.Rev == rev &&
 			r.LatestRev == latest && bytes.Equal(r.Data, data)
 	})
@@ -476,7 +500,7 @@ func (s *replicationStack) waitVersion(clients []pb.CacheGatewayClient, key stri
 
 func (s *replicationStack) waitMissing(clients []pb.CacheGatewayClient, key string) {
 	s.t.Helper()
-	s.waitRead(clients, &pb.GetRequest{Key: key}, func(r *pb.GetResponse) bool {
+	s.waitRead(clients, &pb.GetRequest{Key: key, Hints: &pb.RoutingHints{LocalOnly: true}}, func(r *pb.GetResponse) bool {
 		return r.Status == pb.GetStatus_GET_STATUS_MISS
 	})
 }
