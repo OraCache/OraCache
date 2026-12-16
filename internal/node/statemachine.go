@@ -90,7 +90,13 @@ func (m *StateMachine) Put(_ context.Context, r *pb.PutRequest, _ ...grpc.CallOp
 	if err := m.replication.CanWrite(); err != nil {
 		return nil, err
 	}
-	res, err := m.s.Put(r.Key, r.Data, r.ExpectedRev)
+	var admit func([]string, []uint64, uint64) error
+	if len(m.outboxPending) != 0 {
+		admit = func(evicted []string, trimmed []uint64, rev uint64) error {
+			return m.replication.EnqueuePut(r.Key, rev, r.Data, evicted, trimmed)
+		}
+	}
+	res, err := m.s.PutWithAdmission(r.Key, r.Data, r.ExpectedRev, admit)
 	if err != nil {
 		if errors.Is(err, store.ErrRevisionsExhausted) {
 			return nil, status.Error(codes.ResourceExhausted, err.Error())
@@ -99,7 +105,6 @@ func (m *StateMachine) Put(_ context.Context, r *pb.PutRequest, _ ...grpc.CallOp
 	}
 	switch res.Status {
 	case store.PutOK:
-		m.replication.Enqueue(r.Key, rpb.Mutation_MUTATION_PUT, res.Rev, r.Data)
 		m.updateOutboxMetrics()
 		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_OK, Rev: res.Rev}, nil
 	case store.PutConflict:

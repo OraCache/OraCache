@@ -12,8 +12,7 @@ func (s *Store) PutReplicated(key string, version Version) error {
 	if version.Rev <= s.seq {
 		return fmt.Errorf("store: replicated revision %d must follow %d", version.Rev, s.seq)
 	}
-	s.putVersion(key, version)
-	return nil
+	return s.putVersion(key, version, nil)
 }
 
 func (s *Store) Versions(key string) []Version {

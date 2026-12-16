@@ -2,8 +2,10 @@ package store
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"testing"
 )
@@ -281,6 +283,46 @@ func TestSingleKeyKeepsNewestVersionsThatFit(t *testing.T) {
 	}
 	if r := s.Get("k", 0); r.Status != GetHit || r.Version.Rev != 3 {
 		t.Fatalf("newest version must stay: %+v", r)
+	}
+	checkInvariants(t, s)
+}
+
+func TestPutAdmissionPreservesStateOnRejection(t *testing.T) {
+	s := twoKeyStore(t)
+	data := bytes.Repeat([]byte("x"), 100)
+	put(t, s, "a", string(data), nil)
+	put(t, s, "b", string(data), nil)
+	before, err := s.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := errors.New("outbox cannot hold the eviction and write")
+	calls := 0
+	admit := func(evicted []string, trimmed []uint64, rev uint64) error {
+		calls++
+		if !slices.Equal(evicted, []string{"b"}) || len(trimmed) != 0 || rev != 3 {
+			t.Fatalf("evicted = %v, trimmed = %v, rev = %d", evicted, trimmed, rev)
+		}
+		return refused
+	}
+	if _, err := s.PutWithAdmission("a", data, nil, admit); !errors.Is(err, refused) {
+		t.Fatalf("admission error = %v", err)
+	}
+	after, err := s.Checkpoint()
+	if err != nil || !bytes.Equal(before, after) || calls != 1 {
+		t.Fatalf("rejected write changed values, rev or LRU: calls=%d, err=%v", calls, err)
+	}
+	result, err := s.PutWithAdmission("a", data, nil, func(evicted []string, trimmed []uint64, rev uint64) error {
+		if !slices.Equal(evicted, []string{"b"}) || len(trimmed) != 0 || rev != 3 {
+			t.Fatalf("retry planned different changes: evicted = %v, trimmed = %v, rev = %d", evicted, trimmed, rev)
+		}
+		return nil
+	})
+	if err != nil || result.Status != PutOK || result.Rev != 3 || s.Peek("b", 0).Status != GetMiss {
+		t.Fatal(result, err)
+	}
+	if s.Peek("a", 1).Status != GetHit || s.Peek("a", 3).Status != GetHit {
+		t.Fatal("admitted update lost retained versions")
 	}
 	checkInvariants(t, s)
 }

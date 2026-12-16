@@ -17,8 +17,12 @@ import (
 )
 
 func replicationMachine(t *testing.T, source bool, limit int) *StateMachine {
+	return replicationMachineWithStore(t, source, limit, store.Config{})
+}
+
+func replicationMachineWithStore(t *testing.T, source bool, limit int, storeConfig store.Config) *StateMachine {
 	t.Helper()
-	s, err := store.New(store.Config{})
+	s, err := store.New(storeConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,10 +132,17 @@ func TestReplicatedMutationsReproduceEviction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"first", "second"} {
+	for _, event := range []struct {
+		key      string
+		mutation rpb.Mutation
+	}{
+		{"first", rpb.Mutation_MUTATION_PUT},
+		{"first", rpb.Mutation_MUTATION_DELETE},
+		{"second", rpb.Mutation_MUTATION_PUT},
+	} {
 		pending, err := m.ReadOutbox(&rpb.ReadOutboxRequest{TargetRegion: "b"})
-		if err != nil || pending.GetEntry().GetKey() != key || pending.GetEntry().GetMutation() != rpb.Mutation_MUTATION_PUT {
-			t.Fatal("expected original Put", pending, err)
+		if err != nil || pending.GetEntry().GetKey() != event.key || pending.GetEntry().GetMutation() != event.mutation {
+			t.Fatal("unexpected replication entry", pending, err)
 		}
 		req := incoming(pending.Entry.Id)
 		req.Entry = pending.Entry

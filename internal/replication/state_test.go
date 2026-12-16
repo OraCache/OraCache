@@ -398,3 +398,36 @@ func TestStateApplyAdvancesOnlyAfterSuccessfulCallback(t *testing.T) {
 		t.Fatal("gap reached callback", err, calls)
 	}
 }
+
+func TestEnqueuePutIsAtomicOnAdmissionFailure(t *testing.T) {
+	for _, tt := range []struct {
+		name           string
+		evicted        []string
+		nearExhaustion bool
+		code           codes.Code
+	}{
+		{name: "invalid key", evicted: []string{"a", ""}, code: codes.InvalidArgument},
+		{name: "sequence", evicted: []string{"a"}, nearExhaustion: true, code: codes.ResourceExhausted},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, err := NewState(StateOptions{Region: "a", GroupID: "a/0/1", Config: Config{TargetRegions: []string{"b"}, OutboxLimit: 3}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.nearExhaustion {
+				s.data.NextID, s.data.AckedIDs["b"] = math.MaxUint64-1, math.MaxUint64-1
+			}
+			before, err := s.Checkpoint()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.EnqueuePut("new", 1, nil, tt.evicted, nil); status.Code(err) != tt.code {
+				t.Fatalf("EnqueuePut returned %v, want %v", err, tt.code)
+			}
+			after, err := s.Checkpoint()
+			if err != nil || string(before) != string(after) {
+				t.Fatal("failed enqueue changed outbox or sequence", err)
+			}
+		})
+	}
+}

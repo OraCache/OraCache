@@ -159,6 +159,15 @@ func (s *Store) lookup(key string, rev uint64, touch bool) GetResult {
 }
 
 func (s *Store) Put(key string, data []byte, expectedRev *uint64) (PutResult, error) {
+	return s.PutWithAdmission(key, data, expectedRev, nil)
+}
+
+// PutWithAdmission plans the write and its evictions before changing any state.
+// After validation, admit receives evicted keys in LRU order, the written
+// key's trimmed revisions, and the assigned revision. An error leaves values,
+// revisions and LRU order unchanged. The callback runs under the store lock
+// and must not call back into Store.
+func (s *Store) PutWithAdmission(key string, data []byte, expectedRev *uint64, admit func(evicted []string, trimmed []uint64, rev uint64) error) (PutResult, error) {
 	if len(data) > s.cfg.MaxValueBytes {
 		return PutResult{Status: PutTooLarge}, nil
 	}
@@ -178,28 +187,71 @@ func (s *Store) Put(key string, data []byte, expectedRev *uint64) (PutResult, er
 		return PutResult{}, ErrRevisionsExhausted
 	}
 	rev := s.seq + 1
-	s.putVersion(key, Version{Rev: rev, Data: data})
+	if err := s.putVersion(key, Version{Rev: rev, Data: data}, admit); err != nil {
+		return PutResult{}, err
+	}
 	return PutResult{Status: PutOK, Rev: rev}, nil
 }
 
-// putVersion applies an assigned revision while the caller holds s.mu.
-func (s *Store) putVersion(key string, version Version) {
+// putVersion plans and applies an assigned revision while the caller holds s.mu.
+func (s *Store) putVersion(key string, version Version, admit func([]string, []uint64, uint64) error) error {
+	old := s.entries[key]
+	next := &entry{key: key}
+	used := s.used
+	if old != nil {
+		next.versions = make([]Version, len(old.versions), len(old.versions)+1)
+		copy(next.versions, old.versions)
+		used -= old.size
+	}
+	next.versions = append(next.versions, version)
+	first := max(0, len(next.versions)-s.cfg.MaxVersions)
+	used += int64(keyOverhead + len(key))
+	for _, v := range next.versions[first:] {
+		used += int64(versionOverhead + len(v.Data))
+	}
+
+	var victims []*entry
+	for el := s.lru.Back(); used > s.cfg.MaxBytes && el != nil; el = el.Prev() {
+		victim := el.Value.(*entry)
+		if victim == old {
+			continue
+		}
+		victims = append(victims, victim)
+		used -= victim.size
+	}
+	for used > s.cfg.MaxBytes && first < len(next.versions)-1 {
+		used -= int64(versionOverhead + len(next.versions[first].Data))
+		first++
+	}
+	if admit != nil {
+		evicted := make([]string, len(victims))
+		for i, victim := range victims {
+			evicted[i] = victim.key
+		}
+		trimmed := make([]uint64, first)
+		for i, v := range next.versions[:first] {
+			trimmed[i] = v.Rev
+		}
+		if err := admit(evicted, trimmed, version.Rev); err != nil {
+			return err
+		}
+	}
+
+	if first > 0 {
+		next.versions = append([]Version(nil), next.versions[first:]...)
+	}
+	next.versions[len(next.versions)-1].Data = clone(version.Data)
+	for _, victim := range victims {
+		s.remove(victim)
+	}
+	if old != nil {
+		s.remove(old)
+	}
+	next.elem = s.lru.PushFront(next)
+	s.entries[key] = next
+	s.resize(next)
 	s.seq = version.Rev
-	e := s.entries[key]
-	if e == nil {
-		e = &entry{key: key}
-		e.elem = s.lru.PushFront(e)
-		s.entries[key] = e
-	} else {
-		s.lru.MoveToFront(e.elem)
-	}
-	version.Data = clone(version.Data)
-	e.versions = append(e.versions, version)
-	if extra := len(e.versions) - s.cfg.MaxVersions; extra > 0 {
-		e.versions = append([]Version(nil), e.versions[extra:]...)
-	}
-	s.resize(e)
-	s.evict(e)
+	return nil
 }
 
 func (s *Store) Delete(key string, rev uint64) bool {

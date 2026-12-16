@@ -147,11 +147,15 @@ func (s *State) Pending(target string) uint64 {
 }
 
 func (s *State) CanWrite() error {
+	return s.canWrite(1)
+}
+
+func (s *State) canWrite(count uint64) error {
 	cfg := s.data.Identity.Config
 	if cfg.SourceRegion != "" {
 		return status.Error(codes.FailedPrecondition, "replica region rejects client writes")
 	}
-	if len(cfg.TargetRegions) != 0 && s.data.NextID == math.MaxUint64 {
+	if len(cfg.TargetRegions) != 0 && count > math.MaxUint64-s.data.NextID {
 		return status.Error(codes.ResourceExhausted, "replication sequence exhausted")
 	}
 	return nil
@@ -163,6 +167,34 @@ func (s *State) Enqueue(key string, mutation pb.Mutation, rev uint64, data []byt
 	if len(s.data.AckedIDs) == 0 {
 		return
 	}
+	s.appendMutation(key, mutation, rev, data)
+	s.finishEnqueue(data)
+}
+
+// EnqueuePut checks the whole change before appending it. Deletes precede the
+// put so targets with more memory or versions also drop the source's victims.
+func (s *State) EnqueuePut(key string, rev uint64, data []byte, evicted []string, trimmed []uint64) error {
+	if err := s.canWrite(uint64(len(evicted)) + uint64(len(trimmed)) + 1); err != nil {
+		return err
+	}
+	if len(s.data.AckedIDs) == 0 {
+		return nil
+	}
+	if key == "" || slices.Contains(evicted, "") {
+		return status.Error(codes.InvalidArgument, "replication key is required")
+	}
+	for _, victim := range evicted {
+		s.appendMutation(victim, pb.Mutation_MUTATION_DELETE, 0, nil)
+	}
+	for _, oldRev := range trimmed {
+		s.appendMutation(key, pb.Mutation_MUTATION_DELETE, oldRev, nil)
+	}
+	s.appendMutation(key, pb.Mutation_MUTATION_PUT, rev, data)
+	s.finishEnqueue(data)
+	return nil
+}
+
+func (s *State) appendMutation(key string, mutation pb.Mutation, rev uint64, data []byte) {
 	s.data.NextID++
 	item := outboxItem{ID: s.data.NextID, Key: key, Mutation: mutation, Rev: rev, Data: data}
 	if n := len(s.data.Outbox); n > 0 {
@@ -170,6 +202,9 @@ func (s *State) Enqueue(key string, mutation pb.Mutation, rev uint64, data []byt
 	}
 	item.endOffset += item.encodedSize() + 1
 	s.data.Outbox = append(s.data.Outbox, item)
+}
+
+func (s *State) finishEnqueue(data []byte) {
 	s.updateLag()
 	s.pruneOutbox()
 	if n := len(s.data.Outbox); n > 0 {
