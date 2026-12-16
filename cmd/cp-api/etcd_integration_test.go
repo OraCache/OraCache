@@ -552,7 +552,11 @@ func openTestStore(t *testing.T, options storeOptions) (statestore.Store, uint64
 func startTestCP(t *testing.T, store statestore.Store) (controlplanev1.ControlPlaneAPIClient, *cpapi.Server, func()) {
 	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	server, api := newServer(store, logger, cpapi.WithNodeTTL(integrationNodeTTL))
+	server, api, err := newServer(store, logger, cpapi.WithNodeTTL(integrationNodeTTL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(api.Close)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

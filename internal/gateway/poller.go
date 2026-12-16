@@ -7,10 +7,10 @@ import (
 	"log/slog"
 	"time"
 
+	controlplanev1 "github.com/OraCache/oracache/gen/controlplane/v1"
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/internal/cpconfig"
 	"google.golang.org/grpc"
-
-	controlplanev1 "github.com/OraCache/oracache/gen/controlplane/v1"
 )
 
 // DefaultPollInterval — максимальный возраст routing map Gateway до следующего
@@ -30,6 +30,7 @@ type ConfigClient interface {
 // Неудачный refresh не очищает routing map и не останавливает Gateway:
 // запросы Data Plane продолжают работать по предыдущему snapshot.
 type Poller struct {
+	Admin      spb.ShardAdminClient
 	Client     ConfigClient
 	Router     *Router
 	NodeID     string
@@ -120,7 +121,7 @@ func (p *Poller) Refresh(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("oracache/gateway: invalid config: %w", err)
 	}
-	if err := p.Router.ApplyView(cfg); err != nil {
+	if err := p.Router.applyView(cfg, resp.Topology); err != nil {
 		return fmt.Errorf("oracache/gateway: apply live view: %w", err)
 	}
 	if resp.GetRevision() == known {

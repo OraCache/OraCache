@@ -15,6 +15,7 @@ package controlplane.v1;
 option go_package = "github.com/OraCache/oracache/gen/controlplane/v1;controlplanev1";
 
 import "google/protobuf/timestamp.proto";
+import "sharding/v1/sharding.proto";
 
 service ControlPlaneAPI {
   // ReportHeartbeat отправляет встроенный CP Agent ноды Storage Node.
@@ -123,6 +124,8 @@ message GetConfigResponse {
   // CP: пока собираются первые heartbeat, сервер может вернуть только
   // revision. В этом случае Gateway сохраняет последнюю карту.
   ClusterConfig config = 2;
+  // Independent of the bootstrap revision, including during online moves.
+  sharding.v1.Topology topology = 3;
 }
 
 message ClusterConfig {

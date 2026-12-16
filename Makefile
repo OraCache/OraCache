@@ -80,7 +80,7 @@ generate: $(PROTOC_ARCHIVE)
 	PATH="$(CURDIR)/.tools/bin:$$PATH" .tools/protoc/bin/protoc -I proto -I .tools/protoc/include \
 		--go_out=. --go_opt=module=github.com/OraCache/oracache \
 		--go-grpc_out=. --go-grpc_opt=module=github.com/OraCache/oracache \
-		proto/cache/gateway.proto proto/cache/membership.proto proto/controlplane/v1/controlplane.proto proto/replication/v1/replication.proto proto/shardraft/v1/command.proto
+		proto/cache/gateway.proto proto/cache/membership.proto proto/controlplane/v1/controlplane.proto proto/replication/v1/replication.proto proto/shardraft/v1/command.proto proto/sharding/v1/sharding.proto
 
 .PHONY: test-chaos
 test-chaos:

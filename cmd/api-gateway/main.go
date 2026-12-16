@@ -22,15 +22,15 @@ import (
 	"syscall"
 	"time"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
-
 	controlplanev1 "github.com/OraCache/oracache/gen/controlplane/v1"
 	gatewayv1 "github.com/OraCache/oracache/gen/gateway/v1"
 	membershipv1 "github.com/OraCache/oracache/gen/membership/v1"
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/internal/cpmetrics"
 	"github.com/OraCache/oracache/internal/gateway"
 	"github.com/OraCache/oracache/internal/warmup"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 const defaultStatusListen = "127.0.0.1:9466"
@@ -83,6 +83,7 @@ func main() {
 	defer conn.Close()
 
 	poller := gateway.NewPoller(controlplanev1.NewControlPlaneAPIClient(conn), router, *nodeID)
+	poller.Admin = spb.NewShardAdminClient(conn)
 	metrics := cpmetrics.NewRegistry()
 	metrics.RegisterProcessCollectors()
 	poller.Metrics = gateway.NewMetrics(metrics.Prometheus())
@@ -148,9 +149,12 @@ func main() {
 }
 
 func serveGateway(listener net.Listener, poller *gateway.Poller, metrics *cpmetrics.Metrics, logger *slog.Logger) (<-chan error, func()) {
-	forwarder := &gateway.Forwarder{Router: poller.Router, Logger: logger, OnNotLeader: poller.RequestRefresh, Metrics: poller.Metrics}
+	forwarder := &gateway.Forwarder{Router: poller.Router, Logger: logger, OnNotLeader: poller.RequestRefresh, OnRouteChange: poller.RequestRefresh, Metrics: poller.Metrics}
 	server := grpc.NewServer(grpc.MaxRecvMsgSize(16<<20), grpc.UnaryInterceptor(cpmetrics.CacheRPCInterceptor(metrics.Prometheus())))
 	gatewayv1.RegisterCacheGatewayServer(server, forwarder)
+	if poller.Admin != nil {
+		spb.RegisterShardAdminServer(server, &gateway.ShardAdmin{Client: poller.Admin})
+	}
 	membershipv1.RegisterMembershipAdminServer(server, &gateway.MembershipForwarder{Router: poller.Router})
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()

@@ -3,6 +3,8 @@ syntax = "proto3";
 package replication.v1;
 option go_package = "github.com/OraCache/oracache/gen/replication/v1;replicationv1";
 
+import "sharding/v1/sharding.proto";
+
 // Internal, trusted-network API. A response means destination Raft commit+apply.
 service ReplicationService {
   rpc Replicate(ReplicateRequest) returns (ReplicateResponse);
@@ -38,6 +40,9 @@ message ReplicateRequest {
   string stream_id = 4;
   Entry entry = 5;
   uint64 generation = 6;
+  // The bucket stream follows the key across group changes in either region.
+  sharding.v1.EventBatch batch = 7;
+  sharding.v1.Route destination = 8;
 }
 
 message ReplicateResponse {

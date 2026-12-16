@@ -19,17 +19,20 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	controlplanev1 "github.com/OraCache/oracache/gen/controlplane/v1"
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	membershipv1 "github.com/OraCache/oracache/gen/membership/v1"
 	replicationv1 "github.com/OraCache/oracache/gen/replication/v1"
+	bpb "github.com/OraCache/oracache/gen/sharding/v1"
 	spb "github.com/OraCache/oracache/gen/shardraft/v1"
 	"github.com/OraCache/oracache/internal/cpagent"
 	"github.com/OraCache/oracache/internal/cpconfig"
 	"github.com/OraCache/oracache/internal/cpmetrics"
 	"github.com/OraCache/oracache/internal/replication"
+	"github.com/OraCache/oracache/internal/sharding"
 	"github.com/OraCache/oracache/internal/store"
 	"github.com/OraCache/oracache/internal/ttl"
 	"github.com/OraCache/oracache/internal/warmup"
@@ -69,6 +72,7 @@ type Config struct {
 
 	// CPAddr enables the CP agent. Empty disables heartbeats.
 	CPAddr             string
+	BucketRouting      bool // CP has published a bucket map for the prepared groups.
 	HeartbeatInterval  time.Duration
 	ConfigPullInterval time.Duration
 
@@ -96,20 +100,24 @@ type Config struct {
 
 // Node is one storage-node module. Create with New, run with Run.
 type Node struct {
-	cfg                     Config
-	log                     *slog.Logger
-	store                   *store.Store
-	machine                 *StateMachine
-	inst                    *shardraft.Instance
-	grpcLis                 net.Listener
-	raftLis                 net.Listener
-	httpSrv                 *http.Server
-	grpcSrv                 *grpc.Server
-	agent                   *cpagent.Agent
-	cpConn                  *grpc.ClientConn
-	httpCli                 *http.Client
-	once                    sync.Once
-	senders                 []*replication.Sender
+	cfg     Config
+	log     *slog.Logger
+	store   *store.Store
+	machine *StateMachine
+	inst    *shardraft.Instance
+	grpcLis net.Listener
+	raftLis net.Listener
+	httpSrv *http.Server
+	grpcSrv *grpc.Server
+	agent   *cpagent.Agent
+	cpConn  *grpc.ClientConn
+	httpCli *http.Client
+	once    sync.Once
+	senders []interface {
+		Run(context.Context)
+		Close()
+	}
+	bucketPending           atomic.Int64
 	ttlBatcher              *ttl.Batcher
 	ttlExpirer              *ttl.Expirer
 	reads                   *ttl.Buffer
@@ -167,12 +175,15 @@ func New(cfg Config) (*Node, error) {
 	cfg.Replication = replState.Config()
 	rc := &cfg.Replication
 
+	if cfg.BucketRouting && (bootstrap || cfg.Idempotency.Enabled || cfg.TTL != 0 || len(rc.TargetRegions) > 1) {
+		return nil, errors.New("node: bucket routing requires at most one target and does not support bootstrap, TTL or idempotency_v1")
+	}
 	if cfg.TTL < 0 {
 		return nil, errors.New("node: TTL must be nonnegative")
 	}
 	if rc.SourceRegion != "" {
 		cfg.TTL = 0
-	} else if cfg.TTL == 0 {
+	} else if cfg.TTL == 0 && !cfg.BucketRouting {
 		cfg.TTL = DefaultTTL
 	}
 
@@ -229,7 +240,11 @@ func New(cfg Config) (*Node, error) {
 	}
 	n.machine = sm
 	n.reads = sm.reads
-	registerOutboxMetrics(metrics.Prometheus(), cfg, sm)
+	var machine shardraft.StateMachine = sm
+	if cfg.BucketRouting {
+		machine = sharding.NewMachine(n.store, n.identity(), rc.OutboxLimit, &n.bucketPending)
+	}
+	registerOutboxMetrics(metrics.Prometheus(), cfg, n)
 	n.inst, err = shardraft.NewInstance(shardraft.Config{
 		RegionID: cfg.Region, ShardID: cfg.ShardID, GroupID: cfg.GroupID,
 		PeerID: cfg.PeerID, Peers: raftPeers, Join: cfg.Join, ReadMode: cfg.ReadMode,
@@ -241,7 +256,7 @@ func New(cfg Config) (*Node, error) {
 		Observer:            raftMetrics,
 		Logger:              &raft.DefaultLogger{Logger: log.New(io.Discard, "", 0)},
 		TTL:                 cfg.TTL,
-	}, sm, transport)
+	}, machine, transport)
 	if err != nil {
 		return nil, err
 	}
@@ -323,13 +338,26 @@ func New(cfg Config) (*Node, error) {
 	n.grpcSrv = grpc.NewServer(grpc.MaxRecvMsgSize(16<<20), grpc.ChainUnaryInterceptor(
 		cpmetrics.CacheRPCInterceptor(metrics.Prometheus()), n.requireCacheRoute, n.identifyProtectedResult,
 	))
-	pb.RegisterCacheGatewayServer(n.grpcSrv, shardraft.GatewayServer(n.inst))
+	gateway := shardraft.GatewayServer(n.inst)
+	if cfg.BucketRouting {
+		bpb.RegisterBucketTransferServer(n.grpcSrv, &transferServer{n: n})
+		gateway = &cacheServer{CacheGatewayServer: gateway, n: n}
+	}
+	pb.RegisterCacheGatewayServer(n.grpcSrv, gateway)
 	membershipv1.RegisterMembershipAdminServer(n.grpcSrv, &membershipServer{n: n})
 	spb.RegisterReadBatchServiceServer(n.grpcSrv, ttlReceiver)
 	if rc.SourceRegion != "" {
-		replicationv1.RegisterReplicationServiceServer(n.grpcSrv, &replication.Receiver{Destination: n.inst})
+		var receiver replicationv1.ReplicationServiceServer = &replication.Receiver{Destination: n.inst}
+		if cfg.BucketRouting {
+			receiver = &bucketReceiver{Node: n}
+		}
+		replicationv1.RegisterReplicationServiceServer(n.grpcSrv, receiver)
 	}
 	for _, target := range rc.TargetRegions {
+		if cfg.BucketRouting {
+			n.senders = append(n.senders, replication.NewBucketSender(&bucketSource{Node: n}, n.log))
+			continue
+		}
 		sender, err := replication.NewSender(
 			replicationSource{Instance: n.inst, machine: sm},
 			cfg.Region,
@@ -521,11 +549,12 @@ func (n *Node) shutdown() {
 	})
 }
 
-// replicationAddresses uses the existing CP agent's last-known-good GetConfig
-// snapshot. STORAGE_NODE views contain placement, not fresh leader observations:
-// try the configured leader first, then the remaining replicas of this shard.
-// This tolerates elections without changing the config revision or CP API.
+// Use the last known placement from the Control Plane.
 func (n *Node) replicationAddresses(target string) []string {
+	return n.replicationTargets(target, n.cfg.ShardID)
+}
+
+func (n *Node) replicationTargets(target string, shard uint32) []string {
 	c := n.agent.Config()
 	if c == nil || c.MasterRegion() != n.cfg.Region {
 		return nil
@@ -534,7 +563,7 @@ func (n *Node) replicationAddresses(target string) []string {
 	if !ok || r.Role != cpconfig.RegionRoleSlave {
 		return nil
 	}
-	a, ok := c.Assignment(target, n.cfg.ShardID)
+	a, ok := c.Assignment(target, shard)
 	if !ok {
 		return nil
 	}

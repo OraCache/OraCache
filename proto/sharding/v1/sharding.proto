@@ -1,0 +1,201 @@
+syntax = "proto3";
+
+package sharding.v1;
+option go_package = "github.com/OraCache/oracache/gen/sharding/v1;shardingv1";
+
+import "cache/gateway.proto";
+
+// Public administration of a preconfigured multi-region cluster.
+service ShardAdmin {
+  rpc AddShard(AddShardRequest) returns (Operation);
+  rpc GetOperation(GetOperationRequest) returns (Operation);
+  rpc GetConfig(GetConfigRequest) returns (Topology);
+}
+
+// Internal CP to storage RPCs. Never register this service on a Gateway.
+service BucketTransfer {
+  rpc Inspect(GetConfigRequest) returns (Group);
+  rpc Apply(Control) returns (Result);
+  rpc Export(Transfer) returns (Result);
+}
+
+message Group {
+  string group_id = 1;
+  string region = 2;
+  string shard_id = 3;
+  string master_region = 4;
+  string target_region = 5;
+  string source_group_id = 6;
+}
+
+message AddShardRequest {
+  string shard_id = 1;
+  map<string, string> raft_group_ids_by_region = 2;
+}
+
+message GetOperationRequest { string operation_id = 1; }
+message GetConfigRequest {}
+
+message Operation {
+  string id = 1;
+  string shard_id = 2;
+  string status = 3;
+  map<string, RegionProgress> regions = 4;
+}
+
+message RegionProgress {
+  string phase = 1;
+  uint32 completed = 2;
+  uint32 total = 3;
+  uint32 bucket = 4;
+  uint32 retries = 5;
+  string reason = 6;
+}
+
+message Route {
+  string shard_id = 1;
+  string group_id = 2;
+  uint64 epoch = 3;
+}
+
+message RegionMap { repeated Route buckets = 1; }
+
+message Topology {
+  uint64 revision = 1;
+  string master_region = 2;
+  repeated string target = 3;
+  map<string, RegionMap> current = 4;
+}
+
+// Internal Raft API. A query always passes a ReadIndex barrier.
+message Query {
+  Route route = 1;
+  oneof request {
+    gateway.v1.GetRequest get = 2;
+    Pending pending = 3;
+    Transfer export = 4;
+  }
+}
+
+message Pending {
+  string region = 1;
+  uint32 start_bucket = 2;
+}
+
+message Command {
+  Route route = 1;
+  oneof request {
+    gateway.v1.PutRequest put = 2;
+    gateway.v1.DeleteRequest delete = 3;
+    EventBatch replicate = 4;
+    Ack ack = 5;
+    Control control = 6;
+  }
+}
+
+message Result {
+  gateway.v1.GetResponse get = 1;
+  gateway.v1.PutResponse put = 2;
+  gateway.v1.DeleteResponse delete = 3;
+  EventBatch pending = 4;
+  Journal journal = 5;
+  uint64 position = 6;
+  Route source = 7;
+}
+
+// Immutable successful mutations. The stream follows the bucket across moves.
+message Event {
+  string stream_id = 1;
+  uint64 sequence = 2;
+  string key = 3;
+  uint64 rev = 4;
+  bytes data = 5;
+  bool delete = 6;
+  // Number of versions retained by the source after a Put.
+  uint32 retained = 7;
+}
+
+message Ack {
+  string region = 1;
+  uint32 bucket = 2;
+  // Inclusive end. For a single event the start can be omitted.
+  uint64 sequence = 3;
+  uint64 first_sequence = 4;
+}
+
+message Transfer {
+  uint64 id = 1;
+  uint32 bucket = 2;
+  Route from = 3;
+  Route to = 4;
+}
+
+message Control {
+  enum Step {
+    UNSPECIFIED = 0;
+    BEGIN = 1;
+    IMPORT = 2;
+    TRIM = 3;
+    SEAL = 4;
+    ACTIVATE = 5;
+    CLEANUP = 6;
+    RESUME = 7;
+    DISCARD = 8;
+  }
+  Step step = 1;
+  Transfer transfer = 2;
+  Journal journal = 3;
+  uint64 position = 4;
+}
+
+message Stream {
+  uint64 sequence = 1;
+  map<string, uint64> acknowledged = 2;
+  repeated Event pending = 3;
+}
+
+message Image {
+  bytes store = 1;
+  Stream stream = 2;
+}
+
+message Change {
+  oneof effect {
+    EventBatch batch = 1;
+    Ack ack = 2;
+  }
+}
+
+// Position is the number of changes before this batch, independent of WAN sequence.
+message Journal {
+  Image snapshot = 1;
+  uint64 position = 2;
+  repeated Change changes = 3;
+  bool sealed = 4;
+}
+
+message BucketState {
+  uint64 epoch = 1;
+  Image image = 2;
+  uint64 last_transfer = 3;
+  Control.Step last_step = 4;
+}
+
+message Checkpoint {
+  string group_id = 1;
+  string region = 2;
+  string master_region = 3;
+  repeated string regions = 4;
+  uint64 revision = 5;
+  map<uint32, BucketState> buckets = 6;
+  Transfer transfer = 7;
+  Journal export = 8;
+  Image staging = 9;
+  uint64 applied = 10;
+  bool ready = 11;
+}
+
+// Contiguous effects from one bucket, applied atomically against the Store budget.
+message EventBatch {
+  repeated Event events = 1;
+}

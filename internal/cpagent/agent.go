@@ -13,12 +13,13 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
-	"google.golang.org/protobuf/types/known/timestamppb"
-
 	controlplanev1 "github.com/OraCache/oracache/gen/controlplane/v1"
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/internal/cpconfig"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
@@ -94,6 +95,7 @@ type Options struct {
 
 // Agent — встроенный CP Agent. Его нельзя копировать после первого использования.
 type Agent struct {
+	topology atomic.Pointer[spb.Topology]
 	nodeID   string
 	region   string
 	instance string
@@ -327,6 +329,16 @@ func (a *Agent) pullConfig(ctx context.Context) error {
 	if resp.GetRevision() < known {
 		return fmt.Errorf("get config: revision went backwards from %d to %d", known, resp.GetRevision())
 	}
+	top := resp.GetTopology()
+	if resp.GetRevision() == known && resp.GetConfig() == nil {
+		if top != nil && top.Revision > a.topology.Load().GetRevision() {
+			if err := a.Config().ValidateTopology(top); err != nil {
+				return err
+			}
+			a.topology.Store(top)
+		}
+		return nil
+	}
 	if resp.GetConfig() == nil {
 		if resp.GetRevision() == known {
 			return nil
@@ -341,8 +353,14 @@ func (a *Agent) pullConfig(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("get config: invalid config: %w", err)
 	}
+	if err := next.ValidateTopology(top); err != nil {
+		return err
+	}
 	if err := a.holder.ApplyView(next); err != nil {
 		return fmt.Errorf("get config: apply config: %w", err)
+	}
+	if top != nil {
+		a.topology.Store(top)
 	}
 	a.log.Info("cp config applied",
 		"node_id", a.nodeID,
@@ -351,6 +369,10 @@ func (a *Agent) pullConfig(ctx context.Context) error {
 	)
 	return nil
 }
+
+// Topology is the immutable bucket map from the last successful config pull.
+func (a *Agent) Topology() *spb.Topology { return a.topology.Load() }
+func (a *Agent) Refresh()                { a.triggerPull() }
 
 func (a *Agent) triggerPull() {
 	select {

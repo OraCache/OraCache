@@ -89,8 +89,8 @@ func (m *raftMetrics) ObserveDuration(stage shardraft.TimingStage, duration time
 
 func (m *raftMetrics) RecordSendError() { m.sendErrors.Inc() }
 
-func registerOutboxMetrics(reg prometheus.Registerer, cfg Config, sm *StateMachine) {
-	for target, pending := range sm.outboxPending {
+func registerOutboxMetrics(reg prometheus.Registerer, cfg Config, n *Node) {
+	for target, pending := range n.machine.outboxPending {
 		labels := prometheus.Labels{
 			"node_id": cfg.NodeID, "region": cfg.Region, "partition": strconv.FormatUint(uint64(cfg.ShardID), 10),
 			"target_region": target,
@@ -98,7 +98,12 @@ func registerOutboxMetrics(reg prometheus.Registerer, cfg Config, sm *StateMachi
 		reg.MustRegister(
 			prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 				Name: "oracache_replication_outbox_pending", Help: "Pending replication entries on this source replica.", ConstLabels: labels,
-			}, func() float64 { return float64(pending.Load()) }),
+			}, func() float64 {
+				if cfg.BucketRouting {
+					return float64(n.bucketPending.Load())
+				}
+				return float64(pending.Load())
+			}),
 			prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 				Name: "oracache_replication_outbox_limit", Help: "Maximum pending replication entries on this source replica.", ConstLabels: labels,
 			}, func() float64 { return float64(cfg.Replication.OutboxLimit) }),

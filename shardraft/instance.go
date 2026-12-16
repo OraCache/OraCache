@@ -413,7 +413,7 @@ func (n *Instance) accept(r request) {
 		return
 	}
 	localRead := r.op == opGet || r.op == opBatchGet
-	read := localRead || r.op == opReadOutbox || r.op == opProbeSnapshot
+	read := localRead || r.op == opReadOutbox || r.op == opProbeSnapshot || r.op == opBucketQuery
 	if localRead && n.cfg.ReadMode == Local {
 		if s.Lead == 0 || n.applied < s.Commit {
 			r.reply <- result{err: unavailable("replica is not ready")}

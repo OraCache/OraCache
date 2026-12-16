@@ -27,11 +27,14 @@ import (
 
 const defaultMetricsListen = "127.0.0.1:9464"
 
-func newServer(store statestore.Store, logger *slog.Logger, opts ...cpapi.Option) (*grpc.Server, *cpapi.Server) {
+func newServer(store statestore.Store, logger *slog.Logger, opts ...cpapi.Option) (*grpc.Server, *cpapi.Server, error) {
 	api := cpapi.New(store, append([]cpapi.Option{cpapi.WithLogger(logger)}, opts...)...)
 	server := grpc.NewServer(grpc.MaxRecvMsgSize(16 << 20))
 	controlplanev1.RegisterControlPlaneAPIServer(server, api)
-	return server, api
+	if err := api.RegisterShards(server); err != nil {
+		return nil, nil, err
+	}
+	return server, api, nil
 }
 
 // serveMetrics поднимает /metrics. Ошибка listener'а возвращается, чтобы main
@@ -109,7 +112,11 @@ func run(listen, metricsListen string, options storeOptions, logger *slog.Logger
 		return fmt.Errorf("gRPC listen: %w", err)
 	}
 	defer listener.Close()
-	server, api := newServer(store, logger, cpapi.WithNodeTTL(options.nodeTTL))
+	server, api, err := newServer(store, logger, cpapi.WithNodeTTL(options.nodeTTL))
+	if err != nil {
+		return fmt.Errorf("initialize shard catalog: %w", err)
+	}
+	defer api.Close()
 	if err := serveMetrics(metricsListen, api, logger); err != nil {
 		return fmt.Errorf("metrics listen: %w", err)
 	}

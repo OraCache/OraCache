@@ -1,0 +1,92 @@
+# Overlay for compose.replication.yaml. Two regions, two prepared groups each.
+name: oracache-sharding
+
+x-app: &app
+  image: ${ORACACHE_CP_IMAGE:-oracache-cp:local}
+  pull_policy: never
+
+x-a: &sharded-a
+  <<: *app
+  depends_on: [cp-api]
+  entrypoint:
+    - /storage-node
+    - --cp-addr=cp-api:28081
+    - --heartbeat-interval=1s
+    - --grpc-listen=0.0.0.0:28091
+    - --raft-listen=0.0.0.0:28191
+    - --region=region-a
+    - --group-id=region-a/shard-0/replication-1
+    - --peer=1,a-1,a-1:28091,http://a-1:28191/raft
+    - --peer=2,a-2,a-2:28091,http://a-2:28191/raft
+    - --peer=3,a-3,a-3:28091,http://a-3:28191/raft
+    - --replication-target-region=region-b
+
+x-a-s1: &a-s1
+  <<: *app
+  depends_on: [cp-api]
+  entrypoint:
+    - /storage-node
+    - --shard-id=1
+    - --cp-addr=cp-api:28081
+    - --heartbeat-interval=1s
+    - --grpc-listen=0.0.0.0:28091
+    - --raft-listen=0.0.0.0:28191
+    - --region=region-a
+    - --group-id=region-a/shard-1/replication-1
+    - --peer=1,a-s1-1,a-s1-1:28091,http://a-s1-1:28191/raft
+    - --peer=2,a-s1-2,a-s1-2:28091,http://a-s1-2:28191/raft
+    - --peer=3,a-s1-3,a-s1-3:28091,http://a-s1-3:28191/raft
+    - --replication-target-region=region-b
+
+x-b-s1: &b-s1
+  <<: *app
+  depends_on: [cp-api]
+  entrypoint:
+    - /storage-node
+    - --shard-id=1
+    - --cp-addr=cp-api:28081
+    - --heartbeat-interval=1s
+    - --grpc-listen=0.0.0.0:28091
+    - --raft-listen=0.0.0.0:28191
+    - --region=region-b
+    - --group-id=region-b/shard-1/replication-1
+    - --peer=1,b-s1-1,b-s1-1:28091,http://b-s1-1:28191/raft
+    - --peer=2,b-s1-2,b-s1-2:28091,http://b-s1-2:28191/raft
+    - --peer=3,b-s1-3,b-s1-3:28091,http://b-s1-3:28191/raft
+    - --replication-source-region=region-a
+    - --replication-source-group=region-a/shard-1/replication-1
+
+services:
+  cp-api:
+    volumes:
+      - ./configs/cp-sharding-compose.json:/replication-config.json:ro
+
+  a-1: *sharded-a
+  a-2: *sharded-a
+  a-3: *sharded-a
+  a-4: *sharded-a
+
+  # Region C only belongs to the single-shard replication cluster.
+  api-gateway-c: {profiles: [unused]}
+  c-1: {profiles: [unused]}
+  c-2: {profiles: [unused]}
+  c-3: {profiles: [unused]}
+
+  a-s1-1:
+    <<: *a-s1
+    command: [--node-id=a-s1-1, --peer-id=1]
+  a-s1-2:
+    <<: *a-s1
+    command: [--node-id=a-s1-2, --peer-id=2]
+  a-s1-3:
+    <<: *a-s1
+    command: [--node-id=a-s1-3, --peer-id=3]
+  b-s1-1:
+    <<: *b-s1
+    command: [--node-id=b-s1-1, --peer-id=1]
+  b-s1-2:
+    <<: *b-s1
+    command: [--node-id=b-s1-2, --peer-id=2]
+  b-s1-3:
+    <<: *b-s1
+    command: [--node-id=b-s1-3, --peer-id=3]

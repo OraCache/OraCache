@@ -272,6 +272,6 @@ func (s *Store) restore(data []byte, mode checkpointRestoreMode, target *snapsho
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.seq, s.entries, s.lru, s.used = c.Seq, entries, lru, used
+	s.seq, s.entries, s.lru, s.used, s.reserved = c.Seq, entries, lru, used, 0
 	return nil
 }

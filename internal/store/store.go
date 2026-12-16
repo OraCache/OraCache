@@ -109,12 +109,13 @@ func (e *entry) computeSize() int64 {
 }
 
 type Store struct {
-	mu      sync.Mutex
-	cfg     Config
-	seq     uint64
-	entries map[string]*entry
-	lru     *list.List
-	used    int64
+	mu       sync.Mutex
+	cfg      Config
+	seq      uint64
+	entries  map[string]*entry
+	lru      *list.List
+	used     int64
+	reserved int64
 }
 
 func New(cfg Config) (*Store, error) {
@@ -204,7 +205,24 @@ func (s *Store) PutWithExpirationAndAdmission(key string, data []byte, expectedR
 	return s.put(key, data, expectedRev, expiresAt, admit)
 }
 
+// Revision includes revisions whose values have already been deleted or evicted.
+func (s *Store) Revision() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.seq
+}
+
+// PutPlanned supplies the retained version count and evictions for replication.
+// A failed admission changes neither the store nor its revision.
+func (s *Store) PutPlanned(key string, data []byte, expectedRev *uint64, floor uint64, admit func([]string, int) error) (PutResult, error) {
+	return s.planPut(key, data, expectedRev, 0, floor, nil, admit)
+}
+
 func (s *Store) put(key string, data []byte, expectedRev *uint64, expiresAt int64, admit func(evicted []string, trimmed []uint64, rev uint64) error) (PutResult, error) {
+	return s.planPut(key, data, expectedRev, expiresAt, 0, admit, nil)
+}
+
+func (s *Store) planPut(key string, data []byte, expectedRev *uint64, expiresAt int64, floor uint64, admit func([]string, []uint64, uint64) error, plan func([]string, int) error) (PutResult, error) {
 	if len(data) > s.cfg.MaxValueBytes {
 		return PutResult{Status: PutTooLarge}, nil
 	}
@@ -220,11 +238,20 @@ func (s *Store) put(key string, data []byte, expectedRev *uint64, expiresAt int6
 	if expectedRev != nil && *expectedRev != latest {
 		return PutResult{Status: PutConflict, Rev: latest}, nil
 	}
-	if s.seq == math.MaxUint64 {
+	if max(s.seq, floor) == math.MaxUint64 {
 		return PutResult{}, ErrRevisionsExhausted
 	}
 
-	rev := s.seq + 1
+	rev := max(s.seq, floor) + 1
+	if plan != nil {
+		admit = func(evicted []string, trimmed []uint64, _ uint64) error {
+			count := 1
+			if e != nil {
+				count += len(e.versions) - len(trimmed)
+			}
+			return plan(append(evicted, key), count)
+		}
+	}
 	if err := s.putVersion(key, Version{Rev: rev, Data: data}, expiresAt, admit); err != nil {
 		return PutResult{}, err
 	}
@@ -235,7 +262,7 @@ func (s *Store) put(key string, data []byte, expectedRev *uint64, expiresAt int6
 func (s *Store) putVersion(key string, version Version, expiresAt int64, admit func([]string, []uint64, uint64) error) error {
 	old := s.entries[key]
 	next := &entry{key: key, expiresAt: expiresAt}
-	used := s.used
+	used := s.used + s.reserved
 	if old != nil {
 		next.expiresAt = max(next.expiresAt, old.expiresAt)
 		next.versions = make([]Version, len(old.versions), len(old.versions)+1)
@@ -263,6 +290,9 @@ func (s *Store) putVersion(key string, version Version, expiresAt int64, admit f
 		first++
 	}
 
+	if s.reserved > 0 && used > s.cfg.MaxBytes {
+		return ErrNoSpace
+	}
 	if admit != nil {
 		evicted := make([]string, len(victims))
 		for i, victim := range victims {

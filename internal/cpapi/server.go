@@ -98,6 +98,7 @@ func WithNodeTTL(ttl time.Duration) Option {
 type Server struct {
 	controlplanev1.UnimplementedControlPlaneAPIServer
 
+	shards            *shardAdmin
 	store             statestore.Store
 	clock             Clock
 	log               *slog.Logger
@@ -300,10 +301,17 @@ func (s *Server) GetConfig(ctx context.Context, req *controlplanev1.GetConfigReq
 		err       error
 		warmingUp bool
 	)
-	// gateway := req.GetKind() == controlplanev1.AgentKind_AGENT_KIND_GATEWAY
-	now := s.clock.Now()
-	snapshot, err = s.store.LiveConfig(ctx, now.UTC(), s.nodeTTL)
-	warmingUp = snapshot.MissingReplicaHeartbeats && now.Before(s.startedAt.Add(s.nodeTTL))
+	gateway := req.GetKind() == controlplanev1.AgentKind_AGENT_KIND_GATEWAY
+	// Bucket senders need the full bootstrap placement until the remote
+	// group reports its voters. A partial live view can omit its leader.
+	bucketStorage := !gateway && s.shards != nil && s.shards.controller != nil
+	if bucketStorage {
+		snapshot, err = s.store.Config(ctx)
+	} else {
+		now := s.clock.Now()
+		snapshot, err = s.store.LiveConfig(ctx, now.UTC(), s.nodeTTL)
+		warmingUp = snapshot.MissingReplicaHeartbeats && now.Before(s.startedAt.Add(s.nodeTTL))
+	}
 	if err != nil {
 		s.metrics.ConfigPull(cpmetrics.PullError)
 		s.log.ErrorContext(ctx, "store config failed", "node_id", req.GetNodeId(), "error", err)
@@ -328,14 +336,15 @@ func (s *Server) GetConfig(ctx context.Context, req *controlplanev1.GetConfigReq
 		)
 		return nil, status.Error(codes.Internal, "config snapshot is inconsistent")
 	}
-	if req.GetKnownRevision() == snapshot.Revision && warmingUp {
+	response := &controlplanev1.GetConfigResponse{Revision: snapshot.Revision}
+	if s.shards != nil && s.shards.controller != nil {
+		response.Topology, _ = s.shards.controller.GetConfig(ctx, nil)
+	}
+	if req.GetKnownRevision() == snapshot.Revision && (warmingUp || bucketStorage) {
 		s.metrics.ConfigPull(cpmetrics.PullUnchanged)
-		return &controlplanev1.GetConfigResponse{Revision: snapshot.Revision}, nil
+		return response, nil
 	}
-	response := &controlplanev1.GetConfigResponse{
-		Revision: snapshot.Revision,
-		Config:   snapshot.Config.ToProto(),
-	}
+	response.Config = snapshot.Config.ToProto()
 	s.metrics.ConfigPull(cpmetrics.PullServed)
 	s.metrics.SetConfigRevision(snapshot.Revision)
 	s.metrics.SetLiveNodes(countNodeStates(snapshot.Config))

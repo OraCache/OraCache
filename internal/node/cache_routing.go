@@ -32,6 +32,9 @@ func (n *Node) requireCacheRoute(ctx context.Context, req any, info *grpc.UnaryS
 		if config == nil {
 			return nil, status.Error(codes.Unavailable, "storage node has not received its Control Plane configuration")
 		}
+		if n.cfg.BucketRouting != (n.agent.Topology() != nil) {
+			return nil, status.Error(codes.Unavailable, "storage routing differs from the Control Plane topology")
+		}
 		if count != 0 && count != config.PartitionCount {
 			return nil, status.Error(codes.FailedPrecondition, "configured partition count differs from the bootstrap partition count")
 		}
@@ -61,7 +64,8 @@ func (n *Node) requireCacheRoute(ctx context.Context, req any, info *grpc.UnaryS
 		if key == "" {
 			return errEmptyKey
 		}
-		if partition.Of(key, count) != n.cfg.ShardID {
+		// The bucket FSM validates ownership and epoch at Raft apply time.
+		if !n.cfg.BucketRouting && partition.Of(key, count) != n.cfg.ShardID {
 			return status.Error(codes.FailedPrecondition, "cache key belongs to a different partition")
 		}
 		return nil
