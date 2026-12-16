@@ -194,6 +194,24 @@ func (s *State) EnqueuePut(key string, rev uint64, data []byte, evicted []string
 	return nil
 }
 
+// EnqueueDeletes records a batch of whole-key deletions, such as a TTL sweep.
+func (s *State) EnqueueDeletes(keys []string) error {
+	if err := s.canWrite(uint64(len(keys))); err != nil {
+		return err
+	}
+	if len(keys) == 0 || len(s.data.AckedIDs) == 0 {
+		return nil
+	}
+	if slices.Contains(keys, "") {
+		return status.Error(codes.InvalidArgument, "replication key is required")
+	}
+	for _, key := range keys {
+		s.appendMutation(key, pb.Mutation_MUTATION_DELETE, 0, nil)
+	}
+	s.finishEnqueue(nil)
+	return nil
+}
+
 func (s *State) appendMutation(key string, mutation pb.Mutation, rev uint64, data []byte) {
 	s.data.NextID++
 	item := outboxItem{ID: s.data.NextID, Key: key, Mutation: mutation, Rev: rev, Data: data}

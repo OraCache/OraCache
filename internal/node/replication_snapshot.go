@@ -132,7 +132,7 @@ func (m *StateMachine) InstallSnapshot(req *pb.InstallSnapshotRequest) (*pb.Inst
 		if req.Offset != uint64(len(stage.Data)) || !bytes.Equal(digest[:], req.Sha256) {
 			return nil, status.Error(codes.InvalidArgument, "snapshot checksum or size mismatch")
 		}
-		if err := m.s.Restore(stage.Data); err != nil {
+		if err := m.s.RestoreReplica(stage.Data); err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "invalid store snapshot: %v", err)
 		}
 		m.replication.SetSnapshotPoint(req.Point)

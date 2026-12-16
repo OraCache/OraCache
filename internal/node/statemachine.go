@@ -14,6 +14,7 @@ import (
 	rpb "github.com/OraCache/oracache/gen/replication/v1"
 	"github.com/OraCache/oracache/internal/replication"
 	"github.com/OraCache/oracache/internal/store"
+	"github.com/OraCache/oracache/internal/ttl"
 	"github.com/OraCache/oracache/shardraft"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -22,11 +23,8 @@ import (
 
 // StateMachine adapts the versioned LRU store to shardraft.StateMachine.
 //
-// Determinism contract for replication: Raft serves Get on one replica only,
-// while Put and Delete are applied on all replicas. Get therefore uses
-// Store.Peek and never promotes a key. LRU order, and so eviction, is driven
-// exclusively by replicated writes. Reading a key does not keep it alive; this
-// is a documented PoC semantic (see docs/architecture).
+// Get reads without directly changing LRU. Successful reads are buffered
+// and applied through the master's Raft log to update LRU and expiration.
 //
 // Revisions are the store's global sequence: strictly increasing and never
 // reused, but not dense per key. expected_rev follows the protobuf contract
@@ -41,6 +39,7 @@ type StateMachine struct {
 	snapshots     map[string]preparedSnapshot
 	importing     *snapshotImport
 	snapshotLimit uint64
+	reads         *ttl.Buffer
 }
 
 var _ shardraft.StateMachine = (*StateMachine)(nil)
@@ -57,7 +56,8 @@ func NewStateMachine(s *store.Store, replication *replication.State) *StateMachi
 	}
 	return &StateMachine{s: s, replication: replication, outboxPending: pending, readPaused: paused,
 		readChanged: make(chan struct{}, 1),
-		snapshots:   make(map[string]preparedSnapshot), snapshotLimit: uint64(shardraft.DefaultMaxWireBytes)}
+		snapshots:   make(map[string]preparedSnapshot), snapshotLimit: uint64(shardraft.DefaultMaxWireBytes),
+		reads: ttl.NewBuffer(ttl.DefaultBufferCapacity)}
 }
 
 func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOption) (*pb.GetResponse, error) {
@@ -70,6 +70,7 @@ func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOp
 	res := m.s.Peek(r.Key, r.Rev)
 	switch res.Status {
 	case store.GetHit:
+		m.reads.Record(r.Key, res.Version.Rev)
 		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_HIT, Rev: res.Version.Rev, Data: res.Version.Data, LatestRev: res.LatestRev}, nil
 	case store.GetVersionNotFound:
 		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_VERSION_NOT_FOUND, LatestRev: res.LatestRev}, nil
@@ -79,6 +80,10 @@ func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOp
 }
 
 func (m *StateMachine) Put(_ context.Context, r *pb.PutRequest, _ ...grpc.CallOption) (*pb.PutResponse, error) {
+	return m.put(r, 0)
+}
+
+func (m *StateMachine) put(r *pb.PutRequest, expiresAt int64) (*pb.PutResponse, error) {
 	if r.GetKey() == "" {
 		return nil, errEmptyKey
 	}
@@ -96,7 +101,17 @@ func (m *StateMachine) Put(_ context.Context, r *pb.PutRequest, _ ...grpc.CallOp
 			return m.replication.EnqueuePut(r.Key, rev, r.Data, evicted, trimmed)
 		}
 	}
-	res, err := m.s.PutWithAdmission(r.Key, r.Data, r.ExpectedRev, admit)
+	var res store.PutResult
+	var err error
+	if expiresAt > 0 {
+		res, err = m.s.PutWithExpirationAndAdmission(
+			r.Key, r.Data, r.ExpectedRev, expiresAt, admit,
+		)
+	} else {
+		res, err = m.s.PutWithAdmission(
+			r.Key, r.Data, r.ExpectedRev, admit,
+		)
+	}
 	if err != nil {
 		if errors.Is(err, store.ErrRevisionsExhausted) {
 			return nil, status.Error(codes.ResourceExhausted, err.Error())
@@ -207,7 +222,12 @@ func (m *StateMachine) Restore(data []byte) error {
 			return fmt.Errorf("node: invalid in-progress replication snapshot")
 		}
 	}
-	if err := m.s.Restore(c.Store); err != nil {
+	if restored.Config().SourceRegion != "" {
+		err = m.s.RestoreReplica(c.Store)
+	} else {
+		err = m.s.Restore(c.Store)
+	}
+	if err != nil {
 		return err
 	}
 	m.replication = restored

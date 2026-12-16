@@ -3,13 +3,15 @@ package node_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
-	"github.com/OraCache/oracache/internal/replication"
 	"io"
 	"log/slog"
 	"net"
 	"testing"
 	"time"
+
+	"github.com/OraCache/oracache/internal/replication"
 
 	cpb "github.com/OraCache/oracache/gen/controlplane/v1"
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
@@ -34,6 +36,7 @@ type regionTestGroup struct {
 	stopped     [3]bool
 	cpAddr      string
 	storeConfig store.Config
+	ttl         time.Duration
 }
 
 func newRegionGroup(t *testing.T, ctx context.Context) *regionTestGroup {
@@ -51,7 +54,7 @@ func (g *regionTestGroup) configure(region string, cfg replication.Config) {
 		peers = append(peers, node.Peer{ID: uint64(i + 1), NodeID: fmt.Sprintf("%s-%d", region, i), ClientAddr: g.grpc[i].Addr().String(), RaftURL: "http://" + g.raft[i].Addr().String() + "/raft"})
 	}
 	for i := range g.nodes {
-		n, err := node.New(node.Config{NodeID: peers[i].NodeID, Region: region, GroupID: region + "/0/test", PeerID: peers[i].ID, Peers: peers, Store: g.storeConfig, GRPCListener: g.grpc[i], RaftListener: g.raft[i], Replication: cfg, CPAddr: g.cpAddr, ConfigPullInterval: 20 * time.Millisecond, HeartbeatInterval: 20 * time.Millisecond, SnapshotEntries: 4, TickInterval: 20 * time.Millisecond, RequestTimeout: time.Second, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+		n, err := node.New(node.Config{NodeID: peers[i].NodeID, Region: region, GroupID: region + "/0/test", PeerID: peers[i].ID, Peers: peers, Store: g.storeConfig, TTL: g.ttl, GRPCListener: g.grpc[i], RaftListener: g.raft[i], Replication: cfg, CPAddr: g.cpAddr, ConfigPullInterval: 20 * time.Millisecond, HeartbeatInterval: 20 * time.Millisecond, SnapshotEntries: 4, TickInterval: 20 * time.Millisecond, RequestTimeout: time.Second, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 		if err != nil {
 			g.t.Fatal(err)
 		}
@@ -374,7 +377,7 @@ func TestCrossRegionReplicationEvictsKeysWithLargerDestination(t *testing.T) {
 	cpb.RegisterControlPlaneAPIServer(server, cpapi.New(cpStore, cpapi.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))))
 	go func() { _ = server.Serve(cpListener) }()
 	defer server.Stop()
-	a.cpAddr = cpListener.Addr().String()
+	a.cpAddr, b.cpAddr = cpListener.Addr().String(), cpListener.Addr().String()
 	a.configure("a", replication.Config{TargetRegions: []string{"b"}})
 	b.configure("b", replication.Config{SourceRegion: "a", SourceGroupID: "a/0/test"})
 	for i := range a.nodes {
@@ -417,6 +420,238 @@ func TestCrossRegionReplicationEvictsKeysWithLargerDestination(t *testing.T) {
 				}
 				got := n.Store().Peek("d", 0)
 				if got.Status != store.GetHit || got.LatestRev != res.Rev || !bytes.Equal(got.Version.Data, data) {
+					return false
+				}
+			}
+		}
+		return true
+	})
+}
+
+func TestCrossRegionReadsRefreshTTLAndLRUAcrossLeaderChange(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	const keyTTL = 5 * time.Second
+	a, b := newRegionGroup(t, ctx), newRegionGroup(t, ctx)
+	a.ttl = keyTTL
+	a.storeConfig = store.Config{
+		MaxVersions:   2,
+		MaxValueBytes: 16,
+		MaxBytes:      300,
+	}
+	b.storeConfig = a.storeConfig
+	cpListener := storageListen(t)
+	cpStore := statestore.NewMemory()
+	config := &cpconfig.Config{
+		Revision:       1,
+		PartitionCount: 1,
+		Regions: []cpconfig.Region{
+			{ID: "a", Role: cpconfig.RegionRoleMaster},
+			{ID: "b", Role: cpconfig.RegionRoleSlave},
+		},
+	}
+	for _, group := range []struct {
+		name string
+		g    *regionTestGroup
+	}{{"a", a}, {"b", b}} {
+		assignment := cpconfig.PartitionAssignment{
+			Region:       group.name,
+			PartitionID:  0,
+			GroupID:      group.name + "/0/test",
+			LeaderNodeID: group.name + "-0",
+		}
+		for i := range group.g.nodes {
+			id := fmt.Sprintf("%s-%d", group.name, i)
+			config.Nodes = append(config.Nodes, cpconfig.Node{
+				ID:      id,
+				Region:  group.name,
+				Address: group.g.grpc[i].Addr().String(),
+			})
+			assignment.ReplicaNodeIDs = append(assignment.ReplicaNodeIDs, id)
+		}
+		config.Partitions = append(config.Partitions, assignment)
+	}
+	if err := cpStore.ApplyConfig(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	cpb.RegisterControlPlaneAPIServer(server, cpapi.New(
+		cpStore,
+		cpapi.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+	))
+	go func() { _ = server.Serve(cpListener) }()
+	defer server.Stop()
+	a.cpAddr = cpListener.Addr().String()
+	b.cpAddr = a.cpAddr
+	a.configure("a", replication.Config{TargetRegions: []string{"b"}})
+	b.configure("b", replication.Config{
+		SourceRegion:  "a",
+		SourceGroupID: "a/0/test",
+	})
+	for i := range a.nodes {
+		a.start(i)
+		b.start(i)
+	}
+	source, dest := a.leader(), b.leader()
+	eventuallyReplication(t, ctx, func() bool {
+		for _, region := range []string{"a", "b"} {
+			for i := 0; i < 3; i++ {
+				h, exists, err := cpStore.Heartbeat(
+					ctx, fmt.Sprintf("%s-%d", region, i),
+				)
+				if err != nil || !exists || h.ConfigRevision == 0 {
+					return false
+				}
+			}
+		}
+		return true
+	})
+	type keyMetadata struct {
+		Key       string `json:"key"`
+		ExpiresAt int64  `json:"expires_at"`
+	}
+	metadata := func(n *node.Node) []keyMetadata {
+		t.Helper()
+		data, err := n.Store().Checkpoint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var view struct {
+			Keys []keyMetadata `json:"keys"`
+		}
+		if err := json.Unmarshal(data, &view); err != nil {
+			t.Fatal(err)
+		}
+		return view.Keys
+	}
+	put := func(key, value string) uint64 {
+		t.Helper()
+		res, err := a.clients[source].Put(ctx, &pb.PutRequest{
+			Key: key, Data: []byte(value),
+		})
+		if err != nil || res.GetStatus() != pb.PutStatus_PUT_STATUS_OK {
+			t.Fatalf("put %q: %v, %v", key, res, err)
+		}
+		return res.Rev
+	}
+	readOldVersion := func(rev uint64) {
+		t.Helper()
+		res, err := b.clients[dest].Get(ctx, &pb.GetRequest{
+			Key: "a", Rev: rev,
+		})
+		if err != nil || res.GetStatus() != pb.GetStatus_GET_STATUS_HIT ||
+			string(res.Data) != "old" {
+			t.Fatalf("slave read: %v, %v", res, err)
+		}
+	}
+	oldRev := put("a", "old")
+	newRev := put("a", "new")
+	put("b", "cold")
+	eventuallyReplication(t, ctx, func() bool {
+		for _, n := range b.nodes {
+			if n.Store().Peek("a", oldRev).Status != store.GetHit ||
+				n.Store().Peek("a", newRev).Status != store.GetHit ||
+				n.Store().Peek("b", 0).Status != store.GetHit {
+				return false
+			}
+		}
+		return true
+	})
+	before := metadata(a.nodes[source])
+	if len(before) != 2 || before[0].Key != "b" || before[1].Key != "a" {
+		t.Fatalf("unexpected initial LRU: %+v", before)
+	}
+	originalDeadline := before[1].ExpiresAt
+	coldDeadline := before[0].ExpiresAt
+	eventuallyReplication(t, ctx, func() bool {
+		return time.Now().Add(keyTTL).UnixMilli() > originalDeadline
+	})
+	readOldVersion(oldRev)
+	eventuallyReplication(t, ctx, func() bool {
+		for _, n := range a.nodes {
+			keys := metadata(n)
+			if len(keys) != 2 ||
+				keys[0].Key != "a" ||
+				keys[0].ExpiresAt <= originalDeadline ||
+				keys[1].Key != "b" ||
+				keys[1].ExpiresAt != coldDeadline {
+				return false
+			}
+		}
+		return true
+	})
+	for _, n := range b.nodes {
+		for _, key := range metadata(n) {
+			if key.ExpiresAt != 0 {
+				t.Fatal("slave received TTL metadata")
+			}
+		}
+	}
+	put("c", "next")
+	eventuallyReplication(t, ctx, func() bool {
+		for _, group := range []*regionTestGroup{a, b} {
+			for _, n := range group.nodes {
+				if n.Store().Peek("b", 0).Status != store.GetMiss ||
+					n.Store().Peek("a", oldRev).Status != store.GetHit ||
+					n.Store().Peek("a", newRev).Status != store.GetHit ||
+					n.Store().Peek("c", 0).Status != store.GetHit {
+					return false
+				}
+			}
+		}
+		return true
+	})
+	if time.Now().UnixMilli() >= coldDeadline {
+		t.Fatal("LRU verification took too long to distinguish it from TTL")
+	}
+
+	saved, err := a.nodes[source].Store().Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventuallyReplication(t, ctx, func() bool {
+		for _, n := range a.nodes {
+			data, err := n.Store().Checkpoint()
+			if err != nil || !bytes.Equal(data, saved) {
+				return false
+			}
+		}
+		return true
+	})
+
+	a.stop(source)
+	source = a.leader()
+	got, err := a.nodes[source].Store().Checkpoint()
+	if err != nil || !bytes.Equal(got, saved) {
+		t.Fatal("leader change lost committed TTL/LRU state", err)
+	}
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	keepAliveUntil := time.Now().Add(2 * keyTTL)
+	for time.Now().Before(keepAliveUntil) {
+		readOldVersion(oldRev)
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+
+	for _, group := range []*regionTestGroup{a, b} {
+		for i, n := range group.nodes {
+			if group.stopped[i] {
+				continue
+			}
+			if n.Store().Peek("a", oldRev).Status != store.GetHit ||
+				n.Store().Peek("a", newRev).Status != store.GetHit {
+				t.Fatal("slave reads did not preserve all versions")
+			}
+		}
+	}
+	eventuallyReplication(t, ctx, func() bool {
+		for _, group := range []*regionTestGroup{a, b} {
+			for i, n := range group.nodes {
+				if !group.stopped[i] && n.Store().Stats().Keys != 0 {
 					return false
 				}
 			}

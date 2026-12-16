@@ -78,10 +78,11 @@ type Stats struct {
 }
 
 type entry struct {
-	key      string
-	versions []Version
-	size     int64
-	elem     *list.Element
+	key       string
+	versions  []Version
+	expiresAt int64 // Unix milliseconds. Used by master region only.
+	size      int64
+	elem      *list.Element
 }
 
 func (e *entry) latest() uint64 { return e.versions[len(e.versions)-1].Rev }
@@ -143,23 +144,27 @@ func (s *Store) lookup(key string, rev uint64, touch bool) GetResult {
 	if e == nil {
 		return GetResult{Status: GetMiss}
 	}
-	if touch {
-		s.lru.MoveToFront(e.elem)
-	}
+
 	latest := e.latest()
 	if rev == 0 {
 		rev = latest
 	}
 	for _, v := range e.versions {
 		if v.Rev == rev {
+			if touch {
+				s.lru.MoveToFront(e.elem)
+			}
+
 			return GetResult{Status: GetHit, Version: Version{Rev: v.Rev, Data: clone(v.Data)}, LatestRev: latest}
 		}
 	}
 	return GetResult{Status: GetVersionNotFound, LatestRev: latest}
 }
 
+// Put stores data without expiration metadata.
+// The master StateMachine will use PutWithExpiration instead.
 func (s *Store) Put(key string, data []byte, expectedRev *uint64) (PutResult, error) {
-	return s.PutWithAdmission(key, data, expectedRev, nil)
+	return s.put(key, data, expectedRev, 0, nil)
 }
 
 // PutWithAdmission plans the write and its evictions before changing any state.
@@ -168,6 +173,23 @@ func (s *Store) Put(key string, data []byte, expectedRev *uint64) (PutResult, er
 // revisions and LRU order unchanged. The callback runs under the store lock
 // and must not call back into Store.
 func (s *Store) PutWithAdmission(key string, data []byte, expectedRev *uint64, admit func(evicted []string, trimmed []uint64, rev uint64) error) (PutResult, error) {
+	return s.put(key, data, expectedRev, 0, admit)
+}
+
+// PutWithExpiration uses a replicated absolute deadline shared by all versions.
+func (s *Store) PutWithExpiration(key string, data []byte, expectedRev *uint64, expiresAt int64) (PutResult, error) {
+	return s.PutWithExpirationAndAdmission(key, data, expectedRev, expiresAt, nil)
+}
+
+// PutWithExpirationAndAdmission combines TTL with atomic admission of evictions and the write.
+func (s *Store) PutWithExpirationAndAdmission(key string, data []byte, expectedRev *uint64, expiresAt int64, admit func(evicted []string, trimmed []uint64, rev uint64) error) (PutResult, error) {
+	if expiresAt <= 0 {
+		return PutResult{}, fmt.Errorf("store: expiration deadline must be positive")
+	}
+	return s.put(key, data, expectedRev, expiresAt, admit)
+}
+
+func (s *Store) put(key string, data []byte, expectedRev *uint64, expiresAt int64, admit func(evicted []string, trimmed []uint64, rev uint64) error) (PutResult, error) {
 	if len(data) > s.cfg.MaxValueBytes {
 		return PutResult{Status: PutTooLarge}, nil
 	}
@@ -186,19 +208,21 @@ func (s *Store) PutWithAdmission(key string, data []byte, expectedRev *uint64, a
 	if s.seq == math.MaxUint64 {
 		return PutResult{}, ErrRevisionsExhausted
 	}
+
 	rev := s.seq + 1
-	if err := s.putVersion(key, Version{Rev: rev, Data: data}, admit); err != nil {
+	if err := s.putVersion(key, Version{Rev: rev, Data: data}, expiresAt, admit); err != nil {
 		return PutResult{}, err
 	}
 	return PutResult{Status: PutOK, Rev: rev}, nil
 }
 
 // putVersion plans and applies an assigned revision while the caller holds s.mu.
-func (s *Store) putVersion(key string, version Version, admit func([]string, []uint64, uint64) error) error {
+func (s *Store) putVersion(key string, version Version, expiresAt int64, admit func([]string, []uint64, uint64) error) error {
 	old := s.entries[key]
-	next := &entry{key: key}
+	next := &entry{key: key, expiresAt: expiresAt}
 	used := s.used
 	if old != nil {
+		next.expiresAt = max(next.expiresAt, old.expiresAt)
 		next.versions = make([]Version, len(old.versions), len(old.versions)+1)
 		copy(next.versions, old.versions)
 		used -= old.size
@@ -223,6 +247,7 @@ func (s *Store) putVersion(key string, version Version, admit func([]string, []u
 		used -= int64(versionOverhead + len(next.versions[first].Data))
 		first++
 	}
+
 	if admit != nil {
 		evicted := make([]string, len(victims))
 		for i, victim := range victims {
@@ -296,21 +321,6 @@ func (s *Store) remove(e *entry) {
 	s.used -= e.size
 	s.lru.Remove(e.elem)
 	delete(s.entries, e.key)
-}
-
-func (s *Store) evict(keep *entry) {
-	for s.used > s.cfg.MaxBytes {
-		oldest := s.lru.Back().Value.(*entry)
-		if oldest != keep {
-			s.remove(oldest)
-			continue
-		}
-		if len(keep.versions) == 1 {
-			return
-		}
-		keep.versions = append([]Version(nil), keep.versions[1:]...)
-		s.resize(keep)
-	}
 }
 
 func clone(b []byte) []byte { return append([]byte(nil), b...) }
