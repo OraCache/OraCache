@@ -27,9 +27,6 @@ func (s *Store) ReplaceVersions(key string, versions []Version) error {
 		prev = v.Rev
 		e.versions = append(e.versions, Version{Rev: v.Rev, Data: clone(v.Data)})
 	}
-	if len(versions) > 1 && e.computeSize() > s.cfg.MaxBytes {
-		return fmt.Errorf("store: replacement exceeds memory budget")
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if old := s.entries[key]; old != nil {
@@ -41,7 +38,6 @@ func (s *Store) ReplaceVersions(key string, versions []Version) error {
 	e.elem = s.lru.PushFront(e)
 	s.entries[key] = e
 	s.resize(e)
-	s.evict(e)
 	if prev > s.seq {
 		s.seq = prev
 	}

@@ -444,3 +444,12 @@ func (c *Config) memberVoter(region string, partition uint32, nodeID string) boo
 	}
 	return false
 }
+
+func (c *Config) Membership(region string, partitionID uint32) (GroupMembership, bool) {
+    for _, m := range c.Memberships {
+        if m.Region == region && m.PartitionID == partitionID {
+            return m, true
+        }
+    }
+    return GroupMembership{}, false
+}

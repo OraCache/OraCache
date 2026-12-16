@@ -281,19 +281,15 @@ func (s *Server) GetConfig(ctx context.Context, req *controlplanev1.GetConfigReq
 		return nil, status.Error(codes.InvalidArgument, "kind must be GATEWAY or STORAGE_NODE")
 	}
 
-	gateway := req.GetKind() == controlplanev1.AgentKind_AGENT_KIND_GATEWAY
 	var (
 		snapshot  statestore.Snapshot
 		err       error
 		warmingUp bool
 	)
-	if gateway {
-		now := s.clock.Now()
-		snapshot, err = s.store.LiveConfig(ctx, now.UTC(), s.nodeTTL)
-		warmingUp = snapshot.MissingReplicaHeartbeats && now.Before(s.startedAt.Add(s.nodeTTL))
-	} else {
-		snapshot, err = s.store.Config(ctx)
-	}
+	// gateway := req.GetKind() == controlplanev1.AgentKind_AGENT_KIND_GATEWAY
+	now := s.clock.Now()
+	snapshot, err = s.store.LiveConfig(ctx, now.UTC(), s.nodeTTL)
+	warmingUp = snapshot.MissingReplicaHeartbeats && now.Before(s.startedAt.Add(s.nodeTTL))
 	if err != nil {
 		s.metrics.ConfigPull(cpmetrics.PullError)
 		s.log.ErrorContext(ctx, "store config failed", "node_id", req.GetNodeId(), "error", err)
@@ -318,7 +314,7 @@ func (s *Server) GetConfig(ctx context.Context, req *controlplanev1.GetConfigReq
 		)
 		return nil, status.Error(codes.Internal, "config snapshot is inconsistent")
 	}
-	if req.GetKnownRevision() == snapshot.Revision && (!gateway || warmingUp) {
+	if req.GetKnownRevision() == snapshot.Revision && warmingUp {
 		s.metrics.ConfigPull(cpmetrics.PullUnchanged)
 		return &controlplanev1.GetConfigResponse{Revision: snapshot.Revision}, nil
 	}

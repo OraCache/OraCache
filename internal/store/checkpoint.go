@@ -10,20 +10,21 @@ import (
 	"math"
 )
 
-const checkpointFormat = 1
+const checkpointFormat = 2
 
 type checkpoint struct {
 	Format int    `json:"format"`
 	Config Config `json:"config"`
 	// Seq is the global revision counter; it also covers deleted revisions.
 	Seq uint64 `json:"seq"`
-	// Keys are ordered from most to least recently written (LRU front to back).
+	// Keys are ordered from most to least recently used (LRU front to back).
 	Keys []checkpointKey `json:"keys"`
 }
 
 type checkpointKey struct {
-	Key      string              `json:"key"`
-	Versions []checkpointVersion `json:"versions"`
+	Key       string              `json:"key"`
+	Versions  []checkpointVersion `json:"versions"`
+	ExpiresAt int64               `json:"expires_at"`
 }
 
 type checkpointVersion struct {
@@ -38,15 +39,20 @@ func (s *Store) CaptureCheckpoint() func(context.Context, io.Writer) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	type frozenKey struct {
-		key      string
-		versions []Version
+		key       string
+		versions  []Version
+		expiresAt int64
 	}
 	keys := make([]frozenKey, 0, len(s.entries))
 	cfg, seq, used := s.cfg, s.seq, s.used
 	for el := s.lru.Front(); el != nil; el = el.Next() {
 		e := el.Value.(*entry)
 		e.versions = e.versions[:len(e.versions):len(e.versions)]
-		keys = append(keys, frozenKey{e.key, e.versions})
+		keys = append(keys, frozenKey{
+			key:       e.key,
+			versions:  e.versions,
+			expiresAt: e.expiresAt,
+		})
 	}
 	return func(ctx context.Context, w io.Writer) error {
 		// Reserve from the live accounted size, including base64 expansion.
@@ -73,7 +79,7 @@ func (s *Store) CaptureCheckpoint() func(context.Context, io.Writer) error {
 			for _, v := range k.versions {
 				versions = append(versions, checkpointVersion{Rev: v.Rev, Data: v.Data})
 			}
-			data, err := json.Marshal(checkpointKey{Key: k.key, Versions: versions})
+			data, err := json.Marshal(checkpointKey{Key: k.key, Versions: versions, ExpiresAt: k.expiresAt})
 			if err != nil {
 				return err
 			}
@@ -101,6 +107,17 @@ func (s *Store) Checkpoint() ([]byte, error) {
 // error the current state is untouched. The checkpoint must have been taken
 // with the same Config, otherwise eviction would no longer be deterministic.
 func (s *Store) Restore(data []byte) error {
+	return s.restore(data, true)
+}
+
+// RestoreReplica restores a replica's local checkpoint without enforcing the
+// memory budget. Only the master decides which replicated contents to evict.
+// Structural and configuration validation remains unchanged.
+func (s *Store) RestoreReplica(data []byte) error {
+	return s.restore(data, false)
+}
+
+func (s *Store) restore(data []byte, enforceBudget bool) error {
 	var c checkpoint
 	if err := json.Unmarshal(data, &c); err != nil {
 		return fmt.Errorf("store: decode checkpoint: %w", err)
@@ -121,7 +138,13 @@ func (s *Store) Restore(data []byte) error {
 		if n := len(k.Versions); n == 0 || n > s.cfg.MaxVersions {
 			return fmt.Errorf("store: checkpoint key %q has %d versions", k.Key, n)
 		}
-		e := &entry{key: k.Key}
+		if k.ExpiresAt < 0 {
+			return fmt.Errorf(
+				"store: checkpoint key %q has an invalid expiration deadline",
+				k.Key,
+			)
+		}
+		e := &entry{key: k.Key, expiresAt: k.ExpiresAt}
 		var prev uint64
 		for _, v := range k.Versions {
 			if v.Rev <= prev || v.Rev > c.Seq || len(v.Data) > s.cfg.MaxValueBytes {
@@ -135,7 +158,9 @@ func (s *Store) Restore(data []byte) error {
 		e.elem = lru.PushBack(e)
 		entries[k.Key] = e
 	}
-	if used > s.cfg.MaxBytes && !(len(entries) == 1 && len(c.Keys[0].Versions) == 1) {
+	if enforceBudget &&
+		used > s.cfg.MaxBytes &&
+		!(len(entries) == 1 && len(c.Keys[0].Versions) == 1) {
 		return fmt.Errorf("store: checkpoint uses %d bytes, over the %d limit", used, s.cfg.MaxBytes)
 	}
 

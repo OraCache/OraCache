@@ -2,11 +2,12 @@ package replication
 
 import (
 	"fmt"
+	"math"
+	"testing"
+
 	pb "github.com/OraCache/oracache/gen/replication/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"math"
-	"testing"
 )
 
 func TestNewState(t *testing.T) {

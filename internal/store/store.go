@@ -78,10 +78,11 @@ type Stats struct {
 }
 
 type entry struct {
-	key      string
-	versions []Version
-	size     int64
-	elem     *list.Element
+	key       string
+	versions  []Version
+	expiresAt int64 // Unix milliseconds. Used by master region only.
+	size      int64
+	elem      *list.Element
 }
 
 func (e *entry) latest() uint64 { return e.versions[len(e.versions)-1].Rev }
@@ -143,31 +144,49 @@ func (s *Store) lookup(key string, rev uint64, touch bool) GetResult {
 	if e == nil {
 		return GetResult{Status: GetMiss}
 	}
-	if touch {
-		s.lru.MoveToFront(e.elem)
-	}
+
 	latest := e.latest()
 	if rev == 0 {
 		rev = latest
 	}
 	for _, v := range e.versions {
 		if v.Rev == rev {
+			if touch {
+				s.lru.MoveToFront(e.elem)
+			}
+
 			return GetResult{Status: GetHit, Version: Version{Rev: v.Rev, Data: clone(v.Data)}, LatestRev: latest}
 		}
 	}
 	return GetResult{Status: GetVersionNotFound, LatestRev: latest}
 }
 
+// Put stores data without expiration metadata.
+// The master StateMachine will use PutWithExpiration instead.
 func (s *Store) Put(key string, data []byte, expectedRev *uint64) (PutResult, error) {
-	return s.PutWithAdmission(key, data, expectedRev, nil)
+	return s.put(key, data, expectedRev, 0, nil)
 }
 
-// PutWithAdmission plans the write and its evictions before changing any state.
-// After validation, admit is called once with the evicted keys in LRU order,
-// followed by the written key. An error leaves values, revisions and
-// LRU order unchanged. The callback runs under the store lock and must not call
-// back into Store. After admission the write cannot fail.
+// PutWithAdmission admits the evicted keys followed by the written key before mutation.
+// The callback runs under the store lock and must not call Store methods.
 func (s *Store) PutWithAdmission(key string, data []byte, expectedRev *uint64, admit func([]string) error) (PutResult, error) {
+	return s.put(key, data, expectedRev, 0, admit)
+}
+
+// PutWithExpiration uses a replicated absolute deadline shared by all versions.
+func (s *Store) PutWithExpiration(key string, data []byte, expectedRev *uint64, expiresAt int64) (PutResult, error) {
+	return s.PutWithExpirationAndAdmission(key, data, expectedRev, expiresAt, nil)
+}
+
+// PutWithExpirationAndAdmission combines TTL with atomic admission of evictions and the write.
+func (s *Store) PutWithExpirationAndAdmission(key string, data []byte, expectedRev *uint64, expiresAt int64, admit func([]string) error) (PutResult, error) {
+	if expiresAt <= 0 {
+		return PutResult{}, fmt.Errorf("store: expiration deadline must be positive")
+	}
+	return s.put(key, data, expectedRev, expiresAt, admit)
+}
+
+func (s *Store) put(key string, data []byte, expectedRev *uint64, expiresAt int64, admit func([]string) error) (PutResult, error) {
 	if len(data) > s.cfg.MaxValueBytes {
 		return PutResult{Status: PutTooLarge}, nil
 	}
@@ -186,10 +205,12 @@ func (s *Store) PutWithAdmission(key string, data []byte, expectedRev *uint64, a
 	if s.seq == math.MaxUint64 {
 		return PutResult{}, ErrRevisionsExhausted
 	}
+
 	rev := s.seq + 1
-	next := &entry{key: key}
+	next := &entry{key: key, expiresAt: expiresAt}
 	used := s.used
 	if e != nil {
+		next.expiresAt = max(next.expiresAt, e.expiresAt)
 		next.versions = append(next.versions, e.versions...)
 		used -= e.size
 	}
@@ -197,6 +218,7 @@ func (s *Store) PutWithAdmission(key string, data []byte, expectedRev *uint64, a
 	if extra := len(next.versions) - s.cfg.MaxVersions; extra > 0 {
 		next.versions = append([]Version(nil), next.versions[extra:]...)
 	}
+
 	used += next.computeSize()
 	var victims []*entry
 	for el := s.lru.Back(); used > s.cfg.MaxBytes && el != nil; el = el.Prev() {
@@ -211,6 +233,7 @@ func (s *Store) PutWithAdmission(key string, data []byte, expectedRev *uint64, a
 		used -= int64(versionOverhead + len(next.versions[0].Data))
 		next.versions = append([]Version(nil), next.versions[1:]...)
 	}
+
 	if admit != nil {
 		keys := make([]string, 0, len(victims)+1)
 		for _, victim := range victims {

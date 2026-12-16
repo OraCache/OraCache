@@ -92,8 +92,8 @@ func TestHTTPMembershipReplacesLostStore(t *testing.T) {
 		}
 		return false
 	})
-	for i := 0; i < 24; i++ {
-		r, err := clients[leader].Put(ctx, &pb.PutRequest{Key: "key", Data: []byte(fmt.Sprint(i))})
+	for i := range 24 {
+		r, err := clients[leader].Put(ctx, &pb.PutRequest{Key: "key", Data: fmt.Append(nil, i)})
 		if err != nil || r.GetStatus() != pb.PutStatus_PUT_STATUS_OK {
 			t.Fatalf("Put: %v %v", r, err)
 		}

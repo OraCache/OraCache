@@ -12,6 +12,7 @@ import (
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	"github.com/OraCache/oracache/internal/replication"
 	"github.com/OraCache/oracache/internal/store"
+	"github.com/OraCache/oracache/internal/ttl"
 	"github.com/OraCache/oracache/shardraft"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -33,13 +34,14 @@ type StateMachine struct {
 	s             *store.Store
 	replication   *replication.State
 	outboxPending atomic.Int64
+	reads         *ttl.Buffer
 }
 
 var _ shardraft.StateMachine = (*StateMachine)(nil)
 
 // NewStateMachine wraps s. The store must be private to the Raft instance.
 func NewStateMachine(s *store.Store, replication *replication.State) *StateMachine {
-	return &StateMachine{s: s, replication: replication}
+	return &StateMachine{s: s, replication: replication, reads: ttl.NewBuffer(ttl.DefaultBufferCapacity)}
 }
 
 func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOption) (*pb.GetResponse, error) {
@@ -49,6 +51,7 @@ func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOp
 	res := m.s.Peek(r.Key, r.Rev)
 	switch res.Status {
 	case store.GetHit:
+		m.reads.Record(r.Key, res.Version.Rev)
 		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_HIT, Rev: res.Version.Rev, Data: res.Version.Data, LatestRev: res.LatestRev}, nil
 	case store.GetVersionNotFound:
 		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_VERSION_NOT_FOUND, LatestRev: res.LatestRev}, nil
@@ -58,6 +61,10 @@ func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOp
 }
 
 func (m *StateMachine) Put(_ context.Context, r *pb.PutRequest, _ ...grpc.CallOption) (*pb.PutResponse, error) {
+	return m.put(r, 0)
+}
+
+func (m *StateMachine) put(r *pb.PutRequest, expiresAt int64) (*pb.PutResponse, error) {
 	if r.GetKey() == "" {
 		return nil, errEmptyKey
 	}
@@ -69,11 +76,20 @@ func (m *StateMachine) Put(_ context.Context, r *pb.PutRequest, _ ...grpc.CallOp
 	if err := m.replication.CanWrite(); err != nil {
 		return nil, err
 	}
-	// Admission and the store mutation run in the same Raft apply. Reserve the
-	// entire change, including LRU victims, before any values or revs change.
-	res, err := m.s.PutWithAdmission(r.Key, r.Data, r.ExpectedRev, func(keys []string) error {
+	var res store.PutResult
+	var err error
+	admit := func(keys []string) error {
 		return m.replication.Enqueue(keys...)
-	})
+	}
+	if expiresAt > 0 {
+		res, err = m.s.PutWithExpirationAndAdmission(
+			r.Key, r.Data, r.ExpectedRev, expiresAt, admit,
+		)
+	} else {
+		res, err = m.s.PutWithAdmission(
+			r.Key, r.Data, r.ExpectedRev, admit,
+		)
+	}
 	if err != nil {
 		if errors.Is(err, store.ErrRevisionsExhausted) {
 			return nil, status.Error(codes.ResourceExhausted, err.Error())
@@ -165,7 +181,12 @@ func (m *StateMachine) Restore(data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := m.s.Restore(c.Store); err != nil {
+	if restored.Config().SourceRegion != "" {
+		err = m.s.RestoreReplica(c.Store)
+	} else {
+		err = m.s.Restore(c.Store)
+	}
+	if err != nil {
 		return err
 	}
 	m.replication = restored
