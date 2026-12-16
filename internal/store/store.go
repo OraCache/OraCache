@@ -95,12 +95,13 @@ func (e *entry) computeSize() int64 {
 }
 
 type Store struct {
-	mu      sync.Mutex
-	cfg     Config
-	seq     uint64
-	entries map[string]*entry
-	lru     *list.List
-	used    int64
+	mu       sync.Mutex
+	cfg      Config
+	seq      uint64
+	entries  map[string]*entry
+	lru      *list.List
+	used     int64
+	reserved int64
 }
 
 func New(cfg Config) (*Store, error) {
@@ -168,6 +169,24 @@ func (s *Store) Put(key string, data []byte, expectedRev *uint64) (PutResult, er
 // LRU order unchanged. The callback runs under the store lock and must not call
 // back into Store. After admission the write cannot fail.
 func (s *Store) PutWithAdmission(key string, data []byte, expectedRev *uint64, admit func([]string) error) (PutResult, error) {
+	return s.PutPlanned(key, data, expectedRev, 0, func(keys []string, _ int) error {
+		if admit != nil {
+			return admit(keys)
+		}
+		return nil
+	})
+}
+
+// Revision includes revisions whose values have already been deleted or evicted.
+func (s *Store) Revision() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.seq
+}
+
+// PutPlanned supplies the retained version count and evictions for replication.
+// A failed admission changes neither the store nor its revision.
+func (s *Store) PutPlanned(key string, data []byte, expectedRev *uint64, floor uint64, admit func([]string, int) error) (PutResult, error) {
 	if len(data) > s.cfg.MaxValueBytes {
 		return PutResult{Status: PutTooLarge}, nil
 	}
@@ -183,12 +202,12 @@ func (s *Store) PutWithAdmission(key string, data []byte, expectedRev *uint64, a
 	if expectedRev != nil && *expectedRev != latest {
 		return PutResult{Status: PutConflict, Rev: latest}, nil
 	}
-	if s.seq == math.MaxUint64 {
+	if max(s.seq, floor) == math.MaxUint64 {
 		return PutResult{}, ErrRevisionsExhausted
 	}
-	rev := s.seq + 1
+	rev := max(s.seq, floor) + 1
 	next := &entry{key: key}
-	used := s.used
+	used := s.used + s.reserved
 	if e != nil {
 		next.versions = append(next.versions, e.versions...)
 		used -= e.size
@@ -211,12 +230,15 @@ func (s *Store) PutWithAdmission(key string, data []byte, expectedRev *uint64, a
 		used -= int64(versionOverhead + len(next.versions[0].Data))
 		next.versions = append([]Version(nil), next.versions[1:]...)
 	}
+	if s.reserved > 0 && used > s.cfg.MaxBytes {
+		return PutResult{}, ErrNoSpace
+	}
 	if admit != nil {
 		keys := make([]string, 0, len(victims)+1)
 		for _, victim := range victims {
 			keys = append(keys, victim.key)
 		}
-		if err := admit(append(keys, key)); err != nil {
+		if err := admit(append(keys, key), len(next.versions)); err != nil {
 			return PutResult{}, err
 		}
 	}

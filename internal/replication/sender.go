@@ -23,7 +23,16 @@ type Source interface {
 	AckOutbox(context.Context, uint64) error
 }
 
+// BucketSource reads a contiguous batch through Raft and returns its
+// owner-fenced ACK. Destination addresses come from the target region's map.
+type BucketSource interface {
+	Status() shardraft.Status
+	Next(context.Context) (*pb.ReplicateRequest, []string, func(context.Context) error, error)
+	Refresh()
+}
+
 type Sender struct {
+	buckets          BucketSource
 	source           Source
 	sourceRegion     string
 	targetRegion     string
@@ -37,8 +46,13 @@ type Sender struct {
 }
 
 type senderClient struct {
+	group  string
 	conn   *grpc.ClientConn
 	client pb.ReplicationServiceClient
+}
+
+func NewBucketSender(source BucketSource, logger *slog.Logger) *Sender {
+	return &Sender{buckets: source, logger: logger, clients: make(map[string]*senderClient)}
 }
 
 func NewSender(source Source, sourceRegion, targetRegion, streamID string, shardID uint32, resolveAddresses func() []string, logger *slog.Logger) (*Sender, error) {
@@ -63,7 +77,10 @@ func NewSender(source Source, sourceRegion, targetRegion, streamID string, shard
 }
 
 func (s *Sender) resolveClients() ([]pb.ReplicationServiceClient, error) {
-	addresses := s.resolveAddresses()
+	return s.clientsFor("", s.resolveAddresses())
+}
+
+func (s *Sender) clientsFor(group string, addresses []string) ([]pb.ReplicationServiceClient, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -85,11 +102,11 @@ func (s *Sender) resolveClients() ([]pb.ReplicationServiceClient, error) {
 			return nil, fmt.Errorf("replication client: %w", err)
 		}
 		client := pb.NewReplicationServiceClient(conn)
-		s.clients[addr] = &senderClient{conn: conn, client: client}
+		s.clients[addr] = &senderClient{group: group, conn: conn, client: client}
 		out = append(out, client)
 	}
 	for addr, client := range s.clients {
-		if !keep[addr] {
+		if client.group == group && !keep[addr] {
 			_ = client.conn.Close()
 			delete(s.clients, addr)
 		}
@@ -108,8 +125,25 @@ func (s *Sender) Close() {
 }
 
 func (s *Sender) active() bool {
-	st := s.source.Status()
+	var st shardraft.Status
+	if s.buckets != nil {
+		st = s.buckets.Status()
+	} else {
+		st = s.source.Status()
+	}
 	return st.Running && st.Ready && st.Role == "StateLeader"
+}
+
+func (s *Sender) next(ctx context.Context) (*pb.ReplicateRequest, []string, func(context.Context) error, error) {
+	if s.buckets != nil {
+		return s.buckets.Next(ctx)
+	}
+	pending, err := s.source.ReadOutbox(ctx)
+	if err != nil || pending.Entry == nil {
+		return nil, nil, nil, err
+	}
+	req := &pb.ReplicateRequest{SourceRegion: s.sourceRegion, TargetRegion: s.targetRegion, StreamId: s.streamID, ShardId: s.shardID, Entry: pending.Entry}
+	return req, s.resolveAddresses(), func(ctx context.Context) error { return s.source.AckOutbox(ctx, pending.Entry.Id) }, nil
 }
 
 func (s *Sender) Run(ctx context.Context) {
@@ -122,20 +156,17 @@ func (s *Sender) Run(ctx context.Context) {
 		case <-ticker.C:
 		}
 		for s.active() && ctx.Err() == nil {
-			clients, err := s.resolveClients()
+			req, addresses, ack, err := s.next(ctx)
+			if err != nil || req == nil {
+				break
+			}
+			id := req.Entry.GetId()
+			if events := req.Batch.GetEvents(); len(events) != 0 {
+				id = events[len(events)-1].Sequence
+			}
+			clients, err := s.clientsFor(req.Destination.GetGroupId(), addresses)
 			if err != nil || len(clients) == 0 {
 				break
-			}
-			pending, err := s.source.ReadOutbox(ctx)
-			if err != nil || pending.Entry == nil {
-				break
-			}
-			req := &pb.ReplicateRequest{
-				SourceRegion: s.sourceRegion,
-				TargetRegion: s.targetRegion,
-				StreamId:     s.streamID,
-				ShardId:      s.shardID,
-				Entry:        pending.Entry,
 			}
 			delivered := false
 			for _, client := range clients {
@@ -145,18 +176,22 @@ func (s *Sender) Run(ctx context.Context) {
 				attempt, cancel := context.WithTimeout(ctx, time.Second)
 				response, sendErr := client.Replicate(attempt, req)
 				cancel()
-				if sendErr == nil && response.GetAppliedId() >= req.Entry.Id {
+				if sendErr == nil && response.GetAppliedId() >= id {
 					delivered = true
 					break
 				}
+				if s.buckets != nil && status.Code(sendErr) == codes.FailedPrecondition && status.Convert(sendErr).Message() == "STALE_ROUTE" {
+					s.buckets.Refresh()
+					break
+				}
 				if sendErr != nil && s.logger != nil {
-					s.logger.Debug("replication attempt failed", "id", req.Entry.Id, "error", sendErr)
+					s.logger.Debug("replication attempt failed", "id", id, "error", sendErr)
 				}
 			}
 			if !delivered {
 				break
 			}
-			if err := s.source.AckOutbox(ctx, req.Entry.Id); err != nil {
+			if err := ack(ctx); err != nil {
 				break
 			}
 		}

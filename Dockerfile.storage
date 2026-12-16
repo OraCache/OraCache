@@ -12,7 +12,9 @@ COPY internal/cpconfig ./internal/cpconfig
 COPY internal/cpmetrics ./internal/cpmetrics
 COPY internal/membershipapi ./internal/membershipapi
 COPY internal/node ./internal/node
+COPY internal/partition ./internal/partition
 COPY internal/replication ./internal/replication
+COPY internal/sharding ./internal/sharding
 COPY internal/store ./internal/store
 COPY shardraft ./shardraft
 RUN CGO_ENABLED=0 go build -trimpath -o /storage-node ./cmd/storage-node

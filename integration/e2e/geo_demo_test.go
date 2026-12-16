@@ -66,6 +66,7 @@ func TestStagedGeoDemo(t *testing.T) {
 	}
 	profiles := []string{"--profile", "learner"}
 	bNodes := []string{"b-1", "b-2", "b-3"}
+	allBNodes := append(slices.Clone(bNodes), "b-s1-1", "b-s1-2", "b-s1-3")
 	t.Logf("Compose project: %s", project)
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -128,7 +129,7 @@ func TestStagedGeoDemo(t *testing.T) {
 	}
 
 	makeDemo("demo-up-a")
-	absent(append([]string{"api-gateway-b"}, bNodes...)...)
+	absent(append([]string{"api-gateway-b"}, allBNodes...)...)
 	conn := dial(port("api-gateway", "28080"))
 	cache := pb.NewCacheGatewayClient(conn)
 	routes := "http://" + port("api-gateway", "9466") + "/routes"
@@ -172,7 +173,10 @@ func TestStagedGeoDemo(t *testing.T) {
 		"cp-api:9464": "up", "api-gateway:9466": "up",
 		"api-gateway-b:9466": "down",
 		"a-1:28191":          "up", "a-2:28191": "up", "a-3:28191": "up",
-		"b-1:28191": "down", "b-2:28191": "down", "b-3:28191": "down",
+		"a-s1-1:28191": "up", "a-s1-2:28191": "up", "a-s1-3:28191": "up",
+	}
+	for _, node := range allBNodes {
+		wantHealth[node+":28191"] = "down"
 	}
 	checkTargets := func() {
 		t.Helper()
@@ -245,6 +249,10 @@ func TestStagedGeoDemo(t *testing.T) {
 		}
 		got := make(map[string]string)
 		for _, series := range out.Data.Result {
+			// The leader change and the test key concern the initial shard.
+			if series.Metric["partition"] != "0" {
+				continue
+			}
 			var value string
 			if len(series.Value) != 2 || json.Unmarshal(series.Value[1], &value) != nil {
 				return nil, fmt.Errorf("unexpected sample: %+v", series)
@@ -281,7 +289,7 @@ func TestStagedGeoDemo(t *testing.T) {
 		t.Fatalf("local read route after demo-up-b: %+v, %v", firstB, err)
 	}
 	wantHealth["api-gateway-b:9466"] = "up"
-	for _, node := range bNodes {
+	for _, node := range allBNodes {
 		wantHealth[node+":28191"] = "up"
 	}
 	checkTargets()
@@ -338,6 +346,9 @@ func TestStagedGeoDemo(t *testing.T) {
 		}
 		ids := make(map[string]bool)
 		for _, series := range timeline.Data.Result {
+			if series.Metric["partition"] != "0" {
+				continue
+			}
 			id := series.Metric["node_id"]
 			if ids[id] || (!slices.Contains(aVoters, id) && !slices.Contains(bNodes, id)) {
 				return fmt.Errorf("unexpected role timeline series: %+v", series.Metric)

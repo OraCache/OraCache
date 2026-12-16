@@ -38,6 +38,41 @@ x-b: &b
     - --replication-source-region=region-a
     - --replication-source-group=region-a/shard-0/replication-1
 
+x-a-s1: &a-s1
+  <<: *app
+  depends_on: [cp-api]
+  entrypoint:
+    - /storage-node
+    - --shard-id=1
+    - --cp-addr=cp-api:28081
+    - --heartbeat-interval=1s
+    - --grpc-listen=0.0.0.0:28091
+    - --raft-listen=0.0.0.0:28191
+    - --region=region-a
+    - --group-id=region-a/shard-1/replication-1
+    - --peer=1,a-s1-1,a-s1-1:28091,http://a-s1-1:28191/raft
+    - --peer=2,a-s1-2,a-s1-2:28091,http://a-s1-2:28191/raft
+    - --peer=3,a-s1-3,a-s1-3:28091,http://a-s1-3:28191/raft
+    - --replication-target-region=region-b
+
+x-b-s1: &b-s1
+  <<: *app
+  depends_on: [cp-api]
+  entrypoint:
+    - /storage-node
+    - --shard-id=1
+    - --cp-addr=cp-api:28081
+    - --heartbeat-interval=1s
+    - --grpc-listen=0.0.0.0:28091
+    - --raft-listen=0.0.0.0:28191
+    - --region=region-b
+    - --group-id=region-b/shard-1/replication-1
+    - --peer=1,b-s1-1,b-s1-1:28091,http://b-s1-1:28191/raft
+    - --peer=2,b-s1-2,b-s1-2:28091,http://b-s1-2:28191/raft
+    - --peer=3,b-s1-3,b-s1-3:28091,http://b-s1-3:28191/raft
+    - --replication-source-region=region-a
+    - --replication-source-group=region-a/shard-1/replication-1
+
 services:
   cp-api:
     <<: *app
@@ -96,6 +131,25 @@ services:
     <<: *b
     command: [--node-id=b-3, --peer-id=3]
     ports: ["127.0.0.1:${ORACACHE_REPLICATION_PORT:-29093}:28091", "127.0.0.1:${ORACACHE_REPLICATION_PORT:-29193}:28191"]
+
+  a-s1-1:
+    <<: *a-s1
+    command: [--node-id=a-s1-1, --peer-id=1]
+  a-s1-2:
+    <<: *a-s1
+    command: [--node-id=a-s1-2, --peer-id=2]
+  a-s1-3:
+    <<: *a-s1
+    command: [--node-id=a-s1-3, --peer-id=3]
+  b-s1-1:
+    <<: *b-s1
+    command: [--node-id=b-s1-1, --peer-id=1]
+  b-s1-2:
+    <<: *b-s1
+    command: [--node-id=b-s1-2, --peer-id=2]
+  b-s1-3:
+    <<: *b-s1
+    command: [--node-id=b-s1-3, --peer-id=3]
 
   prometheus:
     image: prom/prometheus:v3.5.0

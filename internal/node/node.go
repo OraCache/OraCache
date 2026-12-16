@@ -19,16 +19,19 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	controlplanev1 "github.com/OraCache/oracache/gen/controlplane/v1"
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	membershipv1 "github.com/OraCache/oracache/gen/membership/v1"
 	replicationv1 "github.com/OraCache/oracache/gen/replication/v1"
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/internal/cpagent"
 	"github.com/OraCache/oracache/internal/cpconfig"
 	"github.com/OraCache/oracache/internal/cpmetrics"
 	"github.com/OraCache/oracache/internal/replication"
+	"github.com/OraCache/oracache/internal/sharding"
 	"github.com/OraCache/oracache/internal/store"
 	"github.com/OraCache/oracache/shardraft"
 	"go.etcd.io/raft/v3"
@@ -96,6 +99,7 @@ type Node struct {
 	httpCli *http.Client
 	once    sync.Once
 	sender  *replication.Sender
+	pending atomic.Int64
 }
 
 // New validates the configuration, binds the listeners and builds the store and
@@ -153,9 +157,9 @@ func New(cfg Config) (*Node, error) {
 	metrics := cpmetrics.NewRegistry()
 	metrics.RegisterProcessCollectors()
 	raftMetrics := newRaftMetrics(metrics.Prometheus(), n)
-	sm := NewStateMachine(n.store, replState)
+	sm := sharding.NewMachine(n.store, n.identity(), rc.OutboxLimit, &n.pending)
 	if rc.TargetRegion != "" {
-		registerOutboxMetrics(metrics.Prometheus(), cfg, replState.Config().OutboxLimit, sm)
+		registerOutboxMetrics(metrics.Prometheus(), cfg, rc.OutboxLimit, &n.pending)
 	}
 	n.inst, err = shardraft.NewInstance(shardraft.Config{
 		RegionID: cfg.Region, ShardID: cfg.ShardID, GroupID: cfg.GroupID,
@@ -214,25 +218,14 @@ func New(cfg Config) (*Node, error) {
 		interceptors = append(interceptors, n.requireMasterForWrites)
 	}
 	n.grpcSrv = grpc.NewServer(grpc.MaxRecvMsgSize(16<<20), grpc.ChainUnaryInterceptor(interceptors...))
-	pb.RegisterCacheGatewayServer(n.grpcSrv, shardraft.GatewayServer(n.inst))
+	pb.RegisterCacheGatewayServer(n.grpcSrv, &cacheServer{CacheGatewayServer: shardraft.GatewayServer(n.inst), n: n})
+	spb.RegisterBucketTransferServer(n.grpcSrv, &transferServer{n: n})
 	membershipv1.RegisterMembershipAdminServer(n.grpcSrv, &membershipServer{n: n})
 	if rc.SourceRegion != "" {
-		replicationv1.RegisterReplicationServiceServer(n.grpcSrv, &replication.Receiver{Destination: n.inst})
+		replicationv1.RegisterReplicationServiceServer(n.grpcSrv, &replication.Receiver{Destination: n})
 	}
 	if rc.TargetRegion != "" {
-		n.sender, err = replication.NewSender(
-			n.inst,
-			cfg.Region,
-			rc.TargetRegion,
-			cfg.GroupID,
-			cfg.ShardID,
-			n.replicationAddresses,
-			n.log,
-		)
-		if err != nil {
-			n.shutdown()
-			return nil, err
-		}
+		n.sender = replication.NewBucketSender(&bucketSource{Node: n}, n.log)
 	}
 	return n, nil
 }
@@ -422,7 +415,8 @@ func (n *Node) shutdown() {
 // snapshot. STORAGE_NODE views contain placement, not fresh leader observations:
 // try the configured leader first, then the remaining replicas of this shard.
 // This tolerates elections without changing the config revision or CP API.
-func (n *Node) replicationAddresses() []string {
+func (n *Node) replicationAddresses() []string { return n.replicationTargets(n.cfg.ShardID) }
+func (n *Node) replicationTargets(shard uint32) []string {
 	c := n.agent.Config()
 	if c == nil || c.MasterRegion() != n.cfg.Region {
 		return nil
@@ -432,7 +426,7 @@ func (n *Node) replicationAddresses() []string {
 	if !ok || r.Role != cpconfig.RegionRoleSlave {
 		return nil
 	}
-	a, ok := c.Assignment(target, n.cfg.ShardID)
+	a, ok := c.Assignment(target, shard)
 	if !ok {
 		return nil
 	}

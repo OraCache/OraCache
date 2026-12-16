@@ -9,15 +9,18 @@ import (
 	"strings"
 	"testing"
 
-	"google.golang.org/grpc"
-
 	"github.com/OraCache/oracache/internal/cpapi"
 	"github.com/OraCache/oracache/internal/statestore"
+	"google.golang.org/grpc"
 )
 
 func newTestServer(t *testing.T) (*grpc.Server, *cpapi.Server) {
 	t.Helper()
-	server, api := newServer(statestore.NewMemory(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	server, api, err := newServer(statestore.NewMemory(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(api.Close)
 	t.Cleanup(server.Stop)
 	return server, api
 }
@@ -26,6 +29,9 @@ func TestNewServerRegistersControlPlaneAPI(t *testing.T) {
 	t.Parallel()
 	server, _ := newTestServer(t)
 	services := server.GetServiceInfo()
+	if _, ok := services["sharding.v1.ShardAdmin"]; !ok {
+		t.Fatalf("missing ShardAdmin: %v", services)
+	}
 	if _, ok := services["controlplane.v1.ControlPlaneAPI"]; !ok {
 		t.Fatalf("ControlPlaneAPI is not registered: %v", services)
 	}

@@ -2,6 +2,7 @@ package node
 
 import (
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/OraCache/oracache/internal/cpmetrics"
@@ -89,7 +90,7 @@ func (m *raftMetrics) ObserveDuration(stage shardraft.TimingStage, duration time
 
 func (m *raftMetrics) RecordSendError() { m.sendErrors.Inc() }
 
-func registerOutboxMetrics(reg prometheus.Registerer, cfg Config, limit int, sm *StateMachine) {
+func registerOutboxMetrics(reg prometheus.Registerer, cfg Config, limit int, pending *atomic.Int64) {
 	labels := prometheus.Labels{
 		"node_id": cfg.NodeID, "region": cfg.Region, "partition": strconv.FormatUint(uint64(cfg.ShardID), 10),
 		"target_region": cfg.Replication.TargetRegion,
@@ -97,7 +98,7 @@ func registerOutboxMetrics(reg prometheus.Registerer, cfg Config, limit int, sm 
 	reg.MustRegister(
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 			Name: "oracache_replication_outbox_pending", Help: "Pending replication entries on this source replica.", ConstLabels: labels,
-		}, func() float64 { return float64(sm.outboxPending.Load()) }),
+		}, func() float64 { return float64(pending.Load()) }),
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 			Name: "oracache_replication_outbox_limit", Help: "Maximum pending replication entries on this source replica.", ConstLabels: labels,
 		}, func() float64 { return float64(limit) }),
