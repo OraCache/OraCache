@@ -1,0 +1,467 @@
+package sharding
+
+import (
+	"bytes"
+	"errors"
+	"strconv"
+	"testing"
+
+	pb "github.com/OraCache/oracache/gen/gateway/v1"
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
+	"github.com/OraCache/oracache/internal/store"
+	"github.com/OraCache/oracache/shardraft"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+func testStore() *store.Store {
+	data, err := store.New(store.Config{})
+	if err != nil {
+		panic(err)
+	}
+	return data
+}
+
+func testMachines() (*machine, *machine, *spb.Transfer) {
+	src := &machine{data: testStore(), group: "a1", shard: "1", region: "a", master: "a", regions: []string{"a", "b", "c"}}
+	dst := &machine{data: testStore(), group: "a2", shard: "2", region: "a", master: "a", regions: src.regions}
+	src.slots[0] = slot{epoch: 1, live: src.emptyBucket()}
+	return src, dst, &spb.Transfer{Id: 1, Bucket: 0, From: &spb.Route{GroupId: "a1", ShardId: "1", Epoch: 1}, To: &spb.Route{GroupId: "a2", ShardId: "2", Epoch: 2}}
+}
+
+func apply(t *testing.T, m *machine, req *spb.Command) *spb.Result {
+	t.Helper()
+	r, err := m.ApplyBucket(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func step(t *testing.T, m *machine, tr *spb.Transfer, phase spb.Control_Step, j *spb.Journal) *spb.Result {
+	t.Helper()
+	return apply(t, m, &spb.Command{Request: &spb.Command_Control{Control: &spb.Control{Step: phase, Transfer: tr, Journal: j}}})
+}
+
+func write(route *spb.Route, data []byte) *spb.Command {
+	return &spb.Command{Route: route, Request: &spb.Command_Put{Put: &pb.PutRequest{Key: keyIn(0), Data: data}}}
+}
+
+func roundTrip(t *testing.T, m *machine) *machine {
+	t.Helper()
+	p, err := m.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := &machine{data: testStore(), group: m.group, shard: m.shard, region: m.region, master: m.master, regions: m.regions}
+	if err = n.Restore(p); err != nil {
+		t.Fatal(err)
+	}
+	again, err := n.Checkpoint()
+	if err != nil || !bytes.Equal(again, p) {
+		t.Fatalf("checkpoint mismatch: %v", err)
+	}
+	return n
+}
+
+func TestTransferCheckpointAndOutbox(t *testing.T) {
+	src, dst, tr := testMachines()
+	key := keyIn(0)
+	first := apply(t, src, write(tr.From, []byte("one"))).Put.Rev
+	snap := step(t, src, tr, spb.Control_BEGIN, nil).Journal
+	second := apply(t, src, write(tr.From, []byte("two"))).Put.Rev
+	ack := func(region string) *spb.Command {
+		return &spb.Command{Route: tr.From, Request: &spb.Command_Ack{Ack: &spb.Ack{Region: region, Bucket: 0, Sequence: 1}}}
+	}
+	apply(t, src, ack("b"))
+	step(t, dst, tr, spb.Control_IMPORT, snap)
+	if _, err := dst.ApplyBucket(write(tr.To, []byte("premature"))); !errors.Is(err, switching) {
+		t.Fatalf("visible staging: %v", err)
+	}
+	if _, err := dst.control(&spb.Control{Transfer: tr, Step: spb.Control_ACTIVATE}); !errors.Is(err, fenced) {
+		t.Fatal("activated incomplete staging")
+	}
+	if err := dst.importTail(&spb.Journal{Position: 1, Sealed: true}); !errors.Is(err, fenced) {
+		t.Fatal("accepted journal gap")
+	}
+	src = roundTrip(t, src)
+	batch, err := src.tail(tr)
+	if err != nil || len(batch.Journal.Changes) != 2 {
+		t.Fatalf("tail %v: %v", batch, err)
+	}
+	for range 2 {
+		step(t, dst, tr, spb.Control_IMPORT, batch.Journal)
+	}
+	if _, err = src.control(&spb.Control{Step: spb.Control_TRIM, Transfer: tr, Position: 2}); err != nil {
+		t.Fatal(err)
+	}
+	apply(t, src, &spb.Command{Route: tr.From, Request: &spb.Command_Delete{Delete: &pb.DeleteRequest{Key: key, Rev: first}}})
+	final := step(t, src, tr, spb.Control_SEAL, nil).Journal
+	if final.Position != 2 || !final.Sealed || len(final.Changes) != 1 {
+		t.Fatal("incorrect seal boundary")
+	}
+	if _, err := src.ApplyBucket(ack("c")); !errors.Is(err, switching) {
+		t.Fatal("ack slipped past seal")
+	}
+	step(t, dst, tr, spb.Control_IMPORT, final)
+	dst = roundTrip(t, dst)
+	step(t, dst, tr, spb.Control_ACTIVATE, nil)
+	step(t, src, tr, spb.Control_CLEANUP, nil)
+	if src.slots[0].live != nil || src.export != nil || dst.staging != nil {
+		t.Fatal("transfer retained old state")
+	}
+	if _, err := src.control(&spb.Control{Transfer: tr, Step: spb.Control_RESUME}); !errors.Is(err, fenced) {
+		t.Fatal("late resume succeeded")
+	}
+	stream := dst.slots[0].live.stream
+	if stream.Sequence != 3 || len(stream.Pending) != 3 || stream.Acknowledged["b"] != 1 ||
+		string(stream.Pending[0].Data) != "one" || stream.Pending[1].Rev != second || !stream.Pending[2].Delete {
+		t.Fatalf("outbox: %v", stream)
+	}
+	replica := &machine{data: testStore(), group: "c1", shard: "1", region: "c", master: "a", regions: src.regions}
+	replica.slots[0] = slot{epoch: 1, live: replica.emptyBucket()}
+	deliver := func(e *spb.Event) error {
+		batch := &spb.EventBatch{Events: []*spb.Event{e}}
+		_, err := replica.ApplyBucket(&spb.Command{Route: &spb.Route{GroupId: "c1", ShardId: "1", Epoch: 1}, Request: &spb.Command_Replicate{Replicate: batch}})
+		return err
+	}
+	if deliver(stream.Pending[1]) == nil {
+		t.Fatal("accepted stream gap")
+	}
+	for _, e := range stream.Pending {
+		for range 2 { // lost ACK
+			if err := deliver(e); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	received := roundTrip(t, replica).slots[0].live
+	if received.stream.Sequence != 3 || received.data.Peek(key, 0).Version.Rev != second || len(received.data.Versions(key)) != 1 {
+		t.Fatal("replica diverged")
+	}
+	late := ack("c")
+	late.Route = tr.To
+	apply(t, dst, late)
+	if len(stream.Pending) != 2 || stream.Pending[0].Sequence != 2 {
+		t.Fatal("failed to trim acknowledged prefix")
+	}
+}
+
+func TestAbortFencesDelayedProposals(t *testing.T) {
+	src, dst, tr := testMachines()
+	img := step(t, src, tr, spb.Control_BEGIN, nil)
+	step(t, dst, tr, spb.Control_IMPORT, img.Journal)
+	final := step(t, src, tr, spb.Control_SEAL, nil)
+	step(t, src, tr, spb.Control_RESUME, nil)
+	step(t, dst, tr, spb.Control_DISCARD, nil)
+	if _, err := src.control(&spb.Control{Transfer: tr, Step: spb.Control_SEAL}); err == nil {
+		t.Fatal("late seal accepted")
+	}
+	if _, err := dst.control(&spb.Control{Transfer: tr, Step: spb.Control_IMPORT, Journal: final.Journal}); err == nil {
+		t.Fatal("late import accepted")
+	}
+	if _, err := dst.control(&spb.Control{Transfer: tr, Step: spb.Control_ACTIVATE}); err == nil {
+		t.Fatal("late activation accepted")
+	}
+	apply(t, src, write(tr.From, []byte("after abort")))
+}
+
+func TestSealChecksOwnershipFieldsOnly(t *testing.T) {
+	src, dst, tr := testMachines()
+	apply(t, src, write(tr.From, []byte("before")))
+	step(t, dst, tr, spb.Control_IMPORT, step(t, src, tr, spb.Control_BEGIN, nil).Journal)
+	step(t, src, tr, spb.Control_SEAL, nil)
+	// Field 100 could come from a newer protobuf producer. It has no bearing
+	// on ownership and must not reopen a sealed bucket or expose staging.
+	route := proto.Clone(tr.From).(*spb.Route)
+	route.ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 0x01})
+	before, err := src.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []*spb.Command{
+		write(route, []byte("late")),
+		{Route: route, Request: &spb.Command_Delete{Delete: &pb.DeleteRequest{Key: keyIn(0)}}},
+		{Route: route, Request: &spb.Command_Ack{Ack: &spb.Ack{Region: "b", Bucket: 0, Sequence: 1}}},
+	} {
+		if _, err := src.ApplyBucket(cmd); !errors.Is(err, switching) || status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("command passed seal: %v", err)
+		}
+	}
+	if _, err := src.ReadBucket(&spb.Query{Route: route, Request: &spb.Query_Get{Get: &pb.GetRequest{Key: keyIn(0)}}}); !errors.Is(err, switching) {
+		t.Fatalf("read passed seal: %v", err)
+	}
+	after, err := src.Checkpoint()
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("sealed state changed: %v", err)
+	}
+	route.Epoch++
+	if _, err := src.ApplyBucket(write(route, nil)); !errors.Is(err, stale) {
+		t.Fatalf("wrong epoch: %v", err)
+	}
+	route.GroupId, route.ShardId = tr.To.GroupId, tr.To.ShardId
+	if _, err := dst.ApplyBucket(write(route, nil)); !errors.Is(err, switching) {
+		t.Fatalf("staging: %v", err)
+	}
+}
+
+func TestSealAccountsForImportEnvelope(t *testing.T) {
+	src, dst, tr := testMachines()
+	step(t, dst, tr, spb.Control_IMPORT, step(t, src, tr, spb.Control_BEGIN, nil).Journal)
+	// All four events have the same encoded overhead. Choose the last payload
+	// so the journal fits but its full Raft proposal is one byte too large.
+	const payload = 8 << 10
+	for range 3 {
+		apply(t, src, write(tr.From, make([]byte, payload)))
+	}
+	sample := &spb.Journal{Changes: src.export.Changes, Sealed: true}
+	size := func(j *spb.Journal) int {
+		return shardraft.BucketCommandSize(controlCommand(tr, spb.Control_IMPORT, j, 0))
+	}
+	eventBytes := proto.Size(&spb.Journal{Changes: sample.Changes[:1]})
+	lastSize := payload + finalBytes + 1 - size(sample) - eventBytes
+	apply(t, src, write(tr.From, make([]byte, lastSize)))
+	batch, err := src.tail(tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := size(&spb.Journal{Changes: batch.Journal.Changes, Sealed: true}); got != finalBytes+1 {
+		t.Fatalf("unexpected proposal size: %d", got)
+	}
+	if fitsFinalImport(tr, batch.Journal) {
+		t.Fatal("controller would start cutover too soon")
+	}
+	if _, err := src.control(&spb.Control{Step: spb.Control_SEAL, Transfer: tr}); !errors.Is(err, behind) || src.export.Sealed {
+		t.Fatalf("accepted oversized final import: %v", err)
+	}
+	ack := step(t, dst, tr, spb.Control_IMPORT, batch.Journal)
+	if _, err := src.control(&spb.Control{Step: spb.Control_TRIM, Transfer: tr, Position: ack.Position}); err != nil {
+		t.Fatal(err)
+	}
+	// Exercise the exact inclusive limit with a non-zero journal position.
+	for range 3 {
+		apply(t, src, write(tr.From, make([]byte, payload)))
+	}
+	sample = &spb.Journal{Changes: src.export.Changes, Position: ack.Position, Sealed: true}
+	lastSize = payload + finalBytes - size(sample) - eventBytes
+	last := bytes.Repeat([]byte{42}, lastSize)
+	apply(t, src, write(tr.From, last))
+	final := step(t, src, tr, spb.Control_SEAL, nil).Journal
+	if size(final) != finalBytes {
+		t.Fatalf("expected exact final limit, got %d", size(final))
+	}
+	step(t, dst, tr, spb.Control_IMPORT, final)
+	step(t, dst, tr, spb.Control_ACTIVATE, nil)
+	if got := dst.slots[0].live.data.Peek(keyIn(0), 0); !bytes.Equal(got.Version.Data, last) {
+		t.Fatal("lost write during catch-up")
+	}
+}
+
+func TestOutboxReservesRoomForDelayedAcks(t *testing.T) {
+	src, _, tr := testMachines()
+	for range 51 {
+		apply(t, src, write(tr.From, make([]byte, 10<<10)))
+	}
+	b := src.slots[0].live
+	s := b.stream
+	// Each region's cursor needs seven bytes. Ten bytes would fit one
+	// cursor, but admission must reserve space for both.
+	eventOverhead := proto.Size(&spb.Stream{Pending: s.Pending[:1]}) - len(s.Pending[0].Data)
+	available := outboxBytes - proto.Size(s) - eventOverhead
+	for _, spare := range []int{5, 10, 13} {
+		_, err := src.ApplyBucket(write(tr.From, make([]byte, available-spare)))
+		if status.Code(err) != codes.ResourceExhausted || b.data.Revision() != 51 || s.Sequence != 51 || len(s.Pending) != 51 {
+			t.Fatalf("write with %d bytes for ACKs: sequence=%d err=%v", spare, s.Sequence, err)
+		}
+	}
+	apply(t, src, write(tr.From, make([]byte, available-14)))
+	for seq := uint64(1); seq <= s.Sequence; seq++ {
+		apply(t, src, &spb.Command{Route: tr.From, Request: &spb.Command_Ack{Ack: &spb.Ack{Region: "b", Sequence: seq}}})
+		if proto.Size(s) > outboxBytes || len(s.Pending) != 52 {
+			t.Fatalf("outbox after ACK %d: size=%d pending=%d", seq, proto.Size(s), len(s.Pending))
+		}
+	}
+}
+
+func TestExportBudgetPreservesWrites(t *testing.T) {
+	src, _, tr := testMachines()
+	src.regions = []string{"a"}
+	step(t, src, tr, spb.Control_BEGIN, nil)
+	for i := 1; i <= 60; i++ {
+		r := apply(t, src, write(tr.From, bytes.Repeat([]byte{byte(i)}, 10<<10)))
+		if r.Put.Rev != uint64(i) {
+			t.Fatalf("write %d lost", i)
+		}
+		if i == 5 {
+			if _, err := src.control(&spb.Control{Step: spb.Control_SEAL, Transfer: tr}); !errors.Is(err, behind) {
+				t.Fatal("sealed excessive tail")
+			}
+		}
+	}
+	if _, err := src.tail(tr); !errors.Is(err, expired) || src.export != nil {
+		t.Fatal("oversized export still live")
+	}
+}
+
+func TestDeletedRevisionSurvivesTransfer(t *testing.T) {
+	src, dst, tr := testMachines()
+	first := apply(t, src, write(tr.From, []byte("data"))).Put.Rev
+	apply(t, src, &spb.Command{Route: tr.From, Request: &spb.Command_Delete{Delete: &pb.DeleteRequest{Key: keyIn(0)}}})
+	step(t, dst, tr, spb.Control_IMPORT, step(t, src, tr, spb.Control_BEGIN, nil).Journal)
+	step(t, dst, tr, spb.Control_IMPORT, step(t, src, tr, spb.Control_SEAL, nil).Journal)
+	step(t, dst, tr, spb.Control_ACTIVATE, nil)
+	r := write(tr.To, []byte("recreated"))
+	r.GetPut().ExpectedRev = proto.Uint64(first)
+	if got := apply(t, dst, r).Put.Status; got != pb.PutStatus_PUT_STATUS_CONFLICT {
+		t.Fatal("accepted obsolete revision")
+	}
+	r.GetPut().ExpectedRev = proto.Uint64(0)
+	if got := apply(t, dst, r).Put.Rev; got <= first {
+		t.Fatal("reused deleted revision")
+	}
+}
+
+func TestStagingCheckpointAfterJournalGrowth(t *testing.T) {
+	src, dst, tr := testMachines()
+	src.regions, dst.regions = []string{"a"}, []string{"a"}
+	// Fill the bucket with ordinary 10 KiB values. Its base64-encoded Store
+	// fits in the initial RPC, but the last two writes push it over the limit.
+	data := make([]byte, store.DefaultMaxValueBytes)
+	for i, n := 0, 0; n < 1148; i++ {
+		key := strconv.Itoa(i)
+		if bucketID(key) != tr.Bucket {
+			continue
+		}
+		cmd := &spb.Command{Route: tr.From, Request: &spb.Command_Put{Put: &pb.PutRequest{Key: key, Data: data}}}
+		apply(t, src, cmd)
+		n++
+		if n == 1146 {
+			snapshot := step(t, src, tr, spb.Control_BEGIN, nil).Journal
+			step(t, dst, tr, spb.Control_IMPORT, snapshot)
+		}
+	}
+	final := step(t, src, tr, spb.Control_SEAL, nil).Journal
+	step(t, dst, tr, spb.Control_IMPORT, final)
+	img, err := dst.staging.image()
+	if err != nil || proto.Size(img) <= imageBytes {
+		t.Fatalf("expected staging above initial RPC limit: %d bytes, %v", proto.Size(img), err)
+	}
+	dst = roundTrip(t, dst)
+	step(t, dst, tr, spb.Control_ACTIVATE, nil)
+	if dst.data.Stats().Keys != 1148 {
+		t.Fatal("lost keys after restoring staging")
+	}
+}
+
+func TestReceiverMovesWithInFlightEvents(t *testing.T) {
+	writer, _, master := testMachines()
+	old, next, tr := testMachines()
+	old.region, old.group, tr.From.GroupId = "b", "b1", "b1"
+	next.region, next.group, tr.To.GroupId = "b", "b2", "b2"
+	for _, v := range []string{"before", "copying", "after"} {
+		apply(t, writer, write(master.From, []byte(v)))
+	}
+	events := writer.slots[0].live.stream.Pending
+	delivery := func(route *spb.Route, from, to int) *spb.Command {
+		batch := &spb.EventBatch{Events: events[from:to]}
+		return &spb.Command{Route: route, Request: &spb.Command_Replicate{Replicate: batch}}
+	}
+	apply(t, old, delivery(tr.From, 0, 1))
+	step(t, next, tr, spb.Control_IMPORT, step(t, old, tr, spb.Control_BEGIN, nil).Journal)
+	apply(t, old, delivery(tr.From, 0, 2)) // lost first ACK, one new event during copy
+	seal := step(t, old, tr, spb.Control_SEAL, nil)
+	if _, err := old.ApplyBucket(delivery(tr.From, 2, 3)); !errors.Is(err, switching) {
+		t.Fatalf("delivery past seal: %v", err)
+	}
+	step(t, next, tr, spb.Control_IMPORT, seal.Journal)
+	next = roundTrip(t, next)
+	step(t, next, tr, spb.Control_ACTIVATE, nil)
+	step(t, old, tr, spb.Control_CLEANUP, nil)
+	apply(t, next, delivery(tr.To, 0, 2)) // duplicate across the move
+	apply(t, next, delivery(tr.To, 0, 3)) // duplicate prefix plus new suffix
+	b := next.slots[0].live
+	if b.stream.Sequence != 3 || len(b.stream.Pending) != 0 || len(b.data.Versions(keyIn(0))) != 3 ||
+		string(b.data.Peek(keyIn(0), 0).Version.Data) != "after" {
+		t.Fatal("receiver did not preserve the stream cursor and versions")
+	}
+}
+
+// A write to another bucket can evict an exported key from the shared LRU.
+// The deletion must reach both the temporary copy and the remote outbox.
+func TestEvictionInAnotherBucketDuringCopy(t *testing.T) {
+	src, dst, tr := testMachines()
+	data, err := store.New(store.Config{MaxVersions: 1, MaxBytes: 256, MaxValueBytes: 128})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src.data = data
+	dst.data, _ = store.New(data.Config())
+	for _, id := range []uint32{0, 90} {
+		src.slots[id] = slot{live: src.emptyBucket(), epoch: 1}
+	}
+	apply(t, src, write(tr.From, make([]byte, 100)))
+	step(t, dst, tr, spb.Control_IMPORT, step(t, src, tr, spb.Control_BEGIN, nil).Journal)
+	other := write(tr.From, make([]byte, 100))
+	other.GetPut().Key = keyIn(90)
+	apply(t, src, other)
+	sealed := step(t, src, tr, spb.Control_SEAL, nil)
+	step(t, dst, tr, spb.Control_IMPORT, sealed.Journal)
+	step(t, dst, tr, spb.Control_ACTIVATE, nil)
+	step(t, src, tr, spb.Control_CLEANUP, nil)
+	events := dst.slots[0].live.stream.Pending
+	if len(events) != 2 || !events[1].Delete || events[1].Key != keyIn(0) || dst.data.Stats().Keys != 0 || src.data.Peek(other.GetPut().Key, 0).Status != store.GetHit {
+		t.Fatalf("eviction or unrelated key lost: %v", events)
+	}
+}
+
+func TestPendingBatchFreesSpaceAcrossKeys(t *testing.T) {
+	// With space for two keys, the final Put in bucket 2 takes the space
+	// needed by the first pending Put in bucket 0. Its eviction is behind it.
+	newGroup := func(region, target string) *machine {
+		data, err := store.New(store.Config{MaxBytes: 20000})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return NewMachine(data, &spb.Group{GroupId: region, ShardId: "0", Region: region, MasterRegion: "a", TargetRegion: target}, 0, nil)
+	}
+	src, dst := newGroup("a", "b"), newGroup("b", "")
+	add := func(key string) {
+		r, err := src.Put(t.Context(), &pb.PutRequest{Key: key, Data: make([]byte, 9000)})
+		if err != nil || r.Status != pb.PutStatus_PUT_STATUS_OK {
+			t.Fatal(r, err)
+		}
+	}
+	q := &spb.Pending{Region: "b"}
+	deliver := func(wantID uint32, size int) {
+		t.Helper()
+		p, err := src.pending(q)
+		if err != nil || len(p.Pending.GetEvents()) != size {
+			t.Fatalf("want %d events, got %d: %v", size, len(p.GetPending().GetEvents()), err)
+		}
+		events := p.Pending.Events
+		first, last := events[0], events[len(events)-1]
+		if id := bucketID(first.Key); id != wantID {
+			t.Fatalf("unexpected bucket %d, want %d", id, wantID)
+		}
+		apply(t, dst, &spb.Command{Route: dst.local(first.Key), Request: &spb.Command_Replicate{Replicate: p.Pending}})
+		ack := &spb.Ack{Bucket: wantID, Region: "b", FirstSequence: first.Sequence, Sequence: last.Sequence}
+		apply(t, src, &spb.Command{Route: p.Source, Request: &spb.Command_Ack{Ack: ack}})
+		q.StartBucket = (wantID + 1) % count
+	}
+	add("1329")
+	deliver(1, 1)
+	add("1187")
+	deliver(0, 1)
+	add("1204")
+	add("1450")
+	deliver(1, 1)
+	deliver(2, 1)
+	deliver(0, 2)
+	if p, err := src.pending(q); err != nil || p.Pending != nil {
+		t.Fatal("outbox not drained", err)
+	}
+	if dst.data.Stats().Keys != 2 || dst.data.Peek("1204", 0).LatestRev != 3 || dst.data.Peek("1450", 0).LatestRev != 4 {
+		t.Fatal("replica diverged")
+	}
+}

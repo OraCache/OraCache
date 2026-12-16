@@ -1,6 +1,50 @@
 package store
 
-import "testing"
+import (
+	"bytes"
+	"errors"
+	"testing"
+)
+
+func TestApplyReplicaBatchUsesFinalFootprint(t *testing.T) {
+	s, err := New(Config{MaxBytes: 360, MaxValueBytes: 128})
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(key string, rev uint64, size int) ReplicaChange {
+		return ReplicaChange{Key: key, Version: Version{Rev: rev, Data: make([]byte, size)}, Retained: 1}
+	}
+	if err := s.ApplyReplicaBatch([]ReplicaChange{put("other", 2, 128)}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No partial writes or implicit eviction of an unrelated key on failure.
+	for _, tc := range []struct {
+		changes []ReplicaChange
+		space   bool
+	}{
+		{[]ReplicaChange{put("x", 3, 10), put("y", 4, 128)}, true},
+		{[]ReplicaChange{{Key: "other", Delete: true}, put("x", 3, 10), {Key: "missing", Delete: true}}, false},
+	} {
+		if err := s.ApplyReplicaBatch(tc.changes); err == nil || errors.Is(err, ErrNoSpace) != tc.space {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if after, err := s.Checkpoint(); err != nil || !bytes.Equal(before, after) {
+			t.Fatal("failed batch changed Store", err)
+		}
+	}
+	if err := s.ApplyReplicaBatch([]ReplicaChange{
+		put("x", 1, 128), {Key: "x", Delete: true}, put("x", 3, 10),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if s.Peek("x", 0).LatestRev != 3 || s.Peek("other", 0).LatestRev != 2 || s.Stats().Bytes > s.Config().MaxBytes {
+		t.Fatal("replica did not preserve the final state")
+	}
+}
 
 func TestReplaceVersionsPreservesRevisionsAndRejectsInvalidState(t *testing.T) {
 	s, err := New(Config{})

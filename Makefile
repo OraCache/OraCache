@@ -79,7 +79,8 @@ generate: $(PROTOC_ARCHIVE)
 	PATH="$(CURDIR)/.tools/bin:$$PATH" .tools/protoc/bin/protoc -I proto -I .tools/protoc/include \
 		--go_out=. --go_opt=module=github.com/OraCache/oracache \
 		--go-grpc_out=. --go-grpc_opt=module=github.com/OraCache/oracache \
-		proto/cache/gateway.proto proto/cache/membership.proto proto/controlplane/v1/controlplane.proto proto/replication/v1/replication.proto
+		proto/cache/gateway.proto proto/cache/membership.proto proto/controlplane/v1/controlplane.proto proto/replication/v1/replication.proto \
+		proto/sharding/v1/sharding.proto
 
 test-e2e:
 	mkdir -p $(REPORTS)
@@ -125,11 +126,11 @@ define demo-wait-route
 endef
 
 demo-up-a: demo-build
-	$(DEMO) up -d --no-build --no-recreate api-gateway a-1 a-2 a-3 prometheus grafana
+	$(DEMO) up -d --no-build --no-recreate api-gateway a-1 a-2 a-3 a-s1-1 a-s1-2 a-s1-3 prometheus grafana
 	$(call demo-wait-route,api-gateway,write,.write_routes["0"].NodeID // "" | length > 0)
 
 demo-up-b:
-	$(DEMO) up -d --no-build --no-recreate b-1 b-2 b-3 api-gateway-b
+	$(DEMO) up -d --no-build --no-recreate b-1 b-2 b-3 b-s1-1 b-s1-2 b-s1-3 api-gateway-b
 	$(call demo-wait-route,api-gateway-b,local read,.read_routes["0"].Region == "region-b" and (.read_routes["0"].NodeID // "" | length > 0))
 
 demo-up-learner:

@@ -372,8 +372,8 @@ func (n *Instance) accept(r request) {
 		r.reply <- result{err: unavailable("member is joining, a learner, or removed")}
 		return
 	}
-	read := r.op == opGet || r.op == opBatchGet || r.op == opReadOutbox
-	if read && r.op != opReadOutbox && n.cfg.ReadMode == Local {
+	read := r.op == opGet || r.op == opBatchGet || r.op == opReadOutbox || r.op == opBucketQuery
+	if (r.op == opGet || r.op == opBatchGet) && n.cfg.ReadMode == Local {
 		if s.Lead == 0 || n.applied < s.Commit {
 			r.reply <- result{err: unavailable("replica is not ready")}
 			return

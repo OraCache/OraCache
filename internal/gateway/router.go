@@ -9,9 +9,11 @@ package gateway
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 	"sync/atomic"
 
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/internal/cpconfig"
 	"github.com/OraCache/oracache/internal/partition"
 )
@@ -35,6 +37,7 @@ type Leader struct {
 }
 
 type snapshot struct {
+	topology       *spb.Topology
 	revision       uint64
 	partitionCount uint32
 	masterRegion   string
@@ -119,12 +122,17 @@ func (r *Router) Apply(cfg *cpconfig.Config) error {
 // ApplyView применяет live-view с тем же revision, что и текущая конфигурация.
 // Это позволяет обновлять liveness и лидеров без изменения revision топологии.
 // Более старая revision и изменение числа партиций отклоняются.
-func (r *Router) ApplyView(cfg *cpconfig.Config) error {
+func (r *Router) ApplyView(cfg *cpconfig.Config) error { return r.applyView(cfg, nil) }
+
+func (r *Router) applyView(cfg *cpconfig.Config, top *spb.Topology) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
 	if _, ok := cfg.RegionByID(r.region); !ok {
 		return fmt.Errorf("%w: %q", ErrUnknownRegion, r.region)
+	}
+	if err := cfg.ValidateTopology(top); err != nil {
+		return err
 	}
 	next, err := buildSnapshotMode(r.region, cfg, true)
 	if err != nil {
@@ -135,6 +143,9 @@ func (r *Router) ApplyView(cfg *cpconfig.Config) error {
 	defer r.mu.Unlock()
 	old := r.cur.Load()
 	if old != nil {
+		if top.GetRevision() < old.topology.GetRevision() {
+			return fmt.Errorf("%w: bucket map went backwards", ErrStaleRevision)
+		}
 		if cfg.Revision < old.revision {
 			return fmt.Errorf("%w: have %d, got %d", ErrStaleRevision, old.revision, cfg.Revision)
 		}
@@ -144,6 +155,7 @@ func (r *Router) ApplyView(cfg *cpconfig.Config) error {
 		keepLeaderObservations(old.local, next.local)
 		keepLeaderObservations(old.write, next.write)
 	}
+	next.topology = top
 	r.cur.Store(next)
 	return nil
 }
@@ -326,13 +338,28 @@ func (r *Router) MasterRegion() string {
 	return ""
 }
 
-// Partition возвращает фиксированную партицию для ключа.
+// Partition returns the shard serving reads in the local region.
 func (r *Router) Partition(key string) (uint32, error) {
-	cur := r.cur.Load()
+	p, _, err := r.owner(key, false)
+	return p, err
+}
+
+func (r *Router) owner(key string, write bool) (uint32, *spb.Route, error) {
+	return r.cur.Load().owner(r.region, key, write)
+}
+func (cur *snapshot) owner(region, key string, write bool) (uint32, *spb.Route, error) {
 	if cur == nil {
-		return 0, ErrNoConfig
+		return 0, nil, ErrNoConfig
 	}
-	return partition.Of(key, cur.partitionCount), nil
+	if cur.topology == nil {
+		return partition.Of(key, cur.partitionCount), nil, nil
+	}
+	if write {
+		region = cur.masterRegion
+	}
+	route := cur.topology.Current[region].Buckets[partition.Of(key, partition.DefaultCount)]
+	p, err := strconv.ParseUint(route.ShardId, 10, 32)
+	return uint32(p), route, err
 }
 
 // GetLeader выбирает локального лидера региона для партиции. Это путь GET:
@@ -351,7 +378,11 @@ func (r *Router) GetLeaderForKey(key string) (Leader, error) {
 	if cur == nil {
 		return Leader{}, ErrNoConfig
 	}
-	return routeFor(cur.local, partition.Of(key, cur.partitionCount), cur.partitionCount)
+	p, _, err := cur.owner(r.region, key, false)
+	if err != nil {
+		return Leader{}, err
+	}
+	return routeFor(cur.local, p, cur.partitionCount)
 }
 
 // WriteLeader выбирает лидера master-региона для партиции. В slave-регионе это
@@ -370,7 +401,11 @@ func (r *Router) WriteLeaderForKey(key string) (Leader, error) {
 	if cur == nil {
 		return Leader{}, ErrNoConfig
 	}
-	return routeFor(cur.write, partition.Of(key, cur.partitionCount), cur.partitionCount)
+	p, _, err := cur.owner(r.region, key, true)
+	if err != nil {
+		return Leader{}, err
+	}
+	return routeFor(cur.write, p, cur.partitionCount)
 }
 
 func routeFor(routes map[uint32]partitionRoute, partitionID, partitionCount uint32) (Leader, error) {

@@ -208,14 +208,14 @@ services:
   cp-api:
     ports: ["127.0.0.1::9464"]
 YAML
-compose up -d --no-build cp-api a-1 a-2 a-3 prometheus grafana >&2
+compose up -d --no-build cp-api a-1 a-2 a-3 a-s1-1 a-s1-2 a-s1-3 prometheus grafana >&2
 prom=$(compose port prometheus 9090)
 grafana=$(compose port grafana 3000)
 cp=$(compose port cp-api 9464)
 process=$(prom_process)
-await cp_targets '?region=region-b' 'length == 3 and all(.[]; .labels.region == "region-b")'
-await targets 'length == 6 and all(.[]; if .region == "region-a" then .health == "up" else .health == "down" end)'
-await prom_query 'oracache_cp_raft_membership_fresh{region="region-a"}' 'length == 1 and .[0].value == "1"' >/dev/null
+await cp_targets '?region=region-b' 'length == 6 and all(.[]; .labels.region == "region-b")'
+await targets 'length == 12 and all(.[]; if .region == "region-a" then .health == "up" else .health == "down" end)'
+await prom_query 'oracache_cp_raft_membership_fresh{region="region-a"}' 'length == 2 and all(.[]; .value == "1")' >/dev/null
 
 compose restart cp-api >&2
 cp=$(compose port cp-api 9464)
@@ -224,13 +224,13 @@ await cp_http_status '' 503
 failures=$(await discovery_failures)
 await new_discovery_failure "$failures" >/dev/null
 printf 'Region B and unfiltered discovery returned HTTP 503; Prometheus retained targets\n'
-await cp_targets '?region=region-a' 'length == 3 and all(.[]; .labels.region == "region-a")'
-await targets 'length == 6 and all(.[]; if .region == "region-a" then .health == "up" else .health == "down" end)' >/dev/null
+await cp_targets '?region=region-a' 'length == 6 and all(.[]; .labels.region == "region-a")'
+await targets 'length == 12 and all(.[]; if .region == "region-a" then .health == "up" else .health == "down" end)' >/dev/null
 
-compose up -d --no-build b-1 b-2 b-3 >&2
-await cp_targets '?region=region-b' 'length == 3 and all(.[]; .labels.region == "region-b")'
-await cp_targets '' 'length == 6 and (group_by(.labels.region) | map(length)) == [3,3]'
-await targets 'length == 6 and all(.[]; .health == "up")'
+compose up -d --no-build b-1 b-2 b-3 b-s1-1 b-s1-2 b-s1-3 >&2
+await cp_targets '?region=region-b' 'length == 6 and all(.[]; .labels.region == "region-b")'
+await cp_targets '' 'length == 12 and (group_by(.labels.region) | map(length)) == [6,6]'
+await targets 'length == 12 and all(.[]; .health == "up")'
 dashboard=$(await curl -fsS --max-time 4 "http://$grafana/api/dashboards/uid/oracache-real-cluster")
 for region in region-a region-b; do
   await grafana_query "$(panel 33 "$region")" "length == 3 and all(.[]; .labels.region == \"$region\")"

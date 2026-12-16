@@ -16,6 +16,7 @@ import (
 	"syscall"
 
 	"github.com/OraCache/oracache/internal/node"
+	"github.com/OraCache/oracache/internal/partition"
 	"github.com/OraCache/oracache/shardraft"
 )
 
@@ -39,7 +40,8 @@ func (p *peerFlags) Set(v string) error {
 
 func main() {
 	var peers peerFlags
-	cfg := node.Config{ShardID: 0}
+	var cfg node.Config
+	shardID := flag.Uint("shard-id", 0, "numeric partition ID of this Raft group in the Control Plane catalog")
 	var readMode string
 	flag.StringVar(&cfg.NodeID, "node-id", "", "Control Plane node ID, e.g. node-1")
 	flag.StringVar(&cfg.Region, "region", "region-a", "region ID")
@@ -67,6 +69,11 @@ func main() {
 		fmt.Fprintln(os.Stderr, "unexpected positional arguments")
 		os.Exit(2)
 	}
+	if *shardID >= uint(partition.DefaultCount) {
+		fmt.Fprintln(os.Stderr, "shard-id must be in [0,128)")
+		os.Exit(2)
+	}
+	cfg.ShardID = uint32(*shardID)
 	cfg.Peers = peers
 	switch readMode {
 	case "linearizable":

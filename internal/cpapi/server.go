@@ -98,6 +98,7 @@ func WithNodeTTL(ttl time.Duration) Option {
 type Server struct {
 	controlplanev1.UnimplementedControlPlaneAPIServer
 
+	shards            *shardAdmin
 	store             statestore.Store
 	clock             Clock
 	log               *slog.Logger
@@ -318,14 +319,15 @@ func (s *Server) GetConfig(ctx context.Context, req *controlplanev1.GetConfigReq
 		)
 		return nil, status.Error(codes.Internal, "config snapshot is inconsistent")
 	}
+	response := &controlplanev1.GetConfigResponse{Revision: snapshot.Revision}
+	if s.shards != nil && s.shards.controller != nil {
+		response.Topology, _ = s.shards.controller.GetConfig(ctx, nil)
+	}
 	if req.GetKnownRevision() == snapshot.Revision && (!gateway || warmingUp) {
 		s.metrics.ConfigPull(cpmetrics.PullUnchanged)
-		return &controlplanev1.GetConfigResponse{Revision: snapshot.Revision}, nil
+		return response, nil
 	}
-	response := &controlplanev1.GetConfigResponse{
-		Revision: snapshot.Revision,
-		Config:   snapshot.Config.ToProto(),
-	}
+	response.Config = snapshot.Config.ToProto()
 	s.metrics.ConfigPull(cpmetrics.PullServed)
 	s.metrics.SetConfigRevision(snapshot.Revision)
 	s.metrics.SetLiveNodes(countNodeStates(snapshot.Config))
