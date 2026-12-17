@@ -25,7 +25,7 @@ func addNetemHelpers(f *chaosFixture) {
 	for _, node := range regionalNodes(1) {
 		proxy := "proxy-" + node
 		sidecar := "netem-" + proxy
-		services[sidecar] = fixtureFields{"image": chaosNetshootImage, "network_mode": "service:" + proxy,
+		services[sidecar] = fixtureFields{"image": chaosNetshootImage, "pull_policy": "never", "network_mode": "service:" + proxy,
 			"depends_on": []string{proxy}, "entrypoint": []string{"sleep", "3600"}, "user": "0", "read_only": true,
 			"cap_drop": []string{"ALL"}, "cap_add": []string{"NET_ADMIN"}}
 		f.services = append(f.services, sidecar)
@@ -138,7 +138,18 @@ func (s *regionalStack) netemPeers() []netemPeer {
 }
 
 func TestChaosReplicationPacketLoss(t *testing.T) {
-	s := newRegionalStack(t, newChaosReport(t, "replication-packet-loss"), regionalOptions{regions: chaosRegionCount(t, 2), outbox: 100, netem: true})
+	r := newChaosReport(t, "replication-packet-loss")
+	regions := chaosRegionCount(t, 2)
+	// All three helpers use the same image. Extract it once before Compose
+	// starts the helpers in parallel.
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	if err := exec.CommandContext(ctx, "docker", "image", "inspect", chaosNetshootImage).Run(); err != nil {
+		if out, err := exec.CommandContext(ctx, "docker", "pull", chaosNetshootImage).CombinedOutput(); err != nil {
+			t.Fatalf("prepare Netshoot image: %v (%s)", err, out)
+		}
+	}
+	s := newRegionalStack(t, r, regionalOptions{regions: regions, outbox: 100, netem: true})
 	j := s.baseline()
 	peers := s.netemPeers()
 	for _, p := range peers {

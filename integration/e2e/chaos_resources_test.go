@@ -5,6 +5,7 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -81,17 +82,28 @@ func TestChaosStorageContainerOOM(t *testing.T) {
 	s := newLocalChaos(t, "storage-container-oom", 1)
 	victim := s.followers()[0]
 	id := s.serviceID(victim)
-	const limit = 6 << 20 // Minimum supported container memory limit; no swap for this fixture.
-	// This updates only the dedicated follower's cgroup, not Docker or host
-	// defaults. A SIGKILL alone is never accepted as evidence of actual OOM.
+	raw, err := s.docker.ContainerStatsOneShot(s.ctx, id)
+	if err != nil {
+		t.Fatalf("read disposable follower memory usage: %v", err)
+	}
+	var stats container.StatsResponse
+	err = json.NewDecoder(raw.Body).Decode(&stats)
+	_ = raw.Body.Close()
+	if err != nil || stats.MemoryStats.Usage == 0 {
+		t.Fatalf("read usable follower memory sample: usage=%d err=%v", stats.MemoryStats.Usage, err)
+	}
+	// Leave room above current usage so the follower reaches the limit through
+	// Raft traffic after the update has completed.
+	const headroom = 2 << 20
+	limit := max(6<<20, int64(stats.MemoryStats.Usage)+headroom)
 	if _, err := s.docker.ContainerUpdate(s.ctx, id, container.UpdateConfig{Resources: container.Resources{Memory: limit, MemorySwap: limit}}); err != nil {
 		t.Fatalf("set disposable follower memory limit: %v", err)
 	}
+	s.r.measure("follower_container_initial_bytes", stats.MemoryStats.Usage)
 	s.r.measure("follower_container_limit_bytes", limit)
 	start := time.Now()
-	// A fixed small sequence of normal cache operations exercises Raft's
-	// follower allocations; this is not a load benchmark.
-	for i := range 16 {
+	// Keep the write budget bounded and stop as soon as the follower exits.
+	for i := range 512 {
 		info, err := s.docker.ContainerInspect(s.ctx, id)
 		if err != nil || info.State == nil {
 			t.Fatalf("inspect constrained follower: %v", err)
@@ -99,7 +111,12 @@ func TestChaosStorageContainerOOM(t *testing.T) {
 		if !info.State.Running {
 			break
 		}
-		s.requireOps(0, fmt.Sprintf("follower_constrained_%d", i), true)
+		call, cancel := context.WithTimeout(s.ctx, 3*time.Second)
+		_, err = s.write(call, 0, "follower_constrained")
+		cancel()
+		if err != nil {
+			t.Fatalf("write %d with constrained follower: %v", i+1, err)
+		}
 	}
 	waitGeo(t, s.ctx, "follower cgroup OOM termination", func(ctx context.Context) error {
 		info, err := s.docker.ContainerInspect(ctx, id)
