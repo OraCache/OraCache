@@ -66,14 +66,20 @@ func main() {
 	flag.StringVar(&readMode, "read-mode", "linearizable", "linearizable (leader ReadIndex) or local (possibly stale)")
 	flag.IntVar(&cfg.Store.MaxVersions, "max-versions", 0, "versions kept per key (0: store default)")
 	flag.Int64Var(&cfg.Store.MaxBytes, "max-bytes", 0, "store budget in bytes (0: 1280 MiB)")
+	flag.DurationVar(&cfg.TTL, "ttl", node.DefaultTTL, "shared sliding key TTL in the master region; whole milliseconds, e.g. 30s or 5m")
 	flag.Int64Var(&cfg.MaxRaftWireBytes, "max-raft-wire-bytes", 0, "Raft message limit in bytes (0: 2 GiB)")
 	flag.DurationVar(&cfg.TickInterval, "tick", 0, "Raft tick (0: default 100ms)")
 	flag.IntVar(&cfg.ElectionTicks, "election-ticks", 0, "Raft election ticks (0: default 10)")
 	flag.Uint64Var(&cfg.SnapshotEntries, "snapshot-entries", 0, "applied entries between snapshots (0: default)")
-	flag.StringVar(&cfg.Replication.TargetRegion, "replication-target-region", "", "enable outgoing replication to this region")
+	flag.Func("replication-target-region", "enable outgoing replication to this region (repeat for every target)", func(region string) error {
+		cfg.Replication.TargetRegions = append(cfg.Replication.TargetRegions, region)
+		return nil
+	})
 	flag.StringVar(&cfg.Replication.SourceRegion, "replication-source-region", "", "accept incoming replication only from this region; reject client writes")
 	flag.StringVar(&cfg.Replication.SourceGroupID, "replication-source-group", "", "exact source Raft group incarnation ID")
-	flag.IntVar(&cfg.Replication.OutboxLimit, "replication-outbox-limit", 0, "pending changes allowed before rejecting writes (0: 10000)")
+	flag.IntVar(&cfg.Replication.OutboxLimit, "replication-outbox-limit", 0, "maximum retained changes per shard before lagging replicas need a snapshot (0: 10000)")
+	flag.Int64Var(&cfg.Replication.OutboxBytesLimit, "replication-outbox-bytes-limit", 0, "maximum JSON outbox size per shard before lagging replicas need a snapshot (0: up to 128 MiB)")
+	flag.IntVar(&cfg.Replication.ReadLagLimit, "replication-read-lag-limit", 0, "unacknowledged changes that suspend replica reads (0: half the outbox limit, at least 1)")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, "unexpected positional arguments")

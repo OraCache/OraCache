@@ -41,6 +41,7 @@ type snapshot struct {
 	local          map[uint32]partitionRoute
 	write          map[uint32]partitionRoute
 	admin          map[adminKey]adminRoute
+	pausedReads    map[uint32]bool
 }
 
 type adminKey struct {
@@ -126,14 +127,13 @@ func (r *Router) ApplyView(cfg *cpconfig.Config) error {
 	if _, ok := cfg.RegionByID(r.region); !ok {
 		return fmt.Errorf("%w: %q", ErrUnknownRegion, r.region)
 	}
-	next, err := buildSnapshotMode(r.region, cfg, true)
-	if err != nil {
-		return err
-	}
-
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	old := r.cur.Load()
+	next, err := buildSnapshotMode(r.region, cfg, true, old)
+	if err != nil {
+		return err
+	}
 	if old != nil {
 		if cfg.Revision < old.revision {
 			return fmt.Errorf("%w: have %d, got %d", ErrStaleRevision, old.revision, cfg.Revision)
@@ -149,10 +149,10 @@ func (r *Router) ApplyView(cfg *cpconfig.Config) error {
 }
 
 func buildSnapshot(localRegion string, cfg *cpconfig.Config) (*snapshot, error) {
-	return buildSnapshotMode(localRegion, cfg, false)
+	return buildSnapshotMode(localRegion, cfg, false, nil)
 }
 
-func buildSnapshotMode(localRegion string, cfg *cpconfig.Config, live bool) (*snapshot, error) {
+func buildSnapshotMode(localRegion string, cfg *cpconfig.Config, live bool, previous *snapshot) (*snapshot, error) {
 	masterRegion := cfg.MasterRegion()
 	if masterRegion == "" {
 		return nil, fmt.Errorf("%w: config has no master region", ErrUnknownRegion)
@@ -164,7 +164,9 @@ func buildSnapshotMode(localRegion string, cfg *cpconfig.Config, live bool) (*sn
 		local:          make(map[uint32]partitionRoute, cfg.PartitionCount),
 		write:          make(map[uint32]partitionRoute, cfg.PartitionCount),
 		admin:          make(map[adminKey]adminRoute),
+		pausedReads:    make(map[uint32]bool),
 	}
+	masterReads := make(map[uint32]partitionRoute)
 	for _, assignment := range cfg.Partitions {
 		if assignment.Region != localRegion && assignment.Region != masterRegion {
 			continue
@@ -175,10 +177,18 @@ func buildSnapshotMode(localRegion string, cfg *cpconfig.Config, live bool) (*sn
 		}
 		if assignment.Region == localRegion {
 			s.local[assignment.PartitionID] = route.forOperation(live && assignment.Ready && !assignment.Readable)
+			if live && localRegion != masterRegion && (assignment.ReplicationReadPaused ||
+				(!assignment.ReplicationReadObserved && previous != nil && previous.masterRegion == masterRegion && previous.pausedReads[assignment.PartitionID])) {
+				s.pausedReads[assignment.PartitionID] = true
+			}
 		}
 		if assignment.Region == masterRegion {
 			s.write[assignment.PartitionID] = route.forOperation(live && assignment.Ready && !assignment.Writable)
+			masterReads[assignment.PartitionID] = route.forOperation(live && !assignment.Readable)
 		}
+	}
+	for partition := range s.pausedReads {
+		s.local[partition] = masterReads[partition]
 	}
 	for _, m := range cfg.Memberships {
 		route := adminRoute{}

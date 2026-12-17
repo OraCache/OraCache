@@ -40,7 +40,20 @@ func (s *regionalStack) seed() *chaosJournal {
 	j := new(chaosJournal)
 	s.writeBatch(j, "delivered", 4)
 	start := time.Now()
-	s.waitPending(0)
+	waitGeo(s.t, s.ctx, "confirmed controls in B", func(ctx context.Context) error {
+		pending, err := s.pending(ctx)
+		if err != nil {
+			return err
+		}
+		if pending != 0 {
+			return fmt.Errorf("leader outbox still has %.0f entries", pending)
+		}
+		observed := j.reconcile(ctx, s.b, "region-b")
+		if observed.Total.Matched != len(j.confirmed) {
+			return fmt.Errorf("control replication not ready: %+v", observed.Total)
+		}
+		return nil
+	})
 	s.verifyBoth(j, "control")
 	s.r.measure("control_catchup_ms", time.Since(start).Milliseconds())
 	s.r.phase("confirmed controls in A and B; leader outbox empty")

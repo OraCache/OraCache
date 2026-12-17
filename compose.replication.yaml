@@ -20,6 +20,10 @@ x-a: &a
     - --peer=2,a-2,a-2:28091,http://a-2:28191/raft
     - --peer=3,a-3,a-3:28091,http://a-3:28191/raft
     - --replication-target-region=region-b
+    - --replication-target-region=region-c
+    - --replication-outbox-limit=${ORACACHE_OUTBOX_LIMIT:-10000}
+    - --replication-outbox-bytes-limit=${ORACACHE_OUTBOX_BYTES_LIMIT:-0}
+    - --replication-read-lag-limit=${ORACACHE_READ_LAG_LIMIT:-0}
 
 x-b: &b
   <<: *app
@@ -35,6 +39,23 @@ x-b: &b
     - --peer=1,b-1,b-1:28091,http://b-1:28191/raft
     - --peer=2,b-2,b-2:28091,http://b-2:28191/raft
     - --peer=3,b-3,b-3:28091,http://b-3:28191/raft
+    - --replication-source-region=region-a
+    - --replication-source-group=region-a/shard-0/replication-1
+
+x-c: &c
+  <<: *app
+  depends_on: [cp-api]
+  entrypoint:
+    - /storage-node
+    - --cp-addr=cp-api:28081
+    - --heartbeat-interval=1s
+    - --grpc-listen=0.0.0.0:28091
+    - --raft-listen=0.0.0.0:28191
+    - --region=region-c
+    - --group-id=region-c/shard-0/replication-1
+    - --peer=1,c-1,c-1:28091,http://c-1:28191/raft
+    - --peer=2,c-2,c-2:28091,http://c-2:28191/raft
+    - --peer=3,c-3,c-3:28091,http://c-3:28191/raft
     - --replication-source-region=region-a
     - --replication-source-group=region-a/shard-0/replication-1
 
@@ -65,6 +86,11 @@ services:
     depends_on: [cp-api]
     command: [/api-gateway, --region=region-b, --node-id=gw-b, --cp-addr=cp-api:28081, --listen=0.0.0.0:28080, --status-listen=0.0.0.0:9466, --poll-interval=1s]
     ports: ["127.0.0.1:${ORACACHE_REPLICATION_PORT:-39080}:28080", "127.0.0.1:${ORACACHE_REPLICATION_PORT:-39066}:9466"]
+  api-gateway-c:
+    <<: *app
+    depends_on: [cp-api]
+    command: [/api-gateway, --region=region-c, --node-id=gw-c, --cp-addr=cp-api:28081, --listen=0.0.0.0:28080, --status-listen=0.0.0.0:9466, --poll-interval=1s]
+    ports: ["127.0.0.1:${ORACACHE_REPLICATION_PORT:-40080}:28080", "127.0.0.1:${ORACACHE_REPLICATION_PORT:-40066}:9466"]
   a-1:
     <<: *a
     command: [--node-id=a-1, --peer-id=1]
@@ -96,6 +122,21 @@ services:
     <<: *b
     command: [--node-id=b-3, --peer-id=3]
     ports: ["127.0.0.1:${ORACACHE_REPLICATION_PORT:-29093}:28091", "127.0.0.1:${ORACACHE_REPLICATION_PORT:-29193}:28191"]
+
+  c-1:
+    <<: *c
+    command: [--node-id=c-1, --peer-id=1]
+    ports: ["127.0.0.1:${ORACACHE_REPLICATION_PORT:-30091}:28091", "127.0.0.1:${ORACACHE_REPLICATION_PORT:-30191}:28191"]
+
+  c-2:
+    <<: *c
+    command: [--node-id=c-2, --peer-id=2]
+    ports: ["127.0.0.1:${ORACACHE_REPLICATION_PORT:-30092}:28091", "127.0.0.1:${ORACACHE_REPLICATION_PORT:-30192}:28191"]
+
+  c-3:
+    <<: *c
+    command: [--node-id=c-3, --peer-id=3]
+    ports: ["127.0.0.1:${ORACACHE_REPLICATION_PORT:-30093}:28091", "127.0.0.1:${ORACACHE_REPLICATION_PORT:-30193}:28191"]
 
   prometheus:
     image: prom/prometheus:v3.5.0

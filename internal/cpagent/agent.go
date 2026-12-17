@@ -327,10 +327,10 @@ func (a *Agent) pullConfig(ctx context.Context) error {
 	if resp.GetRevision() < known {
 		return fmt.Errorf("get config: revision went backwards from %d to %d", known, resp.GetRevision())
 	}
-	if resp.GetRevision() == known {
-		return nil
-	}
 	if resp.GetConfig() == nil {
+		if resp.GetRevision() == known {
+			return nil
+		}
 		return errors.New("get config: new revision without config body")
 	}
 	if resp.GetConfig().GetRevision() != resp.GetRevision() {
@@ -341,7 +341,7 @@ func (a *Agent) pullConfig(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("get config: invalid config: %w", err)
 	}
-	if err := a.holder.Apply(next); err != nil {
+	if err := a.holder.ApplyView(next); err != nil {
 		return fmt.Errorf("get config: apply config: %w", err)
 	}
 	a.log.Info("cp config applied",

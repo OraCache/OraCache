@@ -79,7 +79,7 @@ generate: $(PROTOC_ARCHIVE)
 	PATH="$(CURDIR)/.tools/bin:$$PATH" .tools/protoc/bin/protoc -I proto -I .tools/protoc/include \
 		--go_out=. --go_opt=module=github.com/OraCache/oracache \
 		--go-grpc_out=. --go-grpc_opt=module=github.com/OraCache/oracache \
-		proto/cache/gateway.proto proto/cache/membership.proto proto/controlplane/v1/controlplane.proto proto/replication/v1/replication.proto
+		proto/cache/gateway.proto proto/cache/membership.proto proto/controlplane/v1/controlplane.proto proto/replication/v1/replication.proto proto/shardraft/v1/command.proto
 
 .PHONY: test-chaos
 test-chaos:
@@ -103,7 +103,7 @@ up:
 down:
 	docker compose down
 
-.PHONY: demo-build demo-up demo-up-a demo-up-b demo-up-learner demo-stop-node demo-down
+.PHONY: demo-build demo-up demo-up-a demo-up-b demo-up-c demo-up-learner demo-stop-node demo-down
 DEMO := docker compose -f compose.replication.yaml
 
 demo-build:
@@ -113,6 +113,7 @@ demo-up: demo-build
 	$(DEMO) up -d --no-build --no-recreate
 	$(call demo-wait-route,api-gateway,write,.write_routes["0"].NodeID // "" | length > 0)
 	$(call demo-wait-route,api-gateway-b,local read,.read_routes["0"].Region == "region-b" and (.read_routes["0"].NodeID // "" | length > 0))
+	$(call demo-wait-route,api-gateway-c,local read,.read_routes["0"].Region == "region-c" and (.read_routes["0"].NodeID // "" | length > 0))
 
 define demo-wait-route
 	@command -v curl >/dev/null && command -v jq >/dev/null || { echo '$@ requires curl and jq' >&2; exit 1; }
@@ -136,11 +137,15 @@ demo-up-b:
 	$(DEMO) up -d --no-build --no-recreate b-1 b-2 b-3 api-gateway-b
 	$(call demo-wait-route,api-gateway-b,local read,.read_routes["0"].Region == "region-b" and (.read_routes["0"].NodeID // "" | length > 0))
 
+demo-up-c:
+	$(DEMO) up -d --no-build --no-recreate c-1 c-2 c-3 api-gateway-c
+	$(call demo-wait-route,api-gateway-c,local read,.read_routes["0"].Region == "region-c" and (.read_routes["0"].NodeID // "" | length > 0))
+
 demo-up-learner:
 	$(DEMO) --profile learner up -d --no-build --no-recreate a-4
 
 demo-stop-node:
-	$(if $(and $(filter 1,$(words $(ID))),$(filter a-1 a-2 a-3 a-4 b-1 b-2 b-3,$(ID))),,$(error ID must be a storage node ID))
+	$(if $(and $(filter 1,$(words $(ID))),$(filter a-1 a-2 a-3 a-4 b-1 b-2 b-3 c-1 c-2 c-3,$(ID))),,$(error ID must be a storage node ID))
 	$(DEMO) --profile learner stop $(ID)
 
 demo-down:
