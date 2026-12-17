@@ -251,8 +251,18 @@ type outboxOverflowCase struct {
 // Keep the ordinary E2E and chaos workload in lockstep. Only fault
 // injection and observations vary with the particular fixture.
 func exerciseOutboxOverflow(limit int, h outboxOverflowCase) {
+	h.seedValue()
+	resume := h.overflow(limit)
+	resume()
+	h.postResume()
+}
+
+func (h outboxOverflowCase) seedValue() {
 	old := []byte("old")
 	h.seed(h.put(overflowObsolete, old), old)
+}
+
+func (h outboxOverflowCase) overflow(limit int) func() {
 	resume := h.pause()
 	h.remove(overflowObsolete)
 	for n := 1; n <= limit+1; n++ {
@@ -261,8 +271,7 @@ func exerciseOutboxOverflow(limit int, h outboxOverflowCase) {
 		h.ackWhilePaused(n, key, h.put(key, data), data)
 	}
 	h.overflowed()
-	resume()
-	h.postResume()
+	return resume
 }
 
 func (s *replicationStack) waitOverflowFailover() {

@@ -91,81 +91,105 @@ func (s *regionalStack) createBacklog(j *chaosJournal, count int) {
 // failure or a wrong-origin read is not evidence that a key is missing.
 func runRegionOutage(t *testing.T, slug string, kill, lag bool) {
 	t.Helper()
-	r := newChaosReport(t, slug)
-	s := newRegionalStack(t, r, regionalOptions{regions: 2})
-	j := s.seed()
+	var s *regionalStack
+	var r *chaosReport
+	var j *chaosJournal
+	var resume func()
+	var started, confirmedAt time.Time
+	given := "контрольные записи доставлены в оба региона"
+	when := "приостанавливаем регион мастера"
+	then := "реплика читает доставленные данные, а после возврата мастера оба региона сходятся с журналом"
 	if lag {
-		s.createBacklog(j, 4)
-	} else {
-		// Without an artificial partition allow the real A→B race. Counting
-		// only fully drained controls would hard-code a measured loss of zero.
-		s.writeBatch(j, "in_flight", 4)
+		given = "реплика получила контрольные записи, а у мастера есть очередь недоставленных записей"
 	}
-	started := time.Now()
-	resume := s.stopNodes(kill, append([]string{"gw-region-a"}, regionalNodes(0)...)...)
-	confirmedAt := time.Now()
-	r.measure("fault_confirmed", true)
-	r.measure("injection_ms", confirmedAt.Sub(started).Milliseconds())
-	if lag {
-		s.setLink(true)
-	}
-	s.observeB(j, "outage_start")
-	call, cancel := context.WithTimeout(s.ctx, time.Second)
-	_, err := s.a.Get(call, &pb.GetRequest{Key: j.confirmed[0].key})
-	cancel()
-	r.measure("read_a_during_fault", status.Code(err).String())
-	if !expectedRegionalFailure(err) {
-		t.Fatalf("expected Gateway A read outage, got %s", status.Code(err))
-	}
-
-	key := uuid.NewString()
-	data := []byte("write-during-outage")
-	call, cancel = context.WithTimeout(s.ctx, 4*time.Second)
-	res, err := s.b.Put(call, &pb.PutRequest{Key: key, Data: data})
-	cancel()
-	validation := j.recordPut(key, data, "outage", "region-a", res, err)
-	r.measure("writes", j.summary())
-	r.measure("write_via_b_during_fault", status.Code(err).String())
-	if validation != nil || !expectedRegionalFailure(err) || res.GetStatus() == pb.PutStatus_PUT_STATUS_OK {
-		t.Fatalf("B must not acknowledge or silently take over writes: grpc=%s status=%s validation=%v", status.Code(err), res.GetStatus(), validation)
-	}
-
-	// Sample the survivor at both ends of a bounded observation window,
-	// including the fast-fail case where all four processes were killed.
-	select {
-	case <-s.ctx.Done():
-		t.Fatal(s.ctx.Err())
-	case <-time.After(time.Second):
-	}
-	final := s.observeB(j, "outage_end")
-	r.measure("observed_outage_ms", time.Since(confirmedAt).Milliseconds())
 	if kill {
-		r.measure("lost_count", final.Missing)
-		r.measure("loss_fraction", float64(final.Missing)/float64(j.summary().Confirmed))
-		r.phase("surviving B reconciled; no restart of the empty group")
-		return
+		when = "останавливаем все процессы региона мастера"
+		then = "реплика читает доставленные данные и фиксирует недоставленные записи"
 	}
-	r.measure("temporarily_missing", final.Missing)
-	resume()
-	restored := time.Now()
-	waitGeo(t, s.ctx, "A reads original confirmations", func(ctx context.Context) error {
-		got := j.reconcile(ctx, s.a, "region-a")
-		r.measure("resumed_a", got)
-		if got.Total.Mismatch != 0 {
-			t.Fatalf("A returned corrupted data: %+v", got.Total)
-		}
-		if got.Total.Matched != len(j.confirmed) {
-			return fmt.Errorf("A: %+v", got.Total)
-		}
-		return nil
-	})
-	r.measure("read_outage_upper_ms", time.Since(started).Milliseconds())
-	s.writeBatch(j, "after_resume", 1)
-	r.measure("write_outage_upper_ms", time.Since(started).Milliseconds())
-	s.waitPending(0)
-	s.verifyBoth(j, "recovered")
-	r.measure("resume_to_reconciliation_ms", time.Since(restored).Milliseconds())
-	r.phase("A read/write restored; original and new writes present in both regions")
+	runChaosScenario(t,
+		chaosStep{given, func() {
+			r = newChaosReport(t, slug)
+			s = newRegionalStack(t, r, regionalOptions{regions: 2})
+			j = s.seed()
+			if lag {
+				s.createBacklog(j, 4)
+			}
+		}},
+		chaosStep{when, func() {
+			if !lag {
+				// Without an artificial partition allow the real A→B race. Counting
+				// only fully drained controls would hard-code a measured loss of zero.
+				s.writeBatch(j, "in_flight", 4)
+			}
+			started = time.Now()
+			resume = s.stopNodes(kill, append([]string{"gw-region-a"}, regionalNodes(0)...)...)
+			confirmedAt = time.Now()
+			r.measure("fault_confirmed", true)
+			r.measure("injection_ms", confirmedAt.Sub(started).Milliseconds())
+			if lag {
+				s.setLink(true)
+			}
+		}},
+		chaosStep{then, func() {
+			s.observeB(j, "outage_start")
+			call, cancel := context.WithTimeout(s.ctx, time.Second)
+			_, err := s.a.Get(call, &pb.GetRequest{Key: j.confirmed[0].key})
+			cancel()
+			r.measure("read_a_during_fault", status.Code(err).String())
+			if !expectedRegionalFailure(err) {
+				t.Fatalf("expected Gateway A read outage, got %s", status.Code(err))
+			}
+
+			key := uuid.NewString()
+			data := []byte("write-during-outage")
+			call, cancel = context.WithTimeout(s.ctx, 4*time.Second)
+			res, err := s.b.Put(call, &pb.PutRequest{Key: key, Data: data})
+			cancel()
+			validation := j.recordPut(key, data, "outage", "region-a", res, err)
+			r.measure("writes", j.summary())
+			r.measure("write_via_b_during_fault", status.Code(err).String())
+			if validation != nil || !expectedRegionalFailure(err) || res.GetStatus() == pb.PutStatus_PUT_STATUS_OK {
+				t.Fatalf("B must not acknowledge or silently take over writes: grpc=%s status=%s validation=%v", status.Code(err), res.GetStatus(), validation)
+			}
+
+			// Sample the survivor at both ends of a bounded observation window,
+			// including the fast-fail case where all four processes were killed.
+			select {
+			case <-s.ctx.Done():
+				t.Fatal(s.ctx.Err())
+			case <-time.After(time.Second):
+			}
+			final := s.observeB(j, "outage_end")
+			r.measure("observed_outage_ms", time.Since(confirmedAt).Milliseconds())
+			if kill {
+				r.measure("lost_count", final.Missing)
+				r.measure("loss_fraction", float64(final.Missing)/float64(j.summary().Confirmed))
+				r.phase("surviving B reconciled; no restart of the empty group")
+				return
+			}
+			r.measure("temporarily_missing", final.Missing)
+			resume()
+			restored := time.Now()
+			waitGeo(t, s.ctx, "A reads original confirmations", func(ctx context.Context) error {
+				got := j.reconcile(ctx, s.a, "region-a")
+				r.measure("resumed_a", got)
+				if got.Total.Mismatch != 0 {
+					t.Fatalf("A returned corrupted data: %+v", got.Total)
+				}
+				if got.Total.Matched != len(j.confirmed) {
+					return fmt.Errorf("A: %+v", got.Total)
+				}
+				return nil
+			})
+			r.measure("read_outage_upper_ms", time.Since(started).Milliseconds())
+			s.writeBatch(j, "after_resume", 1)
+			r.measure("write_outage_upper_ms", time.Since(started).Milliseconds())
+			s.waitPending(0)
+			s.verifyBoth(j, "recovered")
+			r.measure("resume_to_reconciliation_ms", time.Since(restored).Milliseconds())
+			r.phase("A read/write restored; original and new writes present in both regions")
+		}},
+	)
 }
 
 func expectedRegionalFailure(err error) bool {

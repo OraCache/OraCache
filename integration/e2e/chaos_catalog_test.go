@@ -58,7 +58,7 @@ func TestChaosGherkinCatalog(t *testing.T) {
 			t.Error(fmt.Errorf("%s missing from full", name))
 		}
 	}
-	if len(pr) == 0 || len(full) <= len(pr) || !full["TestChaosReplicationPacketLoss"] || !pr["TestChaosIndependentSlaveRecovery"] {
+	if len(pr) != 7 || len(full) != 27 || !full["TestChaosReplicationPacketLoss"] || !pr["TestChaosIndependentSlaveRecovery"] {
 		t.Fatalf("wrong scenario selection: PR=%d full=%d", len(pr), len(full))
 	}
 }

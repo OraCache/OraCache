@@ -213,56 +213,95 @@ func (s *localChaos) recover(from time.Time) {
 }
 
 func TestChaosFollowerLoss(t *testing.T) {
-	s := newLocalChaos(t, "follower-loss", 1)
-	s.stopNodes(true, s.followers()[0])
-	s.requireOps(0, "follower_down", true)
-	s.verify(0, "follower_down")
+	var s *localChaos
+	runChaosScenario(t,
+		chaosStep{"трёхузловая группа с подтверждёнными записями", func() {
+			s = newLocalChaos(t, "follower-loss", 1)
+		}},
+		chaosStep{"останавливаем одну ведомую реплику", func() {
+			s.stopNodes(true, s.followers()[0])
+		}},
+		chaosStep{"операции через шлюз проходят и подтверждённые данные совпадают с журналом", func() {
+			s.requireOps(0, "follower_down", true)
+			s.verify(0, "follower_down")
+		}},
+	)
 }
 
 func TestChaosLeaderLoss(t *testing.T) {
-	s := newLocalChaos(t, "leader-loss", 1)
-	leader := s.before.Write[0].NodeID
-	s.stopNodes(true, leader)
-	s.recover(time.Now())
-	after := waitCPRoute(t, s.ctx, s.statusURL+"/routes", leader)
-	s.r.measure("final_routes", after)
-	if !slices.Contains(s.followers(), after.Write[0].NodeID) || after.Revision != s.before.Revision {
-		t.Fatalf("expected a surviving voter to take over without topology change: %+v", after)
-	}
-	s.requireOps(0, "new_leader", true)
-	s.verify(0, "new_leader")
+	var s *localChaos
+	var leader string
+	runChaosScenario(t,
+		chaosStep{"трёхузловая группа с подтверждёнными записями", func() {
+			s = newLocalChaos(t, "leader-loss", 1)
+			leader = s.before.Write[0].NodeID
+		}},
+		chaosStep{"останавливаем процесс текущего лидера", func() {
+			s.stopNodes(true, leader)
+		}},
+		chaosStep{"оставшиеся реплики выбирают лидера и сохраняют подтверждённые записи", func() {
+			s.recover(time.Now())
+			after := waitCPRoute(t, s.ctx, s.statusURL+"/routes", leader)
+			s.r.measure("final_routes", after)
+			if !slices.Contains(s.followers(), after.Write[0].NodeID) || after.Revision != s.before.Revision {
+				t.Fatalf("expected a surviving voter to take over without topology change: %+v", after)
+			}
+			s.requireOps(0, "new_leader", true)
+			s.verify(0, "new_leader")
+		}},
+	)
 }
 
 func TestChaosQuorumLoss(t *testing.T) {
-	s := newLocalChaos(t, "quorum-loss", 1)
-	resume := s.stopNodes(false, s.followers()...)
-	s.requireOps(0, "no_quorum", false)
-	restored := time.Now()
-	resume()
-	s.recover(restored)
+	var s *localChaos
+	var resume func()
+	runChaosScenario(t,
+		chaosStep{"три голосующие реплики и рабочий шлюз", func() {
+			s = newLocalChaos(t, "quorum-loss", 1)
+		}},
+		chaosStep{"приостанавливаем две ведомые реплики", func() {
+			resume = s.stopNodes(false, s.followers()...)
+		}},
+		chaosStep{"строгие операции недоступны до возврата кворума, после которого данные сходятся с журналом", func() {
+			s.requireOps(0, "no_quorum", false)
+			restored := time.Now()
+			resume()
+			s.recover(restored)
+		}},
+	)
 }
 
 func TestChaosPartitionIsolation(t *testing.T) {
-	s := newLocalChaos(t, "partition-isolation", 2)
-	s.stopNodes(true, s.followers()...)
-	s.requireOps(0, "two_down", false)
-	s.requireOps(1, "two_down", true)
-	s.verify(1, "two_down")
-	s.stopNodes(true, s.before.Write[0].NodeID)
-	s.requireOps(0, "three_down", false)
-	s.requireOps(1, "three_down", true)
-	s.verify(1, "three_down")
+	var s *localChaos
+	runChaosScenario(t,
+		chaosStep{"две независимые группы Raft за одним шлюзом", func() {
+			s = newLocalChaos(t, "partition-isolation", 2)
+		}},
+		chaosStep{"лишив один шард кворума, проверяем второй и останавливаем последнюю реплику первого", func() {
+			s.stopNodes(true, s.followers()...)
+			s.requireOps(0, "two_down", false)
+			s.requireOps(1, "two_down", true)
+			s.verify(1, "two_down")
+			s.stopNodes(true, s.before.Write[0].NodeID)
+		}},
+		chaosStep{"второй шард продолжает строгие чтения и записи", func() {
+			s.requireOps(0, "three_down", false)
+			s.requireOps(1, "three_down", true)
+			s.verify(1, "three_down")
+		}},
+	)
 }
 
 func TestChaosControlPlaneLoss(t *testing.T) {
-	s := newLocalChaos(t, "control-plane-loss", 1)
+	var s *localChaos
+	var before float64
+	var resume func()
 	const refresh = "oracache_gateway_config_refresh_total"
 	const last = "oracache_gateway_config_last_success_timestamp_seconds"
 	errors := map[string]string{"result": "rpc_error"}
-	url := s.statusURL + "/metrics"
 	read := func(name string, labels map[string]string) float64 {
 		t.Helper()
-		value, err := chaosMetric(s.ctx, url, name, labels)
+		value, err := chaosMetric(s.ctx, s.statusURL+"/metrics", name, labels)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -273,7 +312,7 @@ func TestChaosControlPlaneLoss(t *testing.T) {
 		var value float64
 		waitGeo(t, s.ctx, name+" increase", func(ctx context.Context) error {
 			var err error
-			value, err = chaosMetric(ctx, url, name, labels)
+			value, err = chaosMetric(ctx, s.statusURL+"/metrics", name, labels)
 			if err != nil {
 				return err
 			}
@@ -284,18 +323,27 @@ func TestChaosControlPlaneLoss(t *testing.T) {
 		})
 		return value
 	}
-	before := read(refresh, errors)
-	resume := s.stopNodes(false, "cp-api")
-	s.requireOps(0, "cp_paused", true)
-	after := waitIncrease(refresh, errors, before)
-	s.r.measure("cp_rpc_errors_delta", after-before)
-	stalled := read(last, nil)
-	s.requireOps(0, "failed_refresh", true)
-	s.verify(0, "failed_refresh")
-	start := time.Now()
-	resume()
-	waitIncrease(last, nil, stalled)
-	s.r.measure("cp_refresh_recovery_ms", time.Since(start).Milliseconds())
-	s.requireOps(0, "cp_restored", true)
-	s.verify(0, "cp_restored")
+	runChaosScenario(t,
+		chaosStep{"шлюз загрузил карту маршрутов и публикует метрики обновления", func() {
+			s = newLocalChaos(t, "control-plane-loss", 1)
+			before = read(refresh, errors)
+		}},
+		chaosStep{"приостанавливаем Control Plane", func() {
+			resume = s.stopNodes(false, "cp-api")
+		}},
+		chaosStep{"ошибки обновления не прерывают работу кеша, а после возврата Control Plane карта снова обновляется", func() {
+			s.requireOps(0, "cp_paused", true)
+			after := waitIncrease(refresh, errors, before)
+			s.r.measure("cp_rpc_errors_delta", after-before)
+			stalled := read(last, nil)
+			s.requireOps(0, "failed_refresh", true)
+			s.verify(0, "failed_refresh")
+			start := time.Now()
+			resume()
+			waitIncrease(last, nil, stalled)
+			s.r.measure("cp_refresh_recovery_ms", time.Since(start).Milliseconds())
+			s.requireOps(0, "cp_restored", true)
+			s.verify(0, "cp_restored")
+		}},
+	)
 }

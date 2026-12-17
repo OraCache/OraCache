@@ -2,7 +2,7 @@
 # Called via make test-chaos. A fresh Go process per project avoids shared Ryuk cleanup.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-catalog=$(awk -f integration/e2e/chaos-catalog.awk integration/e2e/features/resilience.feature)
+catalog=$(GOWORK=off go -C integration/e2e run ./cmd/chaos-catalog)
 pr=()
 full=()
 while read -r name group; do

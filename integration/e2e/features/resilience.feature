@@ -1,163 +1,164 @@
-Feature: OraCache survives isolated component failures within its published guarantees
+# language: ru
+Функционал: Работа OraCache при отказах компонентов
 
   @TestChaosLeaderLoss @pr
-  Scenario: A surviving voter takes over after the master leader is killed
-    Given a replicated key has been acknowledged by the current leader
-    When that leader process exits
-    Then a surviving replica routes new operations without losing an acknowledged write
+  Сценарий: Реплика принимает роль лидера после его отказа
+    Дано трёхузловая группа с подтверждёнными записями
+    Когда останавливаем процесс текущего лидера
+    Тогда оставшиеся реплики выбирают лидера и сохраняют подтверждённые записи
 
   @TestChaosQuorumLoss @pr
-  Scenario: A minority cannot serve strict reads or acknowledge writes
-    Given three voters and a healthy gateway
-    When both followers are paused and subsequently resumed
-    Then strict reads and writes fail without quorum and recover with the client journal intact
+  Сценарий: Операции восстанавливаются после возврата кворума
+    Дано три голосующие реплики и рабочий шлюз
+    Когда приостанавливаем две ведомые реплики
+    Тогда строгие операции недоступны до возврата кворума, после которого данные сходятся с журналом
 
   @TestChaosControlPlaneLoss @pr
-  Scenario: A running gateway keeps its last topology during a CP pause
-    Given the gateway holds a valid routing view and CP refresh metrics
-    When CP is paused and resumed
-    Then refresh failures do not stop the cache and successful refreshes resume
+  Сценарий: Шлюз работает по известной карте во время паузы Control Plane
+    Дано шлюз загрузил карту маршрутов и публикует метрики обновления
+    Когда приостанавливаем Control Plane
+    Тогда ошибки обновления не прерывают работу кеша, а после возврата Control Plane карта снова обновляется
 
   @TestChaosRegionPause @pr
-  Scenario: The replica region serves the last delivered cohort during a source pause
-    Given both regions have received the control cohort
-    When every source replica is paused and then resumed
-    Then the replica keeps its delivered values and the cluster reconciles after resumption
+  Сценарий: Реплика обслуживает доставленные записи во время паузы мастера
+    Дано контрольные записи доставлены в оба региона
+    Когда приостанавливаем регион мастера
+    Тогда реплика читает доставленные данные, а после возврата мастера оба региона сходятся с журналом
 
   @TestChaosReplicationVersions @pr
-  Scenario: Retention trims and explicit revision deletes survive an outbox backlog
-    Given a receiver holds an older key and the source can emit immutable mutations
-    When four versions are put during an outage and revisions and a key are removed
-    Then only retained versions remain in both regions and an old delivery is deduplicated
+  Сценарий: Удаления и вытеснение версий сохраняются после доставки очереди
+    Дано в регионе-получателе есть исходный ключ
+    Когда во время разрыва связи записываем четыре версии и удаляем версию и исходный ключ
+    Тогда после восстановления остаются нужные версии, а повторная доставка не возвращает удалённый ключ
 
   @TestChaosIndependentSlaveRecovery @pr
-  Scenario: Replication positions are independent across replica regions
-    Given at least three regions with acknowledged seed data and a drained outbox
-    When all storage processes in each of two receivers are paused at different times and resumed in reverse order
-    Then reachable regions keep advancing and each restored region catches up independently
+  Сценарий: Реплики догоняют мастер независимо друг от друга
+    Дано как минимум три региона с подтверждёнными записями и пустыми очередями
+    Когда по очереди приостанавливаем два региона-реплики и продолжаем писать в мастер
+    Тогда доступные регионы принимают записи, а отключённые по очереди догоняют журнал
 
   @TestChaosGatewayRestart @pr
-  Scenario: The restarted gateway learns the current leader, not the old cached route
-    Given two gateways connected to the same Raft group
-    When one gateway crashes and the leader changes before the gateway restarts
-    Then the other gateway serves traffic and a client can use the restarted gateway
+  Сценарий: Перезапущенный шлюз узнаёт нового лидера
+    Дано два шлюза обслуживают одну группу Raft
+    Когда останавливаем исходный шлюз и меняем лидера при работающем резервном шлюзе
+    Тогда исходный шлюз после запуска обслуживает операции через нового лидера
 
   @TestChaosFollowerLoss
-  Scenario: A group keeps quorum after one follower is killed
-    Given a confirmed baseline in a three-voter group
-    When one follower is killed
-    Then gateway operations and journal reconciliation still succeed
+  Сценарий: Группа сохраняет кворум после отказа одной реплики
+    Дано трёхузловая группа с подтверждёнными записями
+    Когда останавливаем одну ведомую реплику
+    Тогда операции через шлюз проходят и подтверждённые данные совпадают с журналом
 
   @TestChaosPartitionIsolation
-  Scenario: Losing one local shard does not break another
-    Given two independent Raft groups behind the same gateway
-    When successive failures remove quorum and then every voter in one group
-    Then the unaffected group continues strict reads and writes
+  Сценарий: Отказ одного шарда не останавливает другой
+    Дано две независимые группы Raft за одним шлюзом
+    Когда лишив один шард кворума, проверяем второй и останавливаем последнюю реплику первого
+    Тогда второй шард продолжает строгие чтения и записи
 
   @TestChaosRaftLeaderNetworkIsolation
-  Scenario: A live isolated Raft leader cannot create a split brain
-    Given three voters have an independent cluster-only Raft network and confirmed data
-    When the old leader loses only that network while clients can still reach it
-    Then a new term serves the majority, the minority cannot confirm writes, and the old leader catches up after healing
+  Сценарий: Изоляция сети Raft не даёт старому лидеру подтвердить запись
+    Дано три голосующие реплики обмениваются сообщениями Raft по отдельной сети
+    Когда отключаем старого лидера от сети Raft, сохраняя клиентский доступ
+    Тогда большинство обслуживает операции, история линеаризуема, а после восстановления данные сходятся
 
   @TestChaosMembershipAndCPRestart
-  Scenario: A learner replaces an unavailable voter and the CP process restarts
-    Given confirmed client writes and a healthy three-voter group
-    When a follower dies, a learner is added and promoted, its predecessor is removed, and CP exits
-    Then the gateway serves on cached routes, CP loads the new membership before heartbeats, and fresh heartbeats restore routing
+  Сценарий: Control Plane восстанавливает состав группы после замены реплики
+    Дано здоровая трёхузловая группа с подтверждёнными записями
+    Когда заменяем недоступную реплику через learner и останавливаем Control Plane
+    Тогда шлюз работает по сохранённой карте, а Control Plane восстанавливает новый состав до прихода heartbeat
 
   @TestChaosCPDiskExhaustion
-  Scenario: A full CP volume blocks checkpoint writes without stopping cache traffic
-    Given an isolated bounded CP state volume and a previously published topology
-    When the volume reaches ENOSPC and membership changes
-    Then discovery reports the persistence failure, live routing still serves, and freeing the volume restores durable discovery
+  Сценарий: Заполнение тома Control Plane не прерывает работу кеша
+    Дано Control Plane с отдельным ограниченным томом и опубликованной топологией
+    Когда заполняем том и пытаемся сохранить изменение состава группы
+    Тогда discovery сообщает об ошибке, кеш работает, а после освобождения места состав восстанавливается из контрольной точки
 
   @TestChaosStorageMemoryBudget
-  Scenario: A bounded Store evicts by recency, not by process death
-    Given all replicas have a fixed Store budget inside bounded containers
-    When the oldest hot key is touched and new writes exceed the budget
-    Then the cold key is evicted while the touched and newer keys remain readable
+  Сценарий: Хранилище вытесняет данные по давности обращений
+    Дано хранилище с фиксированным лимитом и двумя подтверждёнными ключами
+    Когда читаем более старый ключ и добавляем записи сверх лимита
+    Тогда вытесняется холодный ключ, а прочитанный и новые ключи доступны
 
   @TestChaosStorageContainerOOM
-  Scenario: A cgroup OOM of one follower does not remove quorum
-    Given a three-voter fixture with independently acknowledged values
-    When a dedicated follower reaches its container memory limit
-    Then a cgroup OOM kill is confirmed and both operations and reconciliation succeed on the remaining quorum
+  Сценарий: OOM одного контейнера не лишает группу кворума
+    Дано трёхузловая группа с подтверждёнными записями
+    Когда ограничиваем память одной ведомой реплики и продолжаем запись
+    Тогда подтверждается OOM этого контейнера, а оставшийся кворум обслуживает операции и сверку
 
   @TestChaosRegionPauseLag
-  Scenario: Source pause preserves the distinction between delivered and queued writes
-    Given the replica has a delivered cohort but the source still has pending entries
-    When the source is paused and resumed
-    Then the replica serves only delivered values while isolated and reconciles the full journal afterward
+  Сценарий: Пауза мастера сохраняет различие между доставленными и ожидающими записями
+    Дано реплика получила контрольные записи, а у мастера есть очередь недоставленных записей
+    Когда приостанавливаем регион мастера
+    Тогда реплика читает доставленные данные, а после возврата мастера оба региона сходятся с журналом
 
   @TestChaosRegionKill
-  Scenario: Complete in-memory master loss preserves reads of already delivered data
-    Given the source has replicated the complete acknowledged cohort
-    When all source processes are killed
-    Then replica reads remain available and no unsupported master rebuild is attempted
+  Сценарий: После потери мастера реплика читает доставленные данные
+    Дано контрольные записи доставлены в оба региона
+    Когда останавливаем все процессы региона мастера
+    Тогда реплика читает доставленные данные и фиксирует недоставленные записи
 
   @TestChaosRegionKillLag
-  Scenario: Complete master loss measures the exposure of undelivered data
-    Given a delivered cohort and another cohort acknowledged only in the source region
-    When every source replica is killed
-    Then delivered values remain readable while missing values are attributed to the undelivered cohort
+  Сценарий: Потеря мастера показывает объём недоставленных записей
+    Дано реплика получила контрольные записи, а у мастера есть очередь недоставленных записей
+    Когда останавливаем все процессы региона мастера
+    Тогда реплика читает доставленные данные и фиксирует недоставленные записи
 
   @TestChaosReplicationUpstream
-  Scenario: Delayed replication requests build a recoverable outbox
-    Given both regions have an acknowledged control cohort
-    When Toxiproxy adds upstream latency
-    Then master writes succeed and replica reconciliation reflects the inserted latency
+  Сценарий: Задержка запросов создаёт очередь, которую можно доставить
+    Дано контрольные записи доставлены в оба региона
+    Когда Toxiproxy задерживает запросы репликации, а мастер принимает новые записи
+    Тогда очередь растёт и догоняет журнал с учётом заданной задержки
 
   @TestChaosReplicationDownstream
-  Scenario: A timed-out acknowledgement does not prevent idempotent retry
-    Given a replica can apply requests while replies are delayed
-    When a reply exceeds the sender deadline
-    Then the replica already has the value and the source processes a retry without another mutation
+  Сценарий: Повтор после задержки подтверждения не теряет запись
+    Дано контрольные записи доставлены в оба региона
+    Когда ответ реплики задерживается дольше тайм-аута отправителя
+    Тогда реплика видит запись до подтверждения, а после повтора очереди и данные сходятся
 
   @TestChaosReplicationDisconnect
-  Scenario: Replication drains after all routes to a replica reconnect
-    Given the replica has the control cohort
-    When all three replication routes are blocked and later enabled
-    Then writes accumulate in the source outbox and the replica reconciles every confirmed key
+  Сценарий: Очередь доставляется после восстановления маршрутов репликации
+    Дано контрольные записи доставлены в оба региона
+    Когда блокируем все маршруты к реплике, накапливаем записи и восстанавливаем связь
+    Тогда реплика догоняет мастер по всем подтверждённым ключам
 
   @TestChaosReplicationLeaderChange
-  Scenario: Replication continues when leaders change in both regions
-    Given the proxy path is delayed and the source has pending writes
-    When both old leaders are killed
-    Then new regional leaders drain the backlog and every confirmed key is present
+  Сценарий: Репликация продолжается при смене лидеров в двух регионах
+    Дано контрольные записи доставлены в оба региона
+    Когда создаём очередь задержкой репликации и останавливаем лидеров обоих регионов
+    Тогда новые лидеры доставляют очередь, и подтверждённые данные совпадают с журналом
 
   @TestChaosReplicationBandwidth
-  Scenario: A bandwidth limit affects only the targeted receiver
-    Given healthy independent replication in three or more regions
-    When all routes to one receiver are throttled below the capacity needed for its writes
-    Then only that receiver accumulates a backlog and it catches up after the rate limit is removed
+  Сценарий: Ограничение пропускной способности затрагивает одного получателя
+    Дано независимая репликация в нескольких регионах
+    Когда ограничиваем пропускную способность всех маршрутов одного получателя и продолжаем запись
+    Тогда очередь растёт только у этого получателя и доставляется после снятия ограничения
 
   @TestChaosReplicationPacketLoss
-  Scenario: Actual packet loss on a receiver's isolated link is recoverable
-    Given several regions replicate over separate project-private proxy links
-    When tc netem drops packets on one receiver's proxy-to-sender interfaces
-    Then drop counters rise while other receivers advance and restoring the links drains the backlog
+  Сценарий: Репликация восстанавливается после потери пакетов
+    Дано регионы реплицируются по отдельным маршрутам через прокси
+    Когда tc netem отбрасывает пакеты на маршрутах одного получателя, а мастер продолжает запись
+    Тогда счётчики потерь растут, другие реплики получают записи, а после восстановления очередь доставляется
 
   @TestChaosOutboxOverflowRecovery
-  Scenario: A receiver past outbox retention installs a snapshot and resumes streaming
-    Given one receiver has a value that the master will delete
-    When its outage exceeds the outbox limit while the healthy regions keep acknowledging writes
-    Then it cannot serve stale local reads and after repair it observes both the snapshot and later writes
+  Сценарий: Получатель загружает снимок после переполнения очереди
+    Дано в регионе-получателе есть ключ, который мастер удалит
+    Когда прерываем репликацию и превышаем лимит очереди подтверждёнными записями
+    Тогда отставшая реплика не выдаёт устаревшие данные и получает снимок и последующие записи
 
   @TestChaosDBNotificationLoss
-  Scenario: A lost database notification can leave a stale application cache
-    Given PostgreSQL is the independent source of truth
-    When one notification is dropped and another is delivered
-    Then only the profile with a delivered notification becomes fresh in the reference application
+  Сценарий: Потеря уведомления оставляет старые данные в кеше
+    Дано оба профиля загружены из PostgreSQL и доступны в кеше обоих регионов
+    Когда фиксируем изменение в PostgreSQL, теряем одно уведомление и доставляем другое
+    Тогда обновляется только профиль, для которого доставлено уведомление
 
   @TestChaosDBNotificationDelay
-  Scenario: Releasing a delayed notification restores cache freshness
-    Given both cache regions hold old but consistent profile data
-    When a committed notification is held and then delivered
-    Then both regions become fresh against PostgreSQL without treating a cache miss as an RPC error
+  Сценарий: Доставка задержанного уведомления освежает данные в кеше
+    Дано оба профиля загружены из PostgreSQL и доступны в кеше обоих регионов
+    Когда фиксируем изменение в PostgreSQL, задерживаем одно уведомление и доставляем другое
+    Тогда после доставки задержанного уведомления оба региона читают актуальные данные PostgreSQL
 
   @TestChaosDBNotificationDuplicateReorder
-  Scenario: Out-of-order duplicate invalidations do not resurrect stale profile data
-    Given two committed changes to the same PostgreSQL profile and an older cached value
-    When the newer event, then the older event, then a duplicate are delivered
-    Then the reference subscriber invalidates by key and each refill reads the latest PostgreSQL value
+  Сценарий: Повторы и перестановка уведомлений не возвращают старые данные
+    Дано исходный профиль загружен из PostgreSQL и доступен в кеше обоих регионов
+    Когда фиксируем два изменения профиля и доставляем новое уведомление перед старым и повтором
+    Тогда после каждой инвалидации кеш заново читает последнее значение из PostgreSQL

@@ -42,148 +42,168 @@ func TestChaosDBNotificationDelay(t *testing.T) {
 }
 
 func runDBNotification(t *testing.T, slug string, delayed bool) {
-	r := newChaosReport(t, slug)
-	s := newRegionalStack(t, r, regionalOptions{regions: 2, postgres: true})
-	pg, err := s.stack.ServiceContainer(s.ctx, "postgres")
-	if err != nil {
-		t.Fatal(err)
-	}
-	info, err := pg.Inspect(s.ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.measure("postgres_image", info.Image)
-	r.measure("subscriber", "reference-postgres-outbox")
-	db := profileSource{container: pg.GetContainerID(), prefix: uuid.NewString()}
-	db.sql(s.ctx, t, profilesDDL)
-
-	regions := []profileRegion{{"region-a", s.a}, {"region-b", s.b}}
+	var r *chaosReport
+	var s *regionalStack
+	var db profileSource
+	var regions []profileRegion
+	var sample func()
+	var committed time.Time
+	const eventLog = "SELECT profile || '=' || state FROM changes ORDER BY profile"
 	profiles := []string{"target", "control"}
 	before := map[string]string{}
 	initialRev := map[string]uint64{}
-	for _, name := range profiles {
-		before[name] = db.city(s.ctx, t, name)
-		var warm freshness
-		if db.read(s.ctx, t, regions[0], name, &warm) != before[name] || warm.Refills != 1 {
-			t.Fatal("profile was not loaded from PostgreSQL")
-		}
-		initialRev[name] = warm.RefillRev
-	}
-	s.waitPending(0)
-	for _, region := range regions {
-		for _, name := range profiles {
-			var warm freshness
-			if db.read(s.ctx, t, region, name, &warm) != before[name] || warm.LastCacheRev != initialRev[name] {
-				t.Fatalf("%s: expected both original profiles in local cache", region.name)
-			}
-		}
-	}
-	r.phase("initial-profiles-verified")
-	db.sql(s.ctx, t, "BEGIN; UPDATE profiles SET city = city || '-new'; COMMIT;")
-	committed := time.Now()
-	r.phase("db-commit-acknowledged")
-	const eventLog = "SELECT profile || '=' || state FROM changes ORDER BY profile"
-	if db.sql(s.ctx, t, eventLog) != "control=queued\ntarget=queued" {
-		t.Fatal("expected exactly two committed notifications")
-	}
-	current := map[string]string{}
-	for _, name := range profiles {
-		current[name] = db.city(s.ctx, t, name)
-		if current[name] == before[name] {
-			t.Fatal("profile update not visible in PostgreSQL")
-		}
-	}
-	fault := "dropped"
-	statement := "UPDATE changes SET state='dropped' WHERE profile='target' AND state='queued' RETURNING profile"
-	if delayed {
-		fault = "held"
-		statement = "UPDATE changes SET state='held' WHERE profile='target' AND state='queued' RETURNING profile"
-	}
-	if db.sql(s.ctx, t, statement) != "target" {
-		t.Fatal("target notification fault was not applied")
-	}
-	r.phase("target-event-" + fault)
 	stats := map[string]*freshness{}
-	r.measure("profiles", stats)
-	for _, region := range regions {
-		for _, name := range profiles {
-			stats[region.name+"/"+name] = &freshness{}
-		}
-	}
-	sample := func() {
-		t.Helper()
-		for _, region := range regions {
-			for _, name := range profiles {
-				f := stats[region.name+"/"+name]
-				value := db.read(s.ctx, t, region, name, f)
-				if value != before[name] && value != current[name] {
-					t.Fatalf("%s: unexpected profile content", region.name)
-				}
-				f.observe(time.Since(committed), value == current[name])
-			}
-		}
-	}
-	// Observe both profiles after the commit and before either invalidation.
-	sample()
-	db.consume(s.ctx, t, s.a, "control")
-	s.waitPending(0)
-	if db.sql(s.ctx, t, eventLog) != "control=delivered\ntarget="+fault {
-		t.Fatal("control delivery or injected event fault not confirmed")
-	}
-	r.measure("fault_confirmed", true)
-	r.phase("control-event-delivered")
-	const period = 200 * time.Millisecond
-	const samples = 6
-	r.measure("sample_period_ms", period.Milliseconds())
-	observe := func() {
-		t.Helper()
-		ticker := time.NewTicker(period)
-		defer ticker.Stop()
-		for range samples {
-			select {
-			case <-ticker.C:
-				sample()
-			case <-s.ctx.Done():
-				t.Fatal(s.ctx.Err())
-			}
-		}
-	}
-	observe()
-	for _, region := range regions {
-		probe := stats[region.name+"/target"]
-		stillOld := probe.Stale == probe.Responses && probe.Misses == 0 && probe.LastCacheRev == initialRev["target"]
-		if !stillOld || !stats[region.name+"/control"].Recovered {
-			t.Fatalf("%s: fault did not isolate the target from normal invalidation", region.name)
-		}
-	}
+	whenText := "фиксируем изменение в PostgreSQL, теряем одно уведомление и доставляем другое"
+	thenText := "обновляется только профиль, для которого доставлено уведомление"
 	if delayed {
-		if db.sql(s.ctx, t, "UPDATE changes SET state='queued' WHERE state='held' RETURNING profile") != "target" {
-			t.Fatal("target notification not released")
-		}
-		r.measure("release_after_ms", time.Since(committed).Milliseconds())
-		r.phase("target-event-released")
-		db.consume(s.ctx, t, s.a, "target")
-		s.waitPending(0)
-		if db.sql(s.ctx, t, eventLog) != "control=delivered\ntarget=delivered" {
-			t.Fatal("late notification not acknowledged")
-		}
-		r.phase("target-event-delivered")
-		observe()
+		whenText = "фиксируем изменение в PostgreSQL, задерживаем одно уведомление и доставляем другое"
+		thenText = "после доставки задержанного уведомления оба региона читают актуальные данные PostgreSQL"
 	}
-	s.waitPending(0)
-	for _, name := range profiles {
-		a, b := stats["region-a/"+name], stats["region-b/"+name]
-		if name == "target" && !delayed {
-			continue
-		}
-		rev := max(a.RefillRev, b.RefillRev)
-		freshHits := a.Recovered && b.Recovered && a.LastCacheRev == rev && b.LastCacheRev == rev
-		if !freshHits || a.Refills+b.Refills != 1 || rev <= initialRev[name] {
-			t.Fatal("expected one new revision and stable fresh cache hits in both regions")
-		}
-	}
-	r.measure("observed_ms", time.Since(committed).Milliseconds())
-	r.phase("freshness-verified")
+	runChaosScenario(t,
+		chaosStep{"оба профиля загружены из PostgreSQL и доступны в кеше обоих регионов", func() {
+			r = newChaosReport(t, slug)
+			s = newRegionalStack(t, r, regionalOptions{regions: 2, postgres: true})
+			pg, err := s.stack.ServiceContainer(s.ctx, "postgres")
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, err := pg.Inspect(s.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.measure("postgres_image", info.Image)
+			r.measure("subscriber", "reference-postgres-outbox")
+			db = profileSource{container: pg.GetContainerID(), prefix: uuid.NewString()}
+			db.sql(s.ctx, t, profilesDDL)
+
+			regions = []profileRegion{{"region-a", s.a}, {"region-b", s.b}}
+			for _, name := range profiles {
+				before[name] = db.city(s.ctx, t, name)
+				var warm freshness
+				if db.read(s.ctx, t, regions[0], name, &warm) != before[name] || warm.Refills != 1 {
+					t.Fatal("profile was not loaded from PostgreSQL")
+				}
+				initialRev[name] = warm.RefillRev
+			}
+			s.waitPending(0)
+			for _, region := range regions {
+				for _, name := range profiles {
+					var warm freshness
+					if db.read(s.ctx, t, region, name, &warm) != before[name] || warm.LastCacheRev != initialRev[name] {
+						t.Fatalf("%s: expected both original profiles in local cache", region.name)
+					}
+				}
+			}
+			r.phase("initial-profiles-verified")
+		}},
+		chaosStep{whenText, func() {
+			db.sql(s.ctx, t, "BEGIN; UPDATE profiles SET city = city || '-new'; COMMIT;")
+			committed = time.Now()
+			r.phase("db-commit-acknowledged")
+			if db.sql(s.ctx, t, eventLog) != "control=queued\ntarget=queued" {
+				t.Fatal("expected exactly two committed notifications")
+			}
+			current := map[string]string{}
+			for _, name := range profiles {
+				current[name] = db.city(s.ctx, t, name)
+				if current[name] == before[name] {
+					t.Fatal("profile update not visible in PostgreSQL")
+				}
+			}
+			fault := "dropped"
+			statement := "UPDATE changes SET state='dropped' WHERE profile='target' AND state='queued' RETURNING profile"
+			if delayed {
+				fault = "held"
+				statement = "UPDATE changes SET state='held' WHERE profile='target' AND state='queued' RETURNING profile"
+			}
+			if db.sql(s.ctx, t, statement) != "target" {
+				t.Fatal("target notification fault was not applied")
+			}
+			r.phase("target-event-" + fault)
+			r.measure("profiles", stats)
+			for _, region := range regions {
+				for _, name := range profiles {
+					stats[region.name+"/"+name] = &freshness{}
+				}
+			}
+			sample = func() {
+				t.Helper()
+				for _, region := range regions {
+					for _, name := range profiles {
+						f := stats[region.name+"/"+name]
+						value := db.read(s.ctx, t, region, name, f)
+						if value != before[name] && value != current[name] {
+							t.Fatalf("%s: unexpected profile content", region.name)
+						}
+						f.observe(time.Since(committed), value == current[name])
+					}
+				}
+			}
+			// Observe both profiles after the commit and before either invalidation.
+			sample()
+			db.consume(s.ctx, t, s.a, "control")
+			s.waitPending(0)
+			if db.sql(s.ctx, t, eventLog) != "control=delivered\ntarget="+fault {
+				t.Fatal("control delivery or injected event fault not confirmed")
+			}
+			r.measure("fault_confirmed", true)
+			r.phase("control-event-delivered")
+		}},
+		chaosStep{thenText, func() {
+			const period = 200 * time.Millisecond
+			const samples = 6
+			r.measure("sample_period_ms", period.Milliseconds())
+			observe := func() {
+				t.Helper()
+				ticker := time.NewTicker(period)
+				defer ticker.Stop()
+				for range samples {
+					select {
+					case <-ticker.C:
+						sample()
+					case <-s.ctx.Done():
+						t.Fatal(s.ctx.Err())
+					}
+				}
+			}
+			observe()
+			for _, region := range regions {
+				probe := stats[region.name+"/target"]
+				stillOld := probe.Stale == probe.Responses && probe.Misses == 0 && probe.LastCacheRev == initialRev["target"]
+				if !stillOld || !stats[region.name+"/control"].Recovered {
+					t.Fatalf("%s: fault did not isolate the target from normal invalidation", region.name)
+				}
+			}
+			if delayed {
+				if db.sql(s.ctx, t, "UPDATE changes SET state='queued' WHERE state='held' RETURNING profile") != "target" {
+					t.Fatal("target notification not released")
+				}
+				r.measure("release_after_ms", time.Since(committed).Milliseconds())
+				r.phase("target-event-released")
+				db.consume(s.ctx, t, s.a, "target")
+				s.waitPending(0)
+				if db.sql(s.ctx, t, eventLog) != "control=delivered\ntarget=delivered" {
+					t.Fatal("late notification not acknowledged")
+				}
+				r.phase("target-event-delivered")
+				observe()
+			}
+			s.waitPending(0)
+			for _, name := range profiles {
+				a, b := stats["region-a/"+name], stats["region-b/"+name]
+				if name == "target" && !delayed {
+					continue
+				}
+				rev := max(a.RefillRev, b.RefillRev)
+				freshHits := a.Recovered && b.Recovered && a.LastCacheRev == rev && b.LastCacheRev == rev
+				if !freshHits || a.Refills+b.Refills != 1 || rev <= initialRev[name] {
+					t.Fatal("expected one new revision and stable fresh cache hits in both regions")
+				}
+			}
+			r.measure("observed_ms", time.Since(committed).Milliseconds())
+			r.phase("freshness-verified")
+		}},
+	)
 }
 
 type profileSource struct{ container, prefix string }
@@ -346,58 +366,72 @@ func (db profileSource) read(ctx context.Context, t *testing.T, site profileRegi
 // Deliver IDs [newer, older, newer] for the SAME profile. The reference
 // subscriber invalidates by key, never writes event payloads into the cache.
 func TestChaosDBNotificationDuplicateReorder(t *testing.T) {
-	r := newChaosReport(t, "db-notification-duplicate-reorder")
-	s := newRegionalStack(t, r, regionalOptions{regions: 2, postgres: true})
-	db := profileSource{container: s.serviceID("postgres"), prefix: uuid.NewString()}
-	db.sql(s.ctx, t, profilesDDL)
-	db.sql(s.ctx, t, "ALTER TABLE changes DROP CONSTRAINT changes_pkey; ALTER TABLE changes ADD COLUMN id bigserial PRIMARY KEY;")
-	regions := []profileRegion{{"region-a", s.a}, {"region-b", s.b}}
-	name := "target"
-	seed := db.city(s.ctx, t, name)
-	warm := freshness{}
-	if db.read(s.ctx, t, regions[0], name, &warm) != seed || warm.Refills != 1 {
-		t.Fatal("baseline did not read DB and populate cache")
-	}
-	s.waitPending(0)
-	if db.read(s.ctx, t, regions[1], name, &freshness{}) != seed {
-		t.Fatal("slave not ready")
-	}
-	db.sql(s.ctx, t, "UPDATE profiles SET city='changed-once' WHERE label='target';")
-	db.sql(s.ctx, t, "UPDATE profiles SET city='latest-committed' WHERE label='target';")
-	current := db.city(s.ctx, t, name)
-	if db.sql(s.ctx, t, "SELECT id || ':' || profile FROM changes ORDER BY id") != "1:target\n2:target" || current != "latest-committed" {
-		t.Fatal("notification and PostgreSQL controls do not match")
-	}
-	r.phase("both changes committed but neither notification delivered")
-	for _, region := range regions {
-		if db.read(s.ctx, t, region, name, &freshness{}) != seed {
-			t.Fatalf("%s cache unexpectedly fresh before an invalidation", region.name)
-		}
-	}
-	var deliveries []int
-	start := time.Now()
-	for _, id := range []int{2, 1, 2} {
-		got := db.sql(s.ctx, t, fmt.Sprintf("SELECT profile FROM changes WHERE id=%d", id))
-		if got != name {
-			t.Fatal("unexpected event")
-		}
-		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
-		ack, err := s.a.Delete(ctx, &pb.DeleteRequest{Key: db.prefix + got})
-		cancel()
-		if err != nil || ack.GetStatus() != pb.DeleteStatus_DELETE_STATUS_DELETED || ack.GetServedBy().GetRegion() != "region-a" {
-			t.Fatalf("invalidate ID %d: %s %v", id, ack.GetStatus(), err)
-		}
-		deliveries = append(deliveries, id)
-		r.measure("actual_delivery_order", deliveries)
-		s.waitPending(0)
-		for _, region := range regions {
-			f := freshness{}
-			if db.read(s.ctx, t, region, name, &f) != current {
-				t.Fatalf("old or duplicate notification restored stale data in %s", region.name)
+	const name = "target"
+	var r *chaosReport
+	var s *regionalStack
+	var db profileSource
+	var regions []profileRegion
+	var seed, current string
+	var start time.Time
+	runChaosScenario(t,
+		chaosStep{"исходный профиль загружен из PostgreSQL и доступен в кеше обоих регионов", func() {
+			r = newChaosReport(t, "db-notification-duplicate-reorder")
+			s = newRegionalStack(t, r, regionalOptions{regions: 2, postgres: true})
+			db = profileSource{container: s.serviceID("postgres"), prefix: uuid.NewString()}
+			db.sql(s.ctx, t, profilesDDL)
+			db.sql(s.ctx, t, "ALTER TABLE changes DROP CONSTRAINT changes_pkey; ALTER TABLE changes ADD COLUMN id bigserial PRIMARY KEY;")
+			regions = []profileRegion{{"region-a", s.a}, {"region-b", s.b}}
+			seed = db.city(s.ctx, t, name)
+			warm := freshness{}
+			if db.read(s.ctx, t, regions[0], name, &warm) != seed || warm.Refills != 1 {
+				t.Fatal("baseline did not read DB and populate cache")
 			}
 			s.waitPending(0)
-		}
-	}
-	r.measure("delivery_and_refill_ms", time.Since(start).Milliseconds())
-	r.phase("out-of-order and duplicate deliveries neither resurrected stale content nor prevented refills")
+			if db.read(s.ctx, t, regions[1], name, &freshness{}) != seed {
+				t.Fatal("slave not ready")
+			}
+		}},
+		chaosStep{"фиксируем два изменения профиля и доставляем новое уведомление перед старым и повтором", func() {
+			db.sql(s.ctx, t, "UPDATE profiles SET city='changed-once' WHERE label='target';")
+			db.sql(s.ctx, t, "UPDATE profiles SET city='latest-committed' WHERE label='target';")
+			current = db.city(s.ctx, t, name)
+			if db.sql(s.ctx, t, "SELECT id || ':' || profile FROM changes ORDER BY id") != "1:target\n2:target" || current != "latest-committed" {
+				t.Fatal("notification and PostgreSQL controls do not match")
+			}
+			r.phase("both changes committed but neither notification delivered")
+			for _, region := range regions {
+				if db.read(s.ctx, t, region, name, &freshness{}) != seed {
+					t.Fatalf("%s cache unexpectedly fresh before an invalidation", region.name)
+				}
+			}
+			var deliveries []int
+			start = time.Now()
+			for _, id := range []int{2, 1, 2} {
+				got := db.sql(s.ctx, t, fmt.Sprintf("SELECT profile FROM changes WHERE id=%d", id))
+				if got != name {
+					t.Fatal("unexpected event")
+				}
+				ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+				ack, err := s.a.Delete(ctx, &pb.DeleteRequest{Key: db.prefix + got})
+				cancel()
+				if err != nil || ack.GetStatus() != pb.DeleteStatus_DELETE_STATUS_DELETED || ack.GetServedBy().GetRegion() != "region-a" {
+					t.Fatalf("invalidate ID %d: %s %v", id, ack.GetStatus(), err)
+				}
+				deliveries = append(deliveries, id)
+				r.measure("actual_delivery_order", deliveries)
+				s.waitPending(0)
+				for _, region := range regions {
+					f := freshness{}
+					if db.read(s.ctx, t, region, name, &f) != current {
+						t.Fatalf("old or duplicate notification restored stale data in %s", region.name)
+					}
+					s.waitPending(0)
+				}
+			}
+		}},
+		chaosStep{"после каждой инвалидации кеш заново читает последнее значение из PostgreSQL", func() {
+			r.measure("delivery_and_refill_ms", time.Since(start).Milliseconds())
+			r.phase("out-of-order and duplicate deliveries neither resurrected stale content nor prevented refills")
+		}},
+	)
 }

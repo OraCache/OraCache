@@ -12,8 +12,9 @@ ORACACHE_CHAOS_REGIONS=5 make test-chaos CHAOS_SUITE=full
 CHAOS_SUITE=full bash integration/e2e/run-chaos.sh --list
 ```
 
-Используйте [точное имя теста](chaos-testing.md#матрица), без регулярных
-выражений. `CHAOS_SCENARIO` выбирает один тест независимо от набора. Прогон
+Используйте идентификатор из тега `@TestChaos…` без символа `@`.
+`CHAOS_SCENARIO` выбирает один сценарий независимо от набора. Godog исполняет
+его шаги из [русского файла Gherkin](../integration/e2e/features/resilience.feature). Прогон
 не повторяет упавшие тесты и не останавливает остальные из-за первой ошибки.
 Каждый тест запускается в отдельном процессе с `-tags=e2e,chaos -count=1`.
 Таймаут Go составляет 6 минут, внешний лимит с компиляцией 8 минут. Это

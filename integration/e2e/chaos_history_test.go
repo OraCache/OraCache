@@ -10,6 +10,7 @@ import (
 	"time"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
+	"github.com/anishathalye/porcupine"
 	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -25,81 +26,74 @@ type registerOp struct {
 	End       int64  `json:"end_ns"`
 }
 
-// Exact bounded single-key register oracle. A timed-out mutation may have
-// committed even AFTER the RPC returned; it can be omitted or linearized
-// any time from its invocation through the read-only suffix of the history.
-// A timed-out read has no effects. An accepted response is never optional.
-func registerLinearizable(history []registerOp) bool {
-	valid := make([]registerOp, 0, len(history))
+type registerInput struct{ operation, value string }
+type registerOutput struct{ result, value string }
+
+// A timed-out mutation may be omitted or applied at any point from its
+// invocation through the read-only suffix of the history.
+var registerModel = (&porcupine.NondeterministicModel{
+	Init: func() []any { return []any{""} },
+	Step: func(state, input, output any) []any {
+		value := state.(string)
+		request := input.(registerInput)
+		reply := output.(registerOutput)
+		switch request.operation {
+		case "put":
+			if request.value != "" {
+				switch reply.result {
+				case "ok":
+					return []any{request.value}
+				case "unknown":
+					return []any{value, request.value}
+				}
+			}
+		case "delete":
+			switch reply.result {
+			case "unknown":
+				return []any{value, ""}
+			case "deleted":
+				if value != "" {
+					return []any{""}
+				}
+			case "missing":
+				if value == "" {
+					return []any{""}
+				}
+			}
+		case "get":
+			if reply.value == value && ((reply.result == "hit" && value != "") || (reply.result == "miss" && value == "")) {
+				return []any{value}
+			}
+		}
+		return nil
+	},
+}).ToModel()
+
+func checkRegisterHistory(history []registerOp) porcupine.CheckResult {
+	var lastReturn int64
 	for _, op := range history {
-		switch {
-		case op.Start < 0 || op.End < op.Start:
-			return false
-		case op.Result == "unknown" && op.Operation == "get":
-			continue
+		if op.Start < 0 || op.End < op.Start {
+			return porcupine.Illegal
 		}
-		valid = append(valid, op)
+		lastReturn = max(lastReturn, op.End)
 	}
-	if len(valid) > 16 {
-		return false
-	}
-	precede := make([]uint32, len(valid))
-	var required uint32
-	for i, op := range valid {
-		if op.Result != "unknown" {
-			required |= 1 << i
-		}
-		for j, before := range valid {
-			if before.Result != "unknown" && before.End < op.Start {
-				precede[i] |= 1 << j
-			}
-		}
-	}
-	type state struct {
-		done  uint32
-		value string
-	}
-	memo := map[state]bool{}
-	var visit func(state) bool
-	visit = func(at state) bool {
-		if at.done&required == required {
-			return true
-		}
-		if memo[at] {
-			return false
-		}
-		memo[at] = true
-		for i, op := range valid {
-			bit := uint32(1) << i
-			if at.done&bit != 0 || precede[i]&^at.done != 0 {
+	operations := make([]porcupine.Operation, 0, len(history))
+	for _, op := range history {
+		end := op.End
+		if op.Result == "unknown" {
+			if op.Operation == "get" {
 				continue
 			}
-			next := state{at.done | bit, at.value}
-			switch op.Operation {
-			case "put":
-				if (op.Result != "ok" && op.Result != "unknown") || op.Input == "" {
-					continue
-				}
-				next.value = op.Input
-			case "get":
-				if (op.Result != "hit" && op.Result != "miss") || (at.value == "") != (op.Result == "miss") || op.Value != at.value {
-					continue
-				}
-			case "delete":
-				if op.Result != "unknown" && ((op.Result != "deleted" && op.Result != "missing") || (at.value == "") != (op.Result == "missing")) {
-					continue
-				}
-				next.value = ""
-			default:
-				continue
-			}
-			if visit(next) {
-				return true
-			}
+			end = lastReturn
 		}
-		return false
+		operations = append(operations, porcupine.Operation{
+			Input:  registerInput{operation: op.Operation, value: op.Input},
+			Output: registerOutput{result: op.Result, value: op.Value},
+			Call:   op.Start,
+			Return: end,
+		})
 	}
-	return visit(state{})
+	return porcupine.CheckOperationsTimeout(registerModel, operations, 2*time.Second)
 }
 
 func TestChaosHistoryOracle(t *testing.T) {
@@ -107,21 +101,29 @@ func TestChaosHistoryOracle(t *testing.T) {
 	timeout := registerOp{Operation: "put", Input: "maybe", Result: "unknown", Start: 3, End: 4}
 	first := registerOp{Operation: "get", Value: "seed", Result: "hit", Start: 5, End: 6}
 	second := registerOp{Operation: "get", Value: "maybe", Result: "hit", Start: 7, End: 8}
-	if !registerLinearizable([]registerOp{seed, timeout, first, second}) {
+	if checkRegisterHistory([]registerOp{seed, timeout, first, second}) != porcupine.Ok {
 		t.Fatal("possible late commit rejected")
 	}
-	if !registerLinearizable([]registerOp{seed, timeout, first, first}) {
+	if checkRegisterHistory([]registerOp{seed, timeout, first, first}) != porcupine.Ok {
 		t.Fatal("possible omitted mutation rejected")
 	}
-	if registerLinearizable([]registerOp{seed, timeout, first, {Operation: "get", Value: "fabricated", Result: "hit", Start: 7, End: 8}}) {
+	if checkRegisterHistory([]registerOp{seed, timeout, first, {Operation: "get", Value: "fabricated", Result: "hit", Start: 7, End: 8}}) != porcupine.Illegal {
 		t.Fatal("invented value passed")
 	}
 	del := registerOp{Operation: "delete", Result: "deleted", Start: 3, End: 4}
-	if registerLinearizable([]registerOp{seed, del, first}) {
+	if checkRegisterHistory([]registerOp{seed, del, first}) != porcupine.Illegal {
 		t.Fatal("stale read after acknowledged delete passed")
 	}
-	if !registerLinearizable([]registerOp{seed, del, {Operation: "get", Result: "miss", Start: 5, End: 6}}) {
+	if checkRegisterHistory([]registerOp{seed, del, {Operation: "get", Result: "miss", Start: 5, End: 6}}) != porcupine.Ok {
 		t.Fatal("confirmed deletion rejected")
+	}
+	del.Result = "unknown"
+	miss := registerOp{Operation: "get", Result: "miss", Start: 7, End: 8}
+	if checkRegisterHistory([]registerOp{seed, del, first, miss}) != porcupine.Ok {
+		t.Fatal("possible late deletion rejected")
+	}
+	if checkRegisterHistory([]registerOp{seed, del, miss, {Operation: "get", Result: "hit", Value: "seed", Start: 9, End: 10}}) != porcupine.Illegal {
+		t.Fatal("a timed-out deletion was allowed to resurrect a key")
 	}
 }
 
@@ -216,8 +218,10 @@ func (s *localChaos) recordRegisterHistory(history []registerOp) {
 	if known["put"] == 0 || known["get"] == 0 || known["delete"] == 0 || history[len(history)-1].Result == "unknown" {
 		s.t.Fatalf("not enough confirmed observations in register history: %+v", known)
 	}
-	if !registerLinearizable(history) {
-		s.t.Fatal("master history is not linearizable; see register_history")
+	result := checkRegisterHistory(history)
+	s.r.measure("porcupine_result", string(result))
+	if result != porcupine.Ok {
+		s.t.Fatalf("Porcupine result for master register: %s (see register_history)", result)
 	}
-	s.r.phase("bounded master history is linearizable; uncertain writes were modeled as pending")
+	s.r.phase("Porcupine confirmed the master register history")
 }
