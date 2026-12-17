@@ -7,6 +7,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"os/exec"
+	"path"
+	"strings"
 	"testing"
 	"time"
 
@@ -118,18 +122,70 @@ func TestChaosStorageContainerOOM(t *testing.T) {
 			t.Fatalf("write %d with constrained follower: %v", i+1, err)
 		}
 	}
+	var evidence string
+	var kernelErr error
+	readKernelLog := os.Getenv("ORACACHE_CHAOS_KERNEL_OOM") == "1"
 	waitGeo(t, s.ctx, "follower cgroup OOM termination", func(ctx context.Context) error {
 		info, err := s.docker.ContainerInspect(ctx, id)
 		if err != nil {
 			return err
 		}
-		if info.State == nil || info.State.Running || info.State.ExitCode != 137 || !info.State.OOMKilled {
+		if info.State == nil || info.State.Running || info.State.ExitCode != 137 {
 			return fmt.Errorf("not a confirmed OOM: %+v", info.State)
 		}
-		return nil
+		if info.State.OOMKilled {
+			evidence = "docker_inspect"
+			return nil
+		}
+		// The runner's Docker daemon can miss the OOM notification when the
+		// task exits. Require a kernel OOM record for this exact cgroup.
+		if readKernelLog {
+			readKernelLog = false
+			log, err := exec.CommandContext(ctx, "sudo", "-n", "dmesg", "--color=never").Output()
+			kernelErr = err
+			if err == nil && kernelKilledFixture(string(log), id) {
+				evidence = "kernel_memcg"
+				return nil
+			}
+		}
+		return fmt.Errorf("exit 137 without Docker or matching kernel OOM evidence (kernel log error: %v)", kernelErr)
 	})
 	s.r.measure("to_oom_ms", time.Since(start).Milliseconds())
-	s.r.phase("dedicated follower died with Docker OOMKilled")
+	s.r.measure("oom_confirmation", evidence)
+	s.r.phase("dedicated follower cgroup OOM confirmed")
 	s.requireOps(0, "remaining_quorum_after_oom", true)
 	s.verify(0, "remaining_quorum_after_oom")
+}
+
+func kernelKilledFixture(log, id string) bool {
+	for line := range strings.SplitSeq(log, "\n") {
+		if !strings.Contains(line, "oom-kill:constraint=CONSTRAINT_MEMCG,") ||
+			!strings.Contains(line, ",task=storage-node,") {
+			continue
+		}
+		for field := range strings.SplitSeq(line, ",") {
+			cgroup, ok := strings.CutPrefix(field, "oom_memcg=")
+			if ok && (path.Base(cgroup) == id || path.Base(cgroup) == "docker-"+id+".scope") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestChaosReportKernelOOMEvidence(t *testing.T) {
+	const entry = "[123.456] oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg=/system.slice/docker-follower.scope,task=storage-node,pid=234,uid=65532"
+	if !kernelKilledFixture(entry, "follower") {
+		t.Fatal("expected OOM evidence for the fixture's cgroup")
+	}
+	for _, invalid := range []string{
+		"storage-node exited 137",
+		strings.Replace(entry, "CONSTRAINT_MEMCG", "CONSTRAINT_NONE", 1),
+		strings.Replace(entry, "docker-follower.scope", "docker-other.scope", 1),
+		strings.Replace(entry, "task=storage-node", "task=other", 1),
+	} {
+		if kernelKilledFixture(invalid, "follower") {
+			t.Fatalf("unexpected OOM confirmation: %s", invalid)
+		}
+	}
 }

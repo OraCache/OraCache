@@ -82,7 +82,7 @@ Feature: OraCache survives isolated component failures within its published guar
   Scenario: A cgroup OOM of one follower does not remove quorum
     Given a three-voter fixture with independently acknowledged values
     When a dedicated follower reaches its container memory limit
-    Then Docker reports an OOM kill and both operations and reconciliation succeed on the remaining quorum
+    Then a cgroup OOM kill is confirmed and both operations and reconciliation succeed on the remaining quorum
 
   @TestChaosRegionPauseLag
   Scenario: Source pause preserves the distinction between delivered and queued writes

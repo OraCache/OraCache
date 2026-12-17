@@ -47,7 +47,7 @@ Go и свой Compose проект. Для повторного запуска 
 | `MembershipAndCPRestart` | | Add learner, promotion и удаление недоступной реплики при живом кворуме и клиентских запросах. Затем kill/start CP: Gateway жив, membership восстанавливается из файла до новых heartbeat. |
 | `CPDiskExhaustion` | | ENOSPC на отдельном томе CP размером 4 МиБ. HTTP SD возвращает 503, live membership и клиентские операции продолжаются; после освобождения места проверяем запись checkpoint и повторный запуск. |
 | `StorageMemoryBudget` | | Лимит Store отделен от лимита контейнера. После чтения старого ключа и заполнения кеша выпадает холодный, а не только самый ранний ключ. |
-| `StorageContainerOOM` | | Снижаем лимит cgroup только у disposable follower. Подтверждение отказа: Docker `OOMKilled=true`, а не просто код 137. Сверяем оставшийся кворум и данные. |
+| `StorageContainerOOM` | | Ограничиваем память только у выделенного follower. OOM подтверждаем по `OOMKilled=true` или по записи ядра о cgroup этого контейнера на GitHub Actions. Сверяем оставшийся кворум и данные. |
 | `ReplicationBandwidth`, `ReplicationPacketLoss` | | Toxiproxy ограничивает скорость; tc/netem в отдельном namespace отбрасывает пакеты. У одного получателя копится очередь, другие продвигаются, после снятия отказа догоняют все. |
 | `OutboxOverflowRecovery` | | Используем сценарий нагрузки из обычного E2E. Master пишет, здоровые регионы продолжают принимать изменения, отставший уходит на fallback. Наблюдаем стадию импорта snapshot и запись после фиксации его границы. |
 | `DBNotificationLoss`, `DBNotificationDelay`, `DBNotificationDuplicateReorder` | | Отдельный эталонный стенд: PostgreSQL и реальный OraCache, тестовое приложение и подписчик. Это не проверка клиентского приложения команды. |

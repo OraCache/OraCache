@@ -101,6 +101,7 @@ jobs:
         env:
           CHAOS_SUITE: full
           ORACACHE_CHAOS_REGIONS: ${{ matrix.regions }}
+          ORACACHE_CHAOS_KERNEL_OOM: '1'
         run: make test-chaos
       - name: Measure one independent pair
         if: matrix.pair != 0
