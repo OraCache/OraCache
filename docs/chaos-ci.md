@@ -5,9 +5,11 @@
 `make test-e2e`. Для первого прогона нужен доступ к образам и Go-модулям.
 
 ```sh
-make test-chaos                              # четыре кандидата для PR
+make test-chaos                              # короткий набор для PR
 make test-chaos CHAOS_SUITE=full             # все сценарии по одному разу
 make test-chaos CHAOS_SCENARIO=TestChaosRegionKillLag
+ORACACHE_CHAOS_REGIONS=5 make test-chaos CHAOS_SUITE=full
+CHAOS_SUITE=full bash integration/e2e/run-chaos.sh --list
 ```
 
 Используйте [точное имя теста](chaos-testing.md#матрица), без регулярных
@@ -35,7 +37,7 @@ ORACACHE_CP_IMAGE=oracache-chaos:local make test-chaos CHAOS_SCENARIO=TestChaosL
 Команда печатает новый каталог `.reports/chaos/run.*/`. Сохраните его целиком:
 
 - `run.json`, `setup.log`: версия кода и инструментов, образ, пределы времени,
-  набор тестов, подготовка общего окружения;
+  набор тестов, число регионов для N-стенда, подготовка общего окружения;
 - `<TestChaos…>/report.json`: параметры, последовательность событий, сверка
   и измерения. `setup_ms` отсчитывается до готовности стенда, `scenario_ms`
   до начала его удаления, `cleanup_ms` до завершения очистки;
@@ -43,6 +45,10 @@ ORACACHE_CP_IMAGE=oracache-chaos:local make test-chaos CHAOS_SCENARIO=TestChaosL
   Go. Если тест не стартовал, вместо ложного успеха создаются отчет
   `incomplete` и неуспешный JUnit; исходные неполные файлы остаются как
   `*.partial`, если они были;
+- `<TestChaos…>/docker/status.json` и `docker/*.log`: статусы и хвосты
+  логов контейнеров только этого Compose-проекта перед очисткой при ошибке;
+- `runner/prerequisites.log` в CI: версия кода, Go, Docker, Compose и
+  свободный диск, даже если упала сборка образа;
 - `summary.md` и `summary.jsonl`: результат по каждому сценарию. Для `pass`
   нужны успешный Go-тест без пропусков, отчет с совпадающими именем и
   образом, длительностями и подтвержденной очисткой. `fail` означает ошибку
@@ -54,7 +60,7 @@ ORACACHE_CP_IMAGE=oracache-chaos:local make test-chaos CHAOS_SCENARIO=TestChaosL
 
 ```sh
 GOWORK=off go -C integration/e2e test -tags=e2e,chaos -count=1 -timeout=90s \
-  -run '^Test(Journal|ChaosReport|MetricRequiresOneMatchingSeries)' .
+  -run '^Test(Journal|ChaosReport|MetricRequiresOneMatchingSeries|ChaosFixtureConfiguration|ChaosHistoryOracle|ChaosGherkinCatalog)' .
 ```
 
 ## GitHub Actions
@@ -62,7 +68,8 @@ GOWORK=off go -C integration/e2e test -tags=e2e,chaos -count=1 -timeout=90s \
 [Chaos](../.github/workflows/chaos.yml) не заменяет [Go](../.github/workflows/go.yml).
 На PR отдельная необязательная задача запускает короткий набор; ошибки видны
 в шаге, таблице и артефактах. По расписанию в 02:17 UTC и вручную в режиме
-`full` запускается полная матрица. Нагрузочный тест не входит в расписание.
+`full` запускается полная матрица. Поле `regions` меняет размер N-стенда.
+Нагрузочный тест не входит в расписание.
 
 На стадии draft PR доступность проверок зависит от настроек Actions.
 [Расписание](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)

@@ -10,6 +10,10 @@ on:
         type: choice
         options: [full, pilot]
         default: full
+      regions:
+        description: Regions for parameterized chaos fixtures (3 to 12)
+        type: number
+        default: 3
 
 permissions:
   contents: read
@@ -19,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     # Advisory only on PRs. The step, per-test results and logs still show failures.
     continue-on-error: ${{ github.event_name == 'pull_request' }}
-    timeout-minutes: 165
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -41,6 +45,16 @@ jobs:
             cmd/oracache/go.sum
             integration/e2e/go.sum
             Makefile
+      - name: Record isolated runner prerequisites
+        run: |
+          mkdir -p .reports/runner
+          {
+            git rev-parse HEAD
+            go version
+            docker version
+            docker compose version
+            df -h .
+          } >.reports/runner/prerequisites.log 2>&1
       - uses: docker/setup-buildx-action@v3
       - name: Build current Control Plane image once
         uses: docker/build-push-action@v6
@@ -61,11 +75,12 @@ jobs:
           tags: ${{ env.ORACACHE_GATEWAY_IMAGE }}
           cache-from: type=gha,scope=oracache-gateway
       - name: Check client journal, reports and metrics
-        run: GOWORK=off go -C integration/e2e test -tags=e2e,chaos -count=1 -timeout=90s -run '^Test(Journal|ChaosReport|MetricRequiresOneMatchingSeries)' .
+        run: GOWORK=off go -C integration/e2e test -tags=e2e,chaos -count=1 -timeout=90s -run '^Test(Journal|ChaosReport|MetricRequiresOneMatchingSeries|ChaosFixtureConfiguration|ChaosHistoryOracle|ChaosGherkinCatalog)' .
       - name: Run independent chaos scenarios
         if: ${{ !cancelled() && matrix.pair == 0 }}
         env:
           CHAOS_SUITE: ${{ github.event_name == 'pull_request' && 'pr' || 'full' }}
+          ORACACHE_CHAOS_REGIONS: ${{ inputs.regions || 3 }}
         run: make test-chaos
       - name: Measure one independent pair
         if: matrix.pair != 0

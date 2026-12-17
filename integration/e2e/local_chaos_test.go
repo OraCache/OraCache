@@ -23,22 +23,27 @@ var localVoters = [][]string{{"node-1", "node-2", "node-3"}, {"node-4", "node-5"
 
 type localChaos struct {
 	*chaosStack
-	cache     pb.CacheGatewayClient
-	statusURL string
-	before    cpRoutes
-	logs      []chaosJournal
-	probes    []localProbe
+	cache      pb.CacheGatewayClient
+	statusURL  string
+	before     cpRoutes
+	logs       []chaosJournal
+	probes     []localProbe
+	extraVoter string
 }
 
 func newLocalChaos(t *testing.T, slug string, partitions int) *localChaos {
 	t.Helper()
-	r := newChaosReport(t, slug)
 	files := []string{"../../compose.cp.yaml"}
 	services := []string{"cp-api", "api-gateway", "node-1", "node-2", "node-3"}
 	if partitions == 2 {
 		files = append(files, "compose.partitions.yaml")
 		services = append(services, localVoters[1]...)
 	}
+	return startLocalChaos(t, newChaosReport(t, slug), partitions, files, services)
+}
+
+func startLocalChaos(t *testing.T, r *chaosReport, partitions int, files, services []string) *localChaos {
+	t.Helper()
 	s := &localChaos{
 		chaosStack: newChaosStack(t, r, files, services...),
 		logs:       make([]chaosJournal, partitions),
@@ -73,6 +78,10 @@ func newLocalChaos(t *testing.T, slug string, partitions int) *localChaos {
 	return s
 }
 
+func (s *localChaos) canServe(p int, node string) bool {
+	return slices.Contains(localVoters[p], node) || (p == 0 && s.extraVoter != "" && node == s.extraVoter)
+}
+
 func (s *localChaos) followers() []string {
 	leader := s.before.Write[0].NodeID
 	return slices.DeleteFunc(slices.Clone(localVoters[0]), func(id string) bool { return id == leader })
@@ -97,7 +106,7 @@ func (s *localChaos) write(ctx context.Context, p int, phase string) (*pb.PutRes
 	if recordErr != nil {
 		s.t.Fatal(recordErr)
 	}
-	if err == nil && (ack.GetStatus() != pb.PutStatus_PUT_STATUS_OK || !slices.Contains(localVoters[p], ack.GetServedBy().GetInstance())) {
+	if err == nil && (ack.GetStatus() != pb.PutStatus_PUT_STATUS_OK || !s.canServe(p, ack.GetServedBy().GetInstance())) {
 		s.t.Fatalf("partition %d: status=%s, served by unexpected node or rejected write", p, ack.GetStatus())
 	}
 	return ack, err
@@ -155,7 +164,7 @@ func (s *localChaos) probe(ctx context.Context, p int, phase string) (bool, bool
 	if readErr == nil && (read.GetStatus() != pb.GetStatus_GET_STATUS_HIT ||
 		read.GetRev() != seed.revision || read.GetLatestRev() != seed.revision ||
 		sha256.Sum256(read.GetData()) != seed.digest || read.GetServedBy().GetRegion() != "region-a" ||
-		read.GetServedBy().GetFailover() || !slices.Contains(localVoters[p], read.GetServedBy().GetInstance())) {
+		read.GetServedBy().GetFailover() || !s.canServe(p, read.GetServedBy().GetInstance())) {
 		s.t.Fatalf("partition %d: %s strict Get returned an incorrect response", p, phase)
 	}
 	return readErr == nil, writeErr == nil

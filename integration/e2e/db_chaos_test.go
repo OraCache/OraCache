@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"context"
+	"fmt"
 	"os/exec"
 	"strings"
 	"testing"
@@ -340,4 +341,63 @@ func (db profileSource) read(ctx context.Context, t *testing.T, site profileRegi
 	}
 	ok = true
 	return p.GetCity()
+}
+
+// Deliver IDs [newer, older, newer] for the SAME profile. The reference
+// subscriber invalidates by key, never writes event payloads into the cache.
+func TestChaosDBNotificationDuplicateReorder(t *testing.T) {
+	r := newChaosReport(t, "db-notification-duplicate-reorder")
+	s := newRegionalStack(t, r, "postgres")
+	db := profileSource{container: s.serviceID("postgres"), prefix: uuid.NewString()}
+	db.sql(s.ctx, t, profilesDDL)
+	db.sql(s.ctx, t, "ALTER TABLE changes DROP CONSTRAINT changes_pkey; ALTER TABLE changes ADD COLUMN id bigserial PRIMARY KEY;")
+	regions := []profileRegion{{"region-a", s.a}, {"region-b", s.b}}
+	name := "target"
+	seed := db.city(s.ctx, t, name)
+	warm := freshness{}
+	if db.read(s.ctx, t, regions[0], name, &warm) != seed || warm.Refills != 1 {
+		t.Fatal("baseline did not read DB and populate cache")
+	}
+	s.waitPending(0)
+	if db.read(s.ctx, t, regions[1], name, &freshness{}) != seed {
+		t.Fatal("slave not ready")
+	}
+	db.sql(s.ctx, t, "UPDATE profiles SET city='changed-once' WHERE label='target';")
+	db.sql(s.ctx, t, "UPDATE profiles SET city='latest-committed' WHERE label='target';")
+	current := db.city(s.ctx, t, name)
+	if db.sql(s.ctx, t, "SELECT id || ':' || profile FROM changes ORDER BY id") != "1:target\n2:target" || current != "latest-committed" {
+		t.Fatal("notification and PostgreSQL controls do not match")
+	}
+	r.phase("both changes committed but neither notification delivered")
+	for _, region := range regions {
+		if db.read(s.ctx, t, region, name, &freshness{}) != seed {
+			t.Fatalf("%s cache unexpectedly fresh before an invalidation", region.name)
+		}
+	}
+	var deliveries []int
+	start := time.Now()
+	for _, id := range []int{2, 1, 2} {
+		got := db.sql(s.ctx, t, fmt.Sprintf("SELECT profile FROM changes WHERE id=%d", id))
+		if got != name {
+			t.Fatal("unexpected event")
+		}
+		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+		ack, err := s.a.Delete(ctx, &pb.DeleteRequest{Key: db.prefix + got})
+		cancel()
+		if err != nil || ack.GetStatus() != pb.DeleteStatus_DELETE_STATUS_DELETED || ack.GetServedBy().GetRegion() != "region-a" {
+			t.Fatalf("invalidate ID %d: %s %v", id, ack.GetStatus(), err)
+		}
+		deliveries = append(deliveries, id)
+		r.measure("actual_delivery_order", deliveries)
+		s.waitPending(0)
+		for _, region := range regions {
+			f := freshness{}
+			if db.read(s.ctx, t, region, name, &f) != current {
+				t.Fatalf("old or duplicate notification restored stale data in %s", region.name)
+			}
+			s.waitPending(0)
+		}
+	}
+	r.measure("delivery_and_refill_ms", time.Since(start).Milliseconds())
+	r.phase("out-of-order and duplicate deliveries neither resurrected stale content nor prevented refills")
 }

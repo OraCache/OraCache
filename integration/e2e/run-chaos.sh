@@ -2,13 +2,15 @@
 # Called via make test-chaos. A fresh Go process per project avoids shared Ryuk cleanup.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-: "${GOTESTSUM:?use make test-chaos}"
-pr=(TestChaosLeaderLoss TestChaosQuorumLoss TestChaosControlPlaneLoss TestChaosRegionPause)
-full=("${pr[@]}" TestChaosFollowerLoss TestChaosPartitionIsolation
-  TestChaosRegionPauseLag TestChaosRegionKill TestChaosRegionKillLag
-  TestChaosReplicationUpstream TestChaosReplicationDownstream
-  TestChaosReplicationDisconnect TestChaosReplicationLeaderChange TestChaosReplicationVersions
-  TestChaosDBNotificationLoss TestChaosDBNotificationDelay)
+catalog=$(awk -f integration/e2e/chaos-catalog.awk integration/e2e/features/resilience.feature)
+pr=()
+full=()
+while read -r name group; do
+  full+=("$name")
+  if [[ $group == pr ]]; then pr+=("$name"); fi
+done <<< "$catalog"
+if [[ ${#pr[@]} == 0 ]]; then echo "Missing @pr scenarios" >&2; exit 2; fi
+
 suite=${CHAOS_SUITE:-pr}
 case "$suite" in
   pr) tests=("${pr[@]}") ;;
@@ -26,6 +28,12 @@ if [[ -n "${CHAOS_SCENARIO:-}" ]]; then
   fi
   suite=single
 fi
+
+if [[ ${1:-} == --list ]]; then
+  printf '%s\n' "${tests[@]}"
+  exit 0
+fi
+: "${GOTESTSUM:?use make test-chaos}"
 
 mkdir -p .reports/chaos
 out=$(mktemp -d "$PWD/.reports/chaos/run.XXXXXXXX")
@@ -59,10 +67,10 @@ if ! prepare >"$out/setup.log" 2>&1; then
 fi
 jq -n --arg revision "$revision" --arg suite "$suite" --arg setup "$setup" \
   --arg image "${ORACACHE_CP_IMAGE:-}" --arg digest "$image_id" --arg source "$source" \
-  --arg started "$started" --arg go "$(go version)" --arg gotestsum "${GOTESTSUM##*/}" \
+  --arg started "$started" --arg regions "${ORACACHE_CHAOS_REGIONS:-3}" --arg go "$(go version)" --arg gotestsum "${GOTESTSUM##*/}" \
   --argjson dirty "$dirty" --argjson setup_s "$SECONDS" --args \
   '{revision:$revision,worktree_dirty:$dirty,started_at:$started,go:$go,gotestsum:$gotestsum,
-    suite:$suite,setup:$setup,setup_s:$setup_s,go_timeout_s:360,wall_timeout_s:480,
+    suite:$suite,requested_regions:$regions,setup:$setup,setup_s:$setup_s,go_timeout_s:360,wall_timeout_s:480,
     image:$image,image_id:$digest,image_source:$source,scenarios:$ARGS.positional}' \
   "${tests[@]}" >"$out/run.json"
 

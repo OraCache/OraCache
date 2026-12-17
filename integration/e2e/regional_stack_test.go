@@ -54,6 +54,10 @@ func newRegionalStack(t *testing.T, r *chaosReport, extra ...string) *regionalSt
 // Validate both the gateway's current route and the source's Raft role before
 // counting outbox entries. A former leader/follower can be arbitrarily stale.
 func (s *regionalStack) pending(ctx context.Context) (float64, error) {
+	return s.pendingTarget(ctx, "region-b")
+}
+
+func (s *regionalStack) pendingTarget(ctx context.Context, target string) (float64, error) {
 	routes, err := readCPRoutes(ctx, s.http, s.routes)
 	if err != nil {
 		return 0, err
@@ -70,7 +74,7 @@ func (s *regionalStack) pending(ctx context.Context) (float64, error) {
 	if role != 1 {
 		return 0, fmt.Errorf("%s is not leader", leader)
 	}
-	return chaosMetric(ctx, endpoint, "oracache_replication_outbox_pending", map[string]string{"target_region": "region-b"})
+	return chaosMetric(ctx, endpoint, "oracache_replication_outbox_pending", map[string]string{"target_region": target})
 }
 
 func (s *regionalStack) waitPending(want int) {

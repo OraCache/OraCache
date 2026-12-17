@@ -63,35 +63,36 @@ func TestRegionReplication(t *testing.T) {
 	t.Run("AfterOutboxOverflow", func(t *testing.T) {
 		s := *stack
 		s.t = t
-		const gone = "obsolete-at-snapshot"
-		seed := s.put(gone, []byte("old"))
-		s.waitVersion(s.b, gone, seed, []byte("old"), seed)
-		s.waitRead(s.bGateway, &pb.GetRequest{Key: gone}, func(r *pb.GetResponse) bool {
-			return r.GetRev() == seed && r.GetServedBy().GetRegion() == "region-b"
-		})
-		resume := s.pauseSlave()
-		s.delete(gone)
-		var latest uint64
-		for i := 1; i <= 9; i++ {
-			latest = s.put("outbox-overflow", fmt.Append(nil, i))
-			s.waitRead(s.c, &pb.GetRequest{Key: "outbox-overflow"}, func(r *pb.GetResponse) bool {
-				return r.GetRev() == latest && r.GetServedBy().GetRegion() == "region-c"
-			})
-			if i == 2 { // Delete and two writes reach the read threshold, below the outbox limit.
-				s.waitRead(s.bGateway, &pb.GetRequest{Key: gone}, func(r *pb.GetResponse) bool {
-					return r.GetStatus() == pb.GetStatus_GET_STATUS_MISS && r.GetServedBy().GetRegion() == "region-a"
-				})
-			}
+		var last struct {
+			key  string
+			data []byte
+			rev  uint64
 		}
-		s.waitRead(s.bGateway, &pb.GetRequest{Key: gone}, func(r *pb.GetResponse) bool {
-			return r.GetStatus() == pb.GetStatus_GET_STATUS_MISS && r.GetServedBy().GetRegion() == "region-a"
-		})
-		resume()
-		s.waitRead(s.bGateway, &pb.GetRequest{Key: gone}, func(r *pb.GetResponse) bool {
-			return r.GetStatus() == pb.GetStatus_GET_STATUS_MISS && r.GetServedBy().GetRegion() == "region-b"
-		})
-		s.waitRead(s.bGateway, &pb.GetRequest{Key: "outbox-overflow"}, func(r *pb.GetResponse) bool {
-			return r.GetRev() == latest && r.GetServedBy().GetRegion() == "region-b"
+		exerciseOutboxOverflow(8, outboxOverflowCase{
+			put: s.put,
+			seed: func(rev uint64, data []byte) {
+				s.waitVersion(s.b, overflowObsolete, rev, data, rev)
+				s.waitRead(s.bGateway, &pb.GetRequest{Key: overflowObsolete}, func(r *pb.GetResponse) bool {
+					return r.GetRev() == rev && r.GetServedBy().GetRegion() == "region-b"
+				})
+			},
+			pause: s.pauseSlave, remove: s.delete,
+			ackWhilePaused: func(n int, key string, rev uint64, data []byte) {
+				last.key, last.rev, last.data = key, rev, data
+				s.waitRead(s.c, &pb.GetRequest{Key: key}, func(r *pb.GetResponse) bool {
+					return r.GetRev() == rev && r.GetServedBy().GetRegion() == "region-c"
+				})
+				if n == 2 {
+					s.waitOverflowFailover()
+				}
+			},
+			overflowed: s.waitOverflowFailover,
+			postResume: func() {
+				s.waitRead(s.bGateway, &pb.GetRequest{Key: overflowObsolete}, func(r *pb.GetResponse) bool {
+					return r.GetStatus() == pb.GetStatus_GET_STATUS_MISS && r.GetServedBy().GetRegion() == "region-b"
+				})
+				s.waitVersion(s.bGateway, last.key, last.rev, last.data, last.rev)
+			},
 		})
 	})
 
@@ -232,6 +233,42 @@ func TestRegionReplication(t *testing.T) {
 			}
 		}
 		t.Fatal("key did not expire in both regions after reads stopped")
+	})
+}
+
+const overflowObsolete = "obsolete-at-snapshot"
+
+type outboxOverflowCase struct {
+	put            func(string, []byte) uint64
+	seed           func(uint64, []byte)
+	pause          func() func()
+	remove         func(string)
+	ackWhilePaused func(int, string, uint64, []byte)
+	overflowed     func()
+	postResume     func()
+}
+
+// Keep the ordinary E2E and chaos workload in lockstep. Only fault
+// injection and observations vary with the particular fixture.
+func exerciseOutboxOverflow(limit int, h outboxOverflowCase) {
+	old := []byte("old")
+	h.seed(h.put(overflowObsolete, old), old)
+	resume := h.pause()
+	h.remove(overflowObsolete)
+	for n := 1; n <= limit+1; n++ {
+		key := fmt.Sprintf("outbox-overflow/%d", n)
+		data := fmt.Append(nil, n)
+		h.ackWhilePaused(n, key, h.put(key, data), data)
+	}
+	h.overflowed()
+	resume()
+	h.postResume()
+}
+
+func (s *replicationStack) waitOverflowFailover() {
+	s.t.Helper()
+	s.waitRead(s.bGateway, &pb.GetRequest{Key: overflowObsolete}, func(r *pb.GetResponse) bool {
+		return r.GetStatus() == pb.GetStatus_GET_STATUS_MISS && r.GetServedBy().GetRegion() == "region-a"
 	})
 }
 

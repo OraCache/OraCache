@@ -4,7 +4,9 @@ package e2e
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,6 +19,7 @@ import (
 	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/api/types/volume"
 	"github.com/docker/docker/client"
+	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/docker/go-connections/nat"
 	"github.com/google/uuid"
 	"github.com/testcontainers/testcontainers-go/modules/compose"
@@ -76,6 +79,9 @@ func newChaosStack(t *testing.T, r *chaosReport, manifests []string, services ..
 	holdComposeSession(t, ctx)
 	t.Cleanup(func() {
 		r.cleanupStarted()
+		if t.Failed() {
+			captureFixtureDiagnostics(t, docker, project)
+		}
 		cleanup, stop := context.WithTimeout(context.Background(), time.Minute)
 		defer stop()
 		// Compose may return nil while a volume was still in use during
@@ -94,6 +100,7 @@ func newChaosStack(t *testing.T, r *chaosReport, manifests []string, services ..
 			}
 			if attempt == 3 {
 				t.Errorf("cleanup left %d project resources (down error=%v)", left, downErr)
+				captureFixtureDiagnostics(t, docker, project)
 			}
 		}
 	})
@@ -235,4 +242,71 @@ func projectResources(ctx context.Context, docker *client.Client, project string
 		return 0, fmt.Errorf("list project volumes: %w", err)
 	}
 	return len(c) + len(n) + len(v.Volumes), nil
+}
+
+// Capture only project-labeled state and the last lines of each disposable
+// service, before teardown. Don't dump environment, mounts or daemon configs.
+func captureFixtureDiagnostics(t *testing.T, docker *client.Client, project string) {
+	t.Helper()
+	report := os.Getenv("ORACACHE_CHAOS_REPORT")
+	if report == "" {
+		return
+	}
+	ctx, stop := context.WithTimeout(context.Background(), 12*time.Second)
+	defer stop()
+	scoped := filters.NewArgs(filters.Arg("label", "com.docker.compose.project="+project))
+	containers, err := docker.ContainerList(ctx, container.ListOptions{All: true, Filters: scoped})
+	if err != nil {
+		t.Logf("collect fixture diagnostics: %v", err)
+		return
+	}
+	dir := filepath.Join(filepath.Dir(report), "docker")
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		t.Logf("create diagnostics directory: %v", err)
+		return
+	}
+	type serviceState struct {
+		Service   string `json:"service"`
+		Status    string `json:"status"`
+		Running   bool   `json:"running"`
+		Paused    bool   `json:"paused"`
+		OOMKilled bool   `json:"oom_killed"`
+		ExitCode  int    `json:"exit_code"`
+	}
+	var states []serviceState
+	for _, c := range containers {
+		service := c.Labels["com.docker.compose.service"]
+		if service == "" || filepath.Base(service) != service || service == "." || service == ".." {
+			continue
+		}
+		state := serviceState{Service: service, Status: c.Status}
+		if info, err := docker.ContainerInspect(ctx, c.ID); err == nil && info.State != nil {
+			state.Running = info.State.Running
+			state.Paused = info.State.Paused
+			state.OOMKilled = info.State.OOMKilled
+			state.ExitCode = info.State.ExitCode
+		}
+		states = append(states, state)
+		rc, err := docker.ContainerLogs(ctx, c.ID, container.LogsOptions{ShowStdout: true, ShowStderr: true, Timestamps: true, Tail: "100"})
+		if err != nil {
+			t.Logf("logs for fixture %s: %v", service, err)
+			continue
+		}
+		f, err := os.Create(filepath.Join(dir, service+".log"))
+		if err == nil {
+			_, err = stdcopy.StdCopy(f, f, io.LimitReader(rc, 128<<10))
+			_ = f.Close()
+		}
+		_ = rc.Close()
+		if err != nil {
+			t.Logf("write fixture %s diagnostic: %v", service, err)
+		}
+	}
+	data, err := json.MarshalIndent(states, "", "  ")
+	if err == nil {
+		err = os.WriteFile(filepath.Join(dir, "status.json"), data, 0600)
+	}
+	if err != nil {
+		t.Logf("serialize fixture states: %v", err)
+	}
 }

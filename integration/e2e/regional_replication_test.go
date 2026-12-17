@@ -155,8 +155,8 @@ func TestChaosReplicationLeaderChange(t *testing.T) {
 	s.delay("", 0)
 }
 
-// Compare the retained sets, not queue length: a queued event references
-// the key's current versions rather than a historical payload.
+// The outbox records immutable mutations, including a DELETE for each
+// automatically trimmed revision and each successful explicit deletion.
 func TestChaosReplicationVersions(t *testing.T) {
 	r := newChaosReport(t, "replication-versions")
 	s := newRegionalStack(t, r)
@@ -197,7 +197,9 @@ func TestChaosReplicationVersions(t *testing.T) {
 	}
 	remove(key, revs[2])
 	remove(removed, 0)
-	s.waitPending(6)
+	// Four puts + one retention deletion + two explicit deletions.
+	const pendingEvents = 7
+	s.waitPending(pendingEvents)
 	s.expectVersion(s.b, "region-b", removed, seed, seed, pb.GetStatus_GET_STATUS_HIT, first)
 	s.expectVersion(s.b, "region-b", key, 0, 0, pb.GetStatus_GET_STATUS_MISS, nil)
 	s.setLink(true)
@@ -215,10 +217,10 @@ func TestChaosReplicationVersions(t *testing.T) {
 	defer cancel()
 	out, err := replica.NewReplicationServiceClient(conn).Replicate(ctx, &replica.ReplicateRequest{
 		SourceRegion: "region-a", TargetRegion: "region-b", StreamId: "region-a/shard-0/replication-1",
-		Entry: &replica.Entry{Id: 1, Key: removed, Versions: []*replica.Version{{Rev: seed, Data: first}}},
+		Entry: &replica.Entry{Id: 1, Key: removed, Mutation: replica.Mutation_MUTATION_PUT, Versions: []*replica.Version{{Rev: seed, Data: first}}},
 	})
-	if err != nil || out.GetAppliedId() != 7 {
-		t.Fatalf("duplicate delivery: grpc=%v watermark=%d, want 7", status.Code(err), out.GetAppliedId())
+	if err != nil || out.GetAppliedId() != 1+pendingEvents {
+		t.Fatalf("duplicate delivery: grpc=%v watermark=%d, want %d", status.Code(err), out.GetAppliedId(), 1+pendingEvents)
 	}
 	r.measure("watermark_after_duplicate", out.GetAppliedId())
 	for _, region := range []struct {

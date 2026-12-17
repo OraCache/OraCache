@@ -5,6 +5,7 @@
 ```sh
 make test-chaos CHAOS_SCENARIO=TestChaosDBNotificationLoss
 make test-chaos CHAOS_SCENARIO=TestChaosDBNotificationDelay
+make test-chaos CHAOS_SCENARIO=TestChaosDBNotificationDuplicateReorder
 ```
 
 [Тесты](../integration/e2e/db_chaos_test.go) используют настоящий PostgreSQL,
@@ -54,6 +55,14 @@ make test-chaos CHAOS_SCENARIO=TestChaosDBNotificationDelay
 по двум регионам. Для скользящего TTL потребуется отдельный запуск с двумя
 одинаково устаревшими профилями: один читать регулярно, второй не трогать
 до конца окна, иначе сам опрос продлит срок жизни записи.
+
+В сценарии `DuplicateReorder` PostgreSQL фиксирует два изменения одного
+профиля. Тест передает ID событий в порядке 2 → 1 → 2. Событие не несет
+значение для записи в кеш: подписчик делает Delete, а cache-aside после
+промаха читает последний коммит из PostgreSQL. Отдельно проверяем локальный
+результат A и B после каждого события. Так обнаруживается воскрешение старых
+данных, но не гарантируется экономия повторных инвалидаций или их дедупликация
+в реальном клиентском consumer.
 
 ## Гибель всех реплик: измерение потерь не равно восстановлению
 
