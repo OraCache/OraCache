@@ -298,10 +298,10 @@ func TestPutAdmissionPreservesStateOnRejection(t *testing.T) {
 	}
 	refused := errors.New("outbox cannot hold the eviction and write")
 	calls := 0
-	admit := func(keys []string) error {
+	admit := func(evicted []string, trimmed []uint64, rev uint64) error {
 		calls++
-		if !slices.Equal(keys, []string{"b", "a"}) {
-			t.Fatalf("affected keys = %v, want [b a]", keys)
+		if !slices.Equal(evicted, []string{"b"}) || len(trimmed) != 0 || rev != 3 {
+			t.Fatalf("evicted = %v, trimmed = %v, rev = %d", evicted, trimmed, rev)
 		}
 		return refused
 	}
@@ -312,9 +312,9 @@ func TestPutAdmissionPreservesStateOnRejection(t *testing.T) {
 	if err != nil || !bytes.Equal(before, after) || calls != 1 {
 		t.Fatalf("rejected write changed values, rev or LRU: calls=%d, err=%v", calls, err)
 	}
-	result, err := s.PutWithAdmission("a", data, nil, func(keys []string) error {
-		if !slices.Equal(keys, []string{"b", "a"}) {
-			t.Fatalf("retry planned different evictions: %v", keys)
+	result, err := s.PutWithAdmission("a", data, nil, func(evicted []string, trimmed []uint64, rev uint64) error {
+		if !slices.Equal(evicted, []string{"b"}) || len(trimmed) != 0 || rev != 3 {
+			t.Fatalf("retry planned different changes: evicted = %v, trimmed = %v, rev = %d", evicted, trimmed, rev)
 		}
 		return nil
 	})

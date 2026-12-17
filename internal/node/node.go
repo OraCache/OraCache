@@ -91,6 +91,7 @@ type Node struct {
 	cfg        Config
 	log        *slog.Logger
 	store      *store.Store
+	machine    *StateMachine
 	inst       *shardraft.Instance
 	grpcLis    net.Listener
 	raftLis    net.Listener
@@ -100,7 +101,7 @@ type Node struct {
 	cpConn     *grpc.ClientConn
 	httpCli    *http.Client
 	once       sync.Once
-	sender     *replication.Sender
+	senders    []*replication.Sender
 	ttlBatcher *ttl.Batcher
 	ttlExpirer *ttl.Expirer
 	reads      *ttl.Buffer
@@ -118,8 +119,18 @@ func New(cfg Config) (*Node, error) {
 	if cfg.CPAddr != "" && cfg.ReadMode != shardraft.Linearizable {
 		return nil, errors.New("node: Control Plane integration requires linearizable reads")
 	}
-	if cfg.Replication.TargetRegion != "" && cfg.CPAddr == "" {
+	if len(cfg.Replication.TargetRegions) != 0 && cfg.CPAddr == "" {
 		return nil, errors.New("node: outgoing replication requires Control Plane discovery")
+	}
+	if limit := shardraft.CheckpointByteLimit(cfg.MaxRaftWireBytes); len(cfg.Replication.TargetRegions) != 0 && limit > 0 {
+		// Leave room for the Store and metadata, including on shards with a
+		// smaller transport limit.
+		if cfg.Replication.OutboxBytesLimit == 0 {
+			cfg.Replication.OutboxBytesLimit = min(replication.DefaultOutboxBytesLimit, max(1, limit/8))
+		}
+		if cfg.Replication.OutboxBytesLimit >= limit {
+			return nil, errors.New("node: replication outbox byte limit must be below the Raft checkpoint limit")
+		}
 	}
 	replState, err := replication.NewState(replication.StateOptions{
 		Region: cfg.Region, ShardID: cfg.ShardID, GroupID: cfg.GroupID,
@@ -171,10 +182,12 @@ func New(cfg Config) (*Node, error) {
 	metrics.RegisterProcessCollectors()
 	raftMetrics := newRaftMetrics(metrics.Prometheus(), n)
 	sm := NewStateMachine(n.store, replState)
-	n.reads = sm.reads
-	if rc.TargetRegion != "" {
-		registerOutboxMetrics(metrics.Prometheus(), cfg, replState.Config().OutboxLimit, sm)
+	if cfg.MaxRaftWireBytes > 0 {
+		sm.snapshotLimit = uint64(cfg.MaxRaftWireBytes)
 	}
+	n.machine = sm
+	n.reads = sm.reads
+	registerOutboxMetrics(metrics.Prometheus(), cfg, sm)
 	n.inst, err = shardraft.NewInstance(shardraft.Config{
 		RegionID: cfg.Region, ShardID: cfg.ShardID, GroupID: cfg.GroupID,
 		PeerID: cfg.PeerID, Peers: raftPeers, Join: cfg.Join, ReadMode: cfg.ReadMode,
@@ -273,20 +286,21 @@ func New(cfg Config) (*Node, error) {
 	if rc.SourceRegion != "" {
 		replicationv1.RegisterReplicationServiceServer(n.grpcSrv, &replication.Receiver{Destination: n.inst})
 	}
-	if rc.TargetRegion != "" {
-		n.sender, err = replication.NewSender(
-			n.inst,
+	for _, target := range rc.TargetRegions {
+		sender, err := replication.NewSender(
+			replicationSource{Instance: n.inst, machine: sm},
 			cfg.Region,
-			rc.TargetRegion,
+			target,
 			cfg.GroupID,
 			cfg.ShardID,
-			n.replicationAddresses,
+			func() []string { return n.replicationAddresses(target) },
 			n.log,
 		)
 		if err != nil {
 			n.shutdown()
 			return nil, err
 		}
+		n.senders = append(n.senders, sender)
 	}
 	return n, nil
 }
@@ -372,6 +386,11 @@ func (n *Node) PartitionStatuses(context.Context) ([]*controlplanev1.PartitionSt
 			wire.Members = append(wire.Members, &controlplanev1.GroupMember{PeerId: peer.ID, NodeId: peer.NodeID, Address: peer.Address, RaftAddress: peer.RaftAddress, Voter: peer.Voter, Learner: peer.Learner, OutgoingVoter: peer.OutgoingVoter})
 		}
 		ps.Membership = wire
+		for _, region := range n.cfg.Replication.TargetRegions {
+			ps.ReplicaReads = append(ps.ReplicaReads, &controlplanev1.ReplicaReadStatus{
+				Region: region, Paused: n.machine.readPaused[region].Load(),
+			})
+		}
 	}
 	return []*controlplanev1.PartitionStatus{ps}, nil
 }
@@ -412,15 +431,17 @@ func (n *Node) Run(ctx context.Context) error {
 					return
 				case <-n.inst.MembershipEvents():
 					n.agent.TriggerHeartbeat()
+				case <-n.machine.readChanged:
+					n.agent.TriggerHeartbeat()
 				}
 			}
 		}()
 		wg.Add(1)
 		go func() { defer wg.Done(); _ = n.agent.Run(ctx) }()
 	}
-	if n.sender != nil {
+	for _, sender := range n.senders {
 		wg.Go(func() {
-			n.sender.Run(ctx)
+			sender.Run(ctx)
 		})
 	}
 
@@ -474,8 +495,8 @@ func (n *Node) shutdown() {
 		if n.cpConn != nil {
 			_ = n.cpConn.Close()
 		}
-		if n.sender != nil {
-			n.sender.Close()
+		for _, sender := range n.senders {
+			sender.Close()
 		}
 	})
 }
@@ -484,12 +505,11 @@ func (n *Node) shutdown() {
 // snapshot. STORAGE_NODE views contain placement, not fresh leader observations:
 // try the configured leader first, then the remaining replicas of this shard.
 // This tolerates elections without changing the config revision or CP API.
-func (n *Node) replicationAddresses() []string {
+func (n *Node) replicationAddresses(target string) []string {
 	c := n.agent.Config()
 	if c == nil || c.MasterRegion() != n.cfg.Region {
 		return nil
 	}
-	target := n.cfg.Replication.TargetRegion
 	r, ok := c.RegionByID(target)
 	if !ok || r.Role != cpconfig.RegionRoleSlave {
 		return nil

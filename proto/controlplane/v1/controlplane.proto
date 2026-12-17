@@ -57,6 +57,13 @@ message PartitionStatus {
   string last_error = 8;
   // Only the current leader publishes an applied, complete configuration.
   GroupMembership membership = 9;
+  // Explicit read decisions for the master group's configured replication targets.
+  repeated ReplicaReadStatus replica_reads = 10;
+}
+
+message ReplicaReadStatus {
+  string region = 1;
+  bool paused = 2;
 }
 
 message GroupMember {
@@ -168,4 +175,6 @@ message PartitionAssignment {
   bool leader_conflict = 10;
   // Optional bootstrap incarnation binding; never inferred from membership.
   string group_id = 11;
+  bool replication_read_paused = 12;
+  bool replication_read_observed = 13;
 }

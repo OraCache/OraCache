@@ -30,27 +30,69 @@ func TestRegionReplication(t *testing.T) {
 		s.t = t
 		first := s.put("versions", []byte("first\x00\xff"))
 		second := s.put("versions", []byte("second"))
-		s.waitVersion("versions", first, []byte("first\x00\xff"), second)
-		s.waitVersion("versions", second, []byte("second"), second)
+		for _, replica := range [][]pb.CacheGatewayClient{s.b, s.c} {
+			s.waitVersion(replica, "versions", first, []byte("first\x00\xff"), second)
+			s.waitVersion(replica, "versions", second, []byte("second"), second)
+		}
 		s.delete("versions")
-		s.waitMissing("versions")
+		s.waitMissing(s.b, "versions")
+		s.waitMissing(s.c, "versions")
 	})
 
 	t.Run("AfterSlavePause", func(t *testing.T) {
 		s := *stack
 		s.t = t
 		seed := s.put("delete-while-paused", []byte("present in B"))
-		s.waitVersion("delete-while-paused", seed, []byte("present in B"), seed)
+		s.waitVersion(s.b, "delete-while-paused", seed, []byte("present in B"), seed)
+		s.waitVersion(s.c, "delete-while-paused", seed, []byte("present in B"), seed)
 
 		resume := s.pauseSlave()
 		first := s.put("written-while-paused", []byte("first"))
 		second := s.put("written-while-paused", []byte("second"))
 		s.delete("delete-while-paused")
+		s.waitVersion(s.c, "written-while-paused", first, []byte("first"), second)
+		s.waitVersion(s.c, "written-while-paused", second, []byte("second"), second)
+		s.waitMissing(s.c, "delete-while-paused")
 		resume()
 
-		s.waitVersion("written-while-paused", first, []byte("first"), second)
-		s.waitVersion("written-while-paused", second, []byte("second"), second)
-		s.waitMissing("delete-while-paused")
+		s.waitVersion(s.b, "written-while-paused", first, []byte("first"), second)
+		s.waitVersion(s.b, "written-while-paused", second, []byte("second"), second)
+		s.waitMissing(s.b, "delete-while-paused")
+	})
+
+	t.Run("AfterOutboxOverflow", func(t *testing.T) {
+		s := *stack
+		s.t = t
+		const gone = "obsolete-at-snapshot"
+		seed := s.put(gone, []byte("old"))
+		s.waitVersion(s.b, gone, seed, []byte("old"), seed)
+		s.waitRead(s.bGateway, &pb.GetRequest{Key: gone}, func(r *pb.GetResponse) bool {
+			return r.GetRev() == seed && r.GetServedBy().GetRegion() == "region-b"
+		})
+		resume := s.pauseSlave()
+		s.delete(gone)
+		var latest uint64
+		for i := 1; i <= 9; i++ {
+			latest = s.put("outbox-overflow", fmt.Append(nil, i))
+			s.waitRead(s.c, &pb.GetRequest{Key: "outbox-overflow"}, func(r *pb.GetResponse) bool {
+				return r.GetRev() == latest && r.GetServedBy().GetRegion() == "region-c"
+			})
+			if i == 2 { // Delete and two writes reach the read threshold, below the outbox limit.
+				s.waitRead(s.bGateway, &pb.GetRequest{Key: gone}, func(r *pb.GetResponse) bool {
+					return r.GetStatus() == pb.GetStatus_GET_STATUS_MISS && r.GetServedBy().GetRegion() == "region-a"
+				})
+			}
+		}
+		s.waitRead(s.bGateway, &pb.GetRequest{Key: gone}, func(r *pb.GetResponse) bool {
+			return r.GetStatus() == pb.GetStatus_GET_STATUS_MISS && r.GetServedBy().GetRegion() == "region-a"
+		})
+		resume()
+		s.waitRead(s.bGateway, &pb.GetRequest{Key: gone}, func(r *pb.GetResponse) bool {
+			return r.GetStatus() == pb.GetStatus_GET_STATUS_MISS && r.GetServedBy().GetRegion() == "region-b"
+		})
+		s.waitRead(s.bGateway, &pb.GetRequest{Key: "outbox-overflow"}, func(r *pb.GetResponse) bool {
+			return r.GetRev() == latest && r.GetServedBy().GetRegion() == "region-b"
+		})
 	})
 
 	t.Run("EvictionReplication", func(t *testing.T) {
@@ -65,25 +107,25 @@ func TestRegionReplication(t *testing.T) {
 
 		oldRev := s.put(oldKey, data)
 		oldLatest := s.put(oldKey, data)
-		s.waitVersion(oldKey, oldRev, data, oldLatest)
-		s.waitVersion(oldKey, oldLatest, data, oldLatest)
+		s.waitVersion(s.b, oldKey, oldRev, data, oldLatest)
+		s.waitVersion(s.b, oldKey, oldLatest, data, oldLatest)
 
 		nextRev := s.put(nextKey, data)
 		nextLatest := s.put(nextKey, data)
-		s.waitVersion(nextKey, nextRev, data, nextLatest)
-		s.waitVersion(nextKey, nextLatest, data, nextLatest)
+		s.waitVersion(s.b, nextKey, nextRev, data, nextLatest)
+		s.waitVersion(s.b, nextKey, nextLatest, data, nextLatest)
 
 		s.waitRead(s.a, &pb.GetRequest{Key: oldKey}, func(r *pb.GetResponse) bool {
 			return r.Status == pb.GetStatus_GET_STATUS_MISS
 		})
-		s.waitMissing(oldKey)
+		s.waitMissing(s.b, oldKey)
 
 		if time.Since(written) >= replicationTestTTL {
 			t.Fatal("eviction verification took too long to distinguish it from TTL")
 		}
 
 		s.delete(nextKey)
-		s.waitMissing(nextKey)
+		s.waitMissing(s.b, nextKey)
 	})
 
 	t.Run("TTL", func(t *testing.T) {
@@ -94,8 +136,8 @@ func TestRegionReplication(t *testing.T) {
 		newData := bytes.Repeat([]byte("b"), 10*1024)
 		oldRev := s.put(hotKey, oldData)
 		newRev := s.put(hotKey, newData)
-		s.waitVersion(hotKey, oldRev, oldData, newRev)
-		s.waitVersion(hotKey, newRev, newData, newRev)
+		s.waitVersion(s.b, hotKey, oldRev, oldData, newRev)
+		s.waitVersion(s.b, hotKey, newRev, newData, newRev)
 		slave := s.waitRead(
 			s.b,
 			&pb.GetRequest{Key: "ttl-test-readiness"},
@@ -158,7 +200,7 @@ func TestRegionReplication(t *testing.T) {
 			t.Fatal("could not identify master leader")
 		}
 		keepHot(2 * replicationTestTTL)
-		s.waitVersion(hotKey, newRev, newData, newRev)
+		s.waitVersion(s.b, hotKey, newRev, newData, newRev)
 		for attempt := 0; attempt < 3; attempt++ {
 			timer := time.NewTimer(replicationTestTTL + 2*time.Second)
 			select {
@@ -194,11 +236,12 @@ func TestRegionReplication(t *testing.T) {
 }
 
 type replicationStack struct {
-	t       *testing.T
-	ctx     context.Context
-	docker  *client.Client
-	compose func(context.Context, ...string) (string, error)
-	a, b    []pb.CacheGatewayClient
+	t        *testing.T
+	ctx      context.Context
+	docker   *client.Client
+	compose  func(context.Context, ...string) (string, error)
+	a, b, c  []pb.CacheGatewayClient
+	bGateway []pb.CacheGatewayClient
 }
 
 func newReplicationStack(t *testing.T) *replicationStack {
@@ -237,7 +280,7 @@ func newReplicationStack(t *testing.T) *replicationStack {
 	}
 
 	override := "services:\n"
-	for _, region := range []string{"a", "b"} {
+	for _, region := range []string{"a", "b", "c"} {
 		for i := 1; i <= 3; i++ {
 			override += fmt.Sprintf(
 				"  %s-%d:\n"+
@@ -268,6 +311,8 @@ func newReplicationStack(t *testing.T) *replicationStack {
 			"COMPOSE_PROFILES=",
 			"ORACACHE_CP_IMAGE="+image,
 			"ORACACHE_REPLICATION_PORT=0",
+			"ORACACHE_OUTBOX_LIMIT=8",
+			"ORACACHE_READ_LAG_LIMIT=3",
 		)
 
 		data, err := cmd.Output()
@@ -318,6 +363,7 @@ func newReplicationStack(t *testing.T) *replicationStack {
 		ctx,
 		"up", "-d", "--no-build", "--wait", "--wait-timeout", "60",
 		"cp-api", "a-1", "a-2", "a-3", "b-1", "b-2", "b-3",
+		"c-1", "c-2", "c-3", "api-gateway-b", "api-gateway-c",
 	); err != nil {
 		t.Fatalf("compose up: %v\n%s", err, data)
 	}
@@ -352,10 +398,49 @@ func newReplicationStack(t *testing.T) *replicationStack {
 		}
 	}
 
-	s.waitRead(s.b, &pb.GetRequest{Key: "readiness"}, func(r *pb.GetResponse) bool {
-		return r.Status == pb.GetStatus_GET_STATUS_MISS
-	})
+	for _, gateway := range []struct {
+		name string
+		out  *[]pb.CacheGatewayClient
+	}{{"api-gateway-b", &s.bGateway}, {"api-gateway-c", &s.c}} {
+		endpoint, err := compose(ctx, "port", gateway.name, "28080")
+		if err != nil {
+			t.Fatalf("compose port %s: %v\n%s", gateway.name, err, endpoint)
+		}
+		conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		*gateway.out = []pb.CacheGatewayClient{pb.NewCacheGatewayClient(conn)}
+	}
+	s.waitForReplication()
 	return s
+}
+
+func (s *replicationStack) waitForReplication() {
+	s.t.Helper()
+	const key = "replication-readiness"
+	rev := s.put(key, []byte("ready"))
+	read := &pb.GetRequest{Key: key, Rev: rev, Hints: &pb.RoutingHints{LocalOnly: true}}
+	// A read on the master refreshes the probe's TTL while the sender is
+	// still discovering the replicas. Each gateway must serve the probe locally.
+	s.waitRead(s.a, read, func(master *pb.GetResponse) bool {
+		if master.GetStatus() != pb.GetStatus_GET_STATUS_HIT || master.GetRev() != rev {
+			return false
+		}
+		for _, gateway := range []pb.CacheGatewayClient{s.bGateway[0], s.c[0]} {
+			ctx, cancel := context.WithTimeout(s.ctx, time.Second)
+			got, err := gateway.Get(ctx, read)
+			cancel()
+			if err != nil || got.GetStatus() != pb.GetStatus_GET_STATUS_HIT || got.GetRev() != rev {
+				return false
+			}
+		}
+		return true
+	})
+	s.delete(key)
+	s.waitMissing(s.bGateway, key)
+	s.waitMissing(s.c, key)
 }
 
 func (s *replicationStack) containerID(service string) string {
@@ -405,17 +490,17 @@ func (s *replicationStack) delete(key string) {
 	}
 }
 
-func (s *replicationStack) waitVersion(key string, rev uint64, data []byte, latest uint64) {
+func (s *replicationStack) waitVersion(clients []pb.CacheGatewayClient, key string, rev uint64, data []byte, latest uint64) {
 	s.t.Helper()
-	s.waitRead(s.b, &pb.GetRequest{Key: key, Rev: rev}, func(r *pb.GetResponse) bool {
+	s.waitRead(clients, &pb.GetRequest{Key: key, Rev: rev, Hints: &pb.RoutingHints{LocalOnly: true}}, func(r *pb.GetResponse) bool {
 		return r.Status == pb.GetStatus_GET_STATUS_HIT && r.Rev == rev &&
 			r.LatestRev == latest && bytes.Equal(r.Data, data)
 	})
 }
 
-func (s *replicationStack) waitMissing(key string) {
+func (s *replicationStack) waitMissing(clients []pb.CacheGatewayClient, key string) {
 	s.t.Helper()
-	s.waitRead(s.b, &pb.GetRequest{Key: key}, func(r *pb.GetResponse) bool {
+	s.waitRead(clients, &pb.GetRequest{Key: key, Hints: &pb.RoutingHints{LocalOnly: true}}, func(r *pb.GetResponse) bool {
 		return r.Status == pb.GetStatus_GET_STATUS_MISS
 	})
 }

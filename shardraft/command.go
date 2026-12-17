@@ -24,6 +24,16 @@ const (
 	opReadOutbox
 	opAckOutbox
 	opReplicate
+	// IDs 9–12 were used by both the snapshot and TTL implementations
+	// before they were merged. Keep those IDs reserved for replay.
+	legacyOp9
+	legacyOp10
+	legacyOp11
+	legacyOp12
+	opBeginResync
+	opConfirmSnapshot
+	opInstallSnapshot
+	opProbeSnapshot
 	opPutWithExpiration
 	opBatchPutWithExpiration
 	opTouchBatch
@@ -53,8 +63,16 @@ func decodeCommand(data []byte) (operation, requestID, []byte, error) {
 	}
 
 	op := operation(data[1])
+	payload := data[commandHeader:]
 	switch op {
+	case legacyOp9, legacyOp10, legacyOp11, legacyOp12:
+		var err error
+		op, err = decodeLegacyOperation(op, payload)
+		if err != nil {
+			return 0, id, nil, err
+		}
 	case opPut, opDelete, opBatchPut, opAckOutbox, opReplicate,
+		opBeginResync, opConfirmSnapshot, opInstallSnapshot,
 		opPutWithExpiration, opBatchPutWithExpiration, opTouchBatch, opExpire:
 	default:
 		return 0, id, nil, fmt.Errorf("invalid replicated operation %d", op)
@@ -64,7 +82,24 @@ func decodeCommand(data []byte) (operation, requestID, []byte, error) {
 	if binary.BigEndian.Uint64(id[:8]) == 0 || binary.BigEndian.Uint64(id[8:]) == 0 {
 		return 0, id, nil, fmt.Errorf("invalid proposal ID")
 	}
-	return op, id, data[commandHeader:], nil
+	return op, id, payload, nil
+}
+
+// Each legacy TTL request has a required positive integer deadline or cutoff.
+// A snapshot request at the same ID has a string region instead of the cutoff
+// or a different protobuf shape. The old probe was never written to Raft.
+func decodeLegacyOperation(op operation, payload []byte) (operation, error) {
+	ttlOp := opPutWithExpiration + (op - legacyOp9)
+	if _, err := decodeRequest(ttlOp, payload); err == nil {
+		return ttlOp, nil
+	}
+	if op != legacyOp12 {
+		snapshotOp := opBeginResync + (op - legacyOp9)
+		if _, err := decodeRequest(snapshotOp, payload); err == nil {
+			return snapshotOp, nil
+		}
+	}
+	return 0, fmt.Errorf("invalid legacy replicated operation %d", op)
 }
 
 func decodeRequest(op operation, data []byte) (proto.Message, error) {
@@ -86,6 +121,12 @@ func decodeRequest(op operation, data []byte) (proto.Message, error) {
 		message = &rpb.AckOutboxRequest{}
 	case opReplicate:
 		message = &rpb.ReplicateRequest{}
+	case opBeginResync:
+		message = &rpb.BeginResyncRequest{}
+	case opConfirmSnapshot:
+		message = &rpb.ConfirmSnapshotRequest{}
+	case opInstallSnapshot, opProbeSnapshot:
+		message = &rpb.InstallSnapshotRequest{}
 	case opPutWithExpiration:
 		message = &spb.PutWithExpirationRequest{}
 	case opBatchPutWithExpiration:
@@ -126,6 +167,21 @@ func validateRequest(message proto.Message) error {
 				return bad()
 			}
 			prev = v.Rev
+		}
+	case *rpb.BeginResyncRequest:
+		if r.TargetRegion == "" {
+			return bad()
+		}
+	case *rpb.ConfirmSnapshotRequest:
+		if r.TargetRegion == "" || r.Point.GetGeneration() == 0 {
+			return bad()
+		}
+	case *rpb.InstallSnapshotRequest:
+		if r.SourceRegion == "" || r.SourceGroupId == "" || r.TargetRegion == "" {
+			return bad()
+		}
+		if r.Phase != rpb.SnapshotPhase_SNAPSHOT_PHASE_PROBE && (r.TargetGroupId == "" || r.Point.GetGeneration() == 0) {
+			return bad()
 		}
 	case *pb.GetRequest:
 		if r.Key == "" {
@@ -208,7 +264,7 @@ func (n *Instance) execute(message proto.Message) (response proto.Message, err e
 	switch r := message.(type) {
 	case *rpb.ReadOutboxRequest:
 		if sm, ok := n.cache.(ReplicationStateMachine); ok {
-			return sm.ReadOutbox()
+			return sm.ReadOutbox(r)
 		}
 		return nil, status.Error(codes.FailedPrecondition, "replication is not configured")
 	case *rpb.AckOutboxRequest:
@@ -219,6 +275,21 @@ func (n *Instance) execute(message proto.Message) (response proto.Message, err e
 	case *rpb.ReplicateRequest:
 		if sm, ok := n.cache.(ReplicationStateMachine); ok {
 			return sm.Replicate(r)
+		}
+		return nil, status.Error(codes.FailedPrecondition, "replication is not configured")
+	case *rpb.BeginResyncRequest:
+		if sm, ok := n.cache.(ReplicationSnapshotStateMachine); ok {
+			return sm.BeginResync(r)
+		}
+		return nil, status.Error(codes.FailedPrecondition, "replication is not configured")
+	case *rpb.ConfirmSnapshotRequest:
+		if sm, ok := n.cache.(ReplicationSnapshotStateMachine); ok {
+			return sm.ConfirmSnapshot(r)
+		}
+		return nil, status.Error(codes.FailedPrecondition, "replication is not configured")
+	case *rpb.InstallSnapshotRequest:
+		if sm, ok := n.cache.(ReplicationSnapshotStateMachine); ok {
+			return sm.InstallSnapshot(r)
 		}
 		return nil, status.Error(codes.FailedPrecondition, "replication is not configured")
 	case *pb.GetRequest:

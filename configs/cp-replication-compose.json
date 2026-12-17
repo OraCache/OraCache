@@ -3,7 +3,8 @@
   "partition_count": 1,
   "regions": [
     {"id": "region-a", "role": "master"},
-    {"id": "region-b", "role": "slave"}
+    {"id": "region-b", "role": "slave"},
+    {"id": "region-c", "role": "slave"}
   ],
   "nodes": [
     {"id": "a-1", "region": "region-a", "address": "a-1:28091", "raft_address": "http://a-1:28191/raft"},
@@ -11,10 +12,14 @@
     {"id": "a-3", "region": "region-a", "address": "a-3:28091", "raft_address": "http://a-3:28191/raft"},
     {"id": "b-1", "region": "region-b", "address": "b-1:28091", "raft_address": "http://b-1:28191/raft"},
     {"id": "b-2", "region": "region-b", "address": "b-2:28091", "raft_address": "http://b-2:28191/raft"},
-    {"id": "b-3", "region": "region-b", "address": "b-3:28091", "raft_address": "http://b-3:28191/raft"}
+    {"id": "b-3", "region": "region-b", "address": "b-3:28091", "raft_address": "http://b-3:28191/raft"},
+    {"id": "c-1", "region": "region-c", "address": "c-1:28091", "raft_address": "http://c-1:28191/raft"},
+    {"id": "c-2", "region": "region-c", "address": "c-2:28091", "raft_address": "http://c-2:28191/raft"},
+    {"id": "c-3", "region": "region-c", "address": "c-3:28091", "raft_address": "http://c-3:28191/raft"}
   ],
   "partitions": [
     {"partition_id": 0, "region": "region-a", "group_id": "region-a/shard-0/replication-1", "leader_node_id": "a-1", "replica_node_ids": ["a-1", "a-2", "a-3"]},
-    {"partition_id": 0, "region": "region-b", "group_id": "region-b/shard-0/replication-1", "leader_node_id": "b-1", "replica_node_ids": ["b-1", "b-2", "b-3"]}
+    {"partition_id": 0, "region": "region-b", "group_id": "region-b/shard-0/replication-1", "leader_node_id": "b-1", "replica_node_ids": ["b-1", "b-2", "b-3"]},
+    {"partition_id": 0, "region": "region-c", "group_id": "region-c/shard-0/replication-1", "leader_node_id": "c-1", "replica_node_ids": ["c-1", "c-2", "c-3"]}
   ]
 }

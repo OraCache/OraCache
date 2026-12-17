@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"sync/atomic"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
+	rpb "github.com/OraCache/oracache/gen/replication/v1"
 	"github.com/OraCache/oracache/internal/replication"
 	"github.com/OraCache/oracache/internal/store"
 	"github.com/OraCache/oracache/internal/ttl"
@@ -21,11 +23,8 @@ import (
 
 // StateMachine adapts the versioned LRU store to shardraft.StateMachine.
 //
-// Determinism contract for replication: Raft serves Get on one replica only,
-// while Put and Delete are applied on all replicas. Get therefore uses
-// Store.Peek and never promotes a key. LRU order, and so eviction, is driven
-// exclusively by replicated writes. Reading a key does not keep it alive; this
-// is a documented PoC semantic (see docs/architecture).
+// Get reads without directly changing LRU. Successful reads are buffered
+// and applied through the master's Raft log to update LRU and expiration.
 //
 // Revisions are the store's global sequence: strictly increasing and never
 // reused, but not dense per key. expected_rev follows the protobuf contract
@@ -33,7 +32,13 @@ import (
 type StateMachine struct {
 	s             *store.Store
 	replication   *replication.State
-	outboxPending atomic.Int64
+	outboxPending map[string]*atomic.Uint64
+	readPaused    map[string]*atomic.Bool
+	readChanged   chan struct{}
+	snapshotMu    sync.RWMutex
+	snapshots     map[string]preparedSnapshot
+	importing     *snapshotImport
+	snapshotLimit uint64
 	reads         *ttl.Buffer
 }
 
@@ -41,10 +46,24 @@ var _ shardraft.StateMachine = (*StateMachine)(nil)
 
 // NewStateMachine wraps s. The store must be private to the Raft instance.
 func NewStateMachine(s *store.Store, replication *replication.State) *StateMachine {
-	return &StateMachine{s: s, replication: replication, reads: ttl.NewBuffer(ttl.DefaultBufferCapacity)}
+	pending := make(map[string]*atomic.Uint64)
+	paused := make(map[string]*atomic.Bool)
+	for _, target := range replication.Config().TargetRegions {
+		pending[target] = new(atomic.Uint64)
+		pending[target].Store(replication.Pending(target))
+		paused[target] = new(atomic.Bool)
+		paused[target].Store(replication.ReadPaused(target))
+	}
+	return &StateMachine{s: s, replication: replication, outboxPending: pending, readPaused: paused,
+		readChanged: make(chan struct{}, 1),
+		snapshots:   make(map[string]preparedSnapshot), snapshotLimit: uint64(shardraft.DefaultMaxWireBytes),
+		reads: ttl.NewBuffer(ttl.DefaultBufferCapacity)}
 }
 
 func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOption) (*pb.GetResponse, error) {
+	if m.importing != nil {
+		return nil, status.Error(codes.Unavailable, "replica is installing a replication snapshot")
+	}
 	if r.GetKey() == "" {
 		return nil, errEmptyKey
 	}
@@ -76,11 +95,14 @@ func (m *StateMachine) put(r *pb.PutRequest, expiresAt int64) (*pb.PutResponse, 
 	if err := m.replication.CanWrite(); err != nil {
 		return nil, err
 	}
+	var admit func([]string, []uint64, uint64) error
+	if len(m.outboxPending) != 0 {
+		admit = func(evicted []string, trimmed []uint64, rev uint64) error {
+			return m.replication.EnqueuePut(r.Key, rev, r.Data, evicted, trimmed)
+		}
+	}
 	var res store.PutResult
 	var err error
-	admit := func(keys []string) error {
-		return m.replication.Enqueue(keys...)
-	}
 	if expiresAt > 0 {
 		res, err = m.s.PutWithExpirationAndAdmission(
 			r.Key, r.Data, r.ExpectedRev, expiresAt, admit,
@@ -98,7 +120,7 @@ func (m *StateMachine) put(r *pb.PutRequest, expiresAt int64) (*pb.PutResponse, 
 	}
 	switch res.Status {
 	case store.PutOK:
-		m.outboxPending.Store(int64(m.replication.Pending()))
+		m.updateOutboxMetrics()
 		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_OK, Rev: res.Rev}, nil
 	case store.PutConflict:
 		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_CONFLICT, Rev: res.Rev}, nil
@@ -115,10 +137,8 @@ func (m *StateMachine) Delete(_ context.Context, r *pb.DeleteRequest, _ ...grpc.
 		return nil, err
 	}
 	if m.s.Delete(r.Key, r.Rev) {
-		if err := m.replication.Enqueue(r.Key); err != nil {
-			return nil, err
-		}
-		m.outboxPending.Store(int64(m.replication.Pending()))
+		m.replication.Enqueue(r.Key, rpb.Mutation_MUTATION_DELETE, r.Rev, nil)
+		m.updateOutboxMetrics()
 		return &pb.DeleteResponse{Status: pb.DeleteStatus_DELETE_STATUS_DELETED}, nil
 	}
 	return &pb.DeleteResponse{Status: pb.DeleteStatus_DELETE_STATUS_NOT_FOUND}, nil
@@ -128,6 +148,7 @@ type stateCheckpoint struct {
 	Format      int
 	Store       json.RawMessage
 	Replication json.RawMessage
+	Import      *snapshotImport
 }
 
 // CaptureCheckpoint runs between applies. Both parts belong to the same
@@ -138,6 +159,12 @@ func (m *StateMachine) CaptureCheckpoint() func(context.Context, io.Writer) erro
 		return encodeStore
 	}
 	replica := m.replication.Frozen()
+	var importing *snapshotImport
+	if m.importing != nil {
+		frozen := *m.importing
+		frozen.Data = frozen.Data[:len(frozen.Data):len(frozen.Data)]
+		importing = &frozen
+	}
 	return func(ctx context.Context, w io.Writer) error {
 		if _, err := io.WriteString(w, `{"Format":2,"Store":`); err != nil {
 			return err
@@ -154,6 +181,14 @@ func (m *StateMachine) CaptureCheckpoint() func(context.Context, io.Writer) erro
 		}
 		if _, err = w.Write(data); err != nil {
 			return err
+		}
+		if importing != nil {
+			if _, err := io.WriteString(w, `,"Import":`); err != nil {
+				return err
+			}
+			if err := json.NewEncoder(w).Encode(importing); err != nil {
+				return err
+			}
 		}
 		_, err = io.WriteString(w, "}")
 		return err
@@ -181,6 +216,12 @@ func (m *StateMachine) Restore(data []byte) error {
 	if err != nil {
 		return err
 	}
+	if c.Import != nil {
+		point := &rpb.ResyncPoint{Generation: c.Import.Generation, Position: c.Import.Position}
+		if restored.Config().SourceRegion == "" || uint64(len(c.Import.Data)) > m.snapshotLimit || restored.CheckSnapshotPoint(point) != nil {
+			return fmt.Errorf("node: invalid in-progress replication snapshot")
+		}
+	}
 	if restored.Config().SourceRegion != "" {
 		err = m.s.RestoreReplica(c.Store)
 	} else {
@@ -190,7 +231,11 @@ func (m *StateMachine) Restore(data []byte) error {
 		return err
 	}
 	m.replication = restored
-	m.outboxPending.Store(int64(restored.Pending()))
+	m.importing = c.Import
+	m.snapshotMu.Lock()
+	clear(m.snapshots)
+	m.snapshotMu.Unlock()
+	m.updateOutboxMetrics()
 	return nil
 }
 

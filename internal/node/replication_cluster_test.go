@@ -104,7 +104,7 @@ func TestCrossRegionReplicationDiscoversAddressesFromGetConfig(t *testing.T) {
 	go func() { _ = server.Serve(cpListener) }()
 	defer server.Stop()
 	a.cpAddr, b.cpAddr = cpListener.Addr().String(), cpListener.Addr().String()
-	a.configure("a", replication.Config{TargetRegion: "b"})
+	a.configure("a", replication.Config{TargetRegions: []string{"b"}})
 	b.configure("b", replication.Config{SourceRegion: "a", SourceGroupID: "a/0/test"})
 	for i := range a.nodes {
 		a.start(i)
@@ -203,17 +203,22 @@ func eventuallyReplication(t *testing.T, ctx context.Context, condition func() b
 	}
 }
 
-func TestCrossRegionReplicationBacklogSnapshotsAndBothLeaderChanges(t *testing.T) {
+func TestCrossRegionReplicationBacklogSnapshotsAndLeaderChanges(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	a, b := newRegionGroup(t, ctx), newRegionGroup(t, ctx)
+	a, b, c := newRegionGroup(t, ctx), newRegionGroup(t, ctx), newRegionGroup(t, ctx)
+	b.storeConfig = store.Config{MaxVersions: 4, MaxBytes: 2 * store.DefaultMaxBytes}
 	cpListener := storageListen(t)
 	cpStore := statestore.NewMemory()
-	config := &cpconfig.Config{Revision: 1, PartitionCount: 1, Regions: []cpconfig.Region{{ID: "a", Role: cpconfig.RegionRoleMaster}, {ID: "b", Role: cpconfig.RegionRoleSlave}}}
+	config := &cpconfig.Config{Revision: 1, PartitionCount: 1, Regions: []cpconfig.Region{
+		{ID: "a", Role: cpconfig.RegionRoleMaster},
+		{ID: "b", Role: cpconfig.RegionRoleSlave},
+		{ID: "c", Role: cpconfig.RegionRoleSlave},
+	}}
 	for _, group := range []struct {
 		name string
 		g    *regionTestGroup
-	}{{"a", a}, {"b", b}} {
+	}{{"a", a}, {"b", b}, {"c", c}} {
 		assignment := cpconfig.PartitionAssignment{Region: group.name, PartitionID: 0, LeaderNodeID: group.name + "-0"}
 		for i := range group.g.nodes {
 			id := fmt.Sprintf("%s-%d", group.name, i)
@@ -229,9 +234,13 @@ func TestCrossRegionReplicationBacklogSnapshotsAndBothLeaderChanges(t *testing.T
 	cpb.RegisterControlPlaneAPIServer(server, cpapi.New(cpStore, cpapi.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))))
 	go func() { _ = server.Serve(cpListener) }()
 	defer server.Stop()
-	a.cpAddr, b.cpAddr = cpListener.Addr().String(), cpListener.Addr().String()
-	a.configure("a", replication.Config{TargetRegion: "b"})
+	a.cpAddr, b.cpAddr, c.cpAddr = cpListener.Addr().String(), cpListener.Addr().String(), cpListener.Addr().String()
+	a.configure("a", replication.Config{TargetRegions: []string{"b", "c"}})
 	b.configure("b", replication.Config{SourceRegion: "a", SourceGroupID: "a/0/test"})
+	c.configure("c", replication.Config{SourceRegion: "a", SourceGroupID: "a/0/test"})
+	for i := range c.nodes {
+		c.start(i)
+	}
 	a.start(0)
 	a.start(1)
 	first := a.leader()
@@ -252,12 +261,33 @@ func TestCrossRegionReplicationBacklogSnapshotsAndBothLeaderChanges(t *testing.T
 		}
 		revisions = append(revisions, out.Rev)
 	}
+	cLeader := c.leader()
+	eventuallyReplication(t, ctx, func() bool {
+		got, err := c.clients[cLeader].Get(ctx, &pb.GetRequest{Key: "k"})
+		return err == nil && got.GetRev() == revisions[5]
+	})
+	put, err := a.clients[first].Put(ctx, &pb.PutRequest{Key: "delete-while-b-is-down"})
+	if err != nil || put.GetStatus() != pb.PutStatus_PUT_STATUS_OK {
+		t.Fatal(put, err)
+	}
+	eventuallyReplication(t, ctx, func() bool {
+		got, err := c.clients[cLeader].Get(ctx, &pb.GetRequest{Key: "delete-while-b-is-down"})
+		return err == nil && got.GetStatus() == pb.GetStatus_GET_STATUS_HIT
+	})
 	a.start(2)
 	eventuallyReplication(t, ctx, func() bool {
 		return a.nodes[2].Status().SnapshotIndex > 0 && a.nodes[2].Store().Peek("k", 0).LatestRev == revisions[5]
 	})
 	a.stop(first)
 	next := a.leader()
+	deleted, err := a.clients[next].Delete(ctx, &pb.DeleteRequest{Key: "delete-while-b-is-down"})
+	if err != nil || deleted.GetStatus() != pb.DeleteStatus_DELETE_STATUS_DELETED {
+		t.Fatal(deleted, err)
+	}
+	eventuallyReplication(t, ctx, func() bool {
+		got, err := c.clients[cLeader].Get(ctx, &pb.GetRequest{Key: "delete-while-b-is-down"})
+		return err == nil && got.GetStatus() == pb.GetStatus_GET_STATUS_MISS
+	})
 	for i := range b.nodes {
 		b.start(i)
 	}
@@ -300,6 +330,14 @@ func TestCrossRegionReplicationBacklogSnapshotsAndBothLeaderChanges(t *testing.T
 		}
 		return true
 	})
+	eventuallyReplication(t, ctx, func() bool {
+		got, err := c.clients[cLeader].Get(ctx, &pb.GetRequest{Key: "k"})
+		return err == nil && got.GetRev() == out.Rev
+	})
+	got, err := b.clients[b.leader()].Get(ctx, &pb.GetRequest{Key: "delete-while-b-is-down"})
+	if err != nil || got.GetStatus() != pb.GetStatus_GET_STATUS_MISS {
+		t.Fatal(got, err)
+	}
 	if _, err := a.clients[next].Delete(ctx, &pb.DeleteRequest{Key: "k"}); err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +379,7 @@ func TestCrossRegionReplicationEvictsKeysWithLargerDestination(t *testing.T) {
 	go func() { _ = server.Serve(cpListener) }()
 	defer server.Stop()
 	a.cpAddr, b.cpAddr = cpListener.Addr().String(), cpListener.Addr().String()
-	a.configure("a", replication.Config{TargetRegion: "b"})
+	a.configure("a", replication.Config{TargetRegions: []string{"b"}})
 	b.configure("b", replication.Config{SourceRegion: "a", SourceGroupID: "a/0/test"})
 	for i := range a.nodes {
 		a.start(i)
@@ -446,7 +484,7 @@ func TestCrossRegionReadsRefreshTTLAndLRUAcrossLeaderChange(t *testing.T) {
 	defer server.Stop()
 	a.cpAddr = cpListener.Addr().String()
 	b.cpAddr = a.cpAddr
-	a.configure("a", replication.Config{TargetRegion: "b"})
+	a.configure("a", replication.Config{TargetRegions: []string{"b"}})
 	b.configure("b", replication.Config{
 		SourceRegion:  "a",
 		SourceGroupID: "a/0/test",

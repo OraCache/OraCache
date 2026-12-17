@@ -27,6 +27,7 @@ import (
 func TestStagedGeoDemo(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
 	defer cancel()
+	const outboxLimit = "10000"
 	project := "oracache-geo-e2e-" + uuid.NewString()
 	image := os.Getenv("ORACACHE_CP_IMAGE")
 	build := image == ""
@@ -36,7 +37,10 @@ func TestStagedGeoDemo(t *testing.T) {
 	command := func(ctx context.Context, name string, args ...string) (string, error) {
 		cmd := exec.CommandContext(ctx, name, args...)
 		cmd.Dir = "../.."
-		cmd.Env = append(os.Environ(), "COMPOSE_PROJECT_NAME="+project, "COMPOSE_PROFILES=", "ORACACHE_CP_IMAGE="+image, "ORACACHE_REPLICATION_PORT=0")
+		cmd.Env = append(os.Environ(),
+			"COMPOSE_PROJECT_NAME="+project, "COMPOSE_PROFILES=", "ORACACHE_CP_IMAGE="+image, "ORACACHE_REPLICATION_PORT=0",
+			"ORACACHE_OUTBOX_LIMIT="+outboxLimit, "ORACACHE_READ_LAG_LIMIT=0",
+		)
 		out, err := cmd.Output()
 		if exit, ok := err.(*exec.ExitError); ok {
 			err = fmt.Errorf("%w: %s", err, exit.Stderr)
@@ -128,7 +132,7 @@ func TestStagedGeoDemo(t *testing.T) {
 	}
 
 	makeDemo("demo-up-a")
-	absent(append([]string{"api-gateway-b"}, bNodes...)...)
+	absent(append([]string{"api-gateway-b", "api-gateway-c", "c-1", "c-2", "c-3"}, bNodes...)...)
 	conn := dial(port("api-gateway", "28080"))
 	cache := pb.NewCacheGatewayClient(conn)
 	routes := "http://" + port("api-gateway", "9466") + "/routes"
@@ -170,9 +174,10 @@ func TestStagedGeoDemo(t *testing.T) {
 	prom := port("prometheus", "9090") + "/api/v1/"
 	wantHealth := map[string]string{
 		"cp-api:9464": "up", "api-gateway:9466": "up",
-		"api-gateway-b:9466": "down",
-		"a-1:28191":          "up", "a-2:28191": "up", "a-3:28191": "up",
+		"api-gateway-b:9466": "down", "api-gateway-c:9466": "down",
+		"a-1:28191": "up", "a-2:28191": "up", "a-3:28191": "up",
 		"b-1:28191": "down", "b-2:28191": "down", "b-3:28191": "down",
+		"c-1:28191": "down", "c-2:28191": "down", "c-3:28191": "down",
 	}
 	checkTargets := func() {
 		t.Helper()
@@ -257,21 +262,22 @@ func TestStagedGeoDemo(t *testing.T) {
 		}
 		return got, nil
 	}
-	checkOutbox := func(expr, want string) {
+	checkOutbox := func(expr, wantB, wantC string) {
 		t.Helper()
-		waitGeo(t, ctx, "outbox A → B = "+want, func(ctx context.Context) error {
+		want := map[string]string{"region-b": wantB, "region-c": wantC}
+		waitGeo(t, ctx, fmt.Sprintf("outbox %v", want), func(ctx context.Context) error {
 			got, err := query(ctx, expr, "target_region")
 			if err != nil {
 				return err
 			}
-			if !maps.Equal(got, map[string]string{"region-b": want}) {
+			if !maps.Equal(got, want) {
 				return fmt.Errorf("got %v", got)
 			}
 			return nil
 		})
 	}
-	checkOutbox(queries[11][0], "1")
-	checkOutbox(queries[11][1], "10000")
+	checkOutbox(queries[11][0], "1", "1")
+	checkOutbox(queries[11][1], outboxLimit, outboxLimit)
 	t.Logf("A accepted revision %d while B was absent", seed.GetRev())
 
 	makeDemo("demo-up-b")
@@ -299,7 +305,7 @@ func TestStagedGeoDemo(t *testing.T) {
 		})
 	}
 	verifyB("before-b", seed.GetRev())
-	checkOutbox(queries[11][0], "0")
+	checkOutbox(queries[11][0], "0", "1")
 	waitGeo(t, ctx, "MVP role timeline shows one leader and two followers in each region", func(ctx context.Context) error {
 		roles, err := query(ctx, queries[4][0], "node_id")
 		if err != nil {
@@ -443,7 +449,7 @@ func TestStagedGeoDemo(t *testing.T) {
 	checkRole(leader, "")
 	afterReplace := put("after-replace", afterKill.GetRev())
 	verifyB("after-replace", afterReplace.GetRev())
-	checkOutbox(queries[11][0], "0")
+	checkOutbox(queries[11][0], "0", "3")
 	t.Logf("a-4 replaced %s; revision %d reached B", leader, afterReplace.GetRev())
 
 }

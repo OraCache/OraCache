@@ -2,6 +2,35 @@ package store
 
 import "fmt"
 
+// PutReplicated applies a source-assigned version. The source sends evictions
+// separately, because its LRU also accounts for reads.
+func (s *Store) PutReplicated(key string, version Version) error {
+	if key == "" || len(version.Data) > s.cfg.MaxValueBytes {
+		return fmt.Errorf("store: invalid replicated key or value size")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if version.Rev <= s.seq {
+		return fmt.Errorf("store: replicated revision %d must follow %d", version.Rev, s.seq)
+	}
+	e := s.entries[key]
+	if e == nil {
+		e = &entry{key: key}
+		e.elem = s.lru.PushFront(e)
+		s.entries[key] = e
+	} else {
+		s.lru.MoveToFront(e.elem)
+	}
+	version.Data = clone(version.Data)
+	e.versions = append(e.versions, version)
+	if extra := len(e.versions) - s.cfg.MaxVersions; extra > 0 {
+		e.versions = append([]Version(nil), e.versions[extra:]...)
+	}
+	s.resize(e)
+	s.seq = version.Rev
+	return nil
+}
+
 func (s *Store) Versions(key string) []Version {
 	s.mu.Lock()
 	defer s.mu.Unlock()

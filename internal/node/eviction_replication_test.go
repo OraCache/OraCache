@@ -10,8 +10,6 @@ import (
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	rpb "github.com/OraCache/oracache/gen/replication/v1"
 	"github.com/OraCache/oracache/internal/store"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 func putReplicationKey(t *testing.T, m *StateMachine, key string, data []byte) uint64 {
@@ -29,7 +27,7 @@ func deliverReplicationEntry(t *testing.T, source, target *StateMachine, entry *
 	if _, err := target.Replicate(req); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := source.AckOutbox(&rpb.AckOutboxRequest{Id: entry.Id}); err != nil {
+	if _, err := source.AckOutbox(&rpb.AckOutboxRequest{Id: entry.Id, TargetRegion: "b"}); err != nil {
 		t.Fatal(err)
 	}
 	return req
@@ -39,7 +37,7 @@ func drainReplication(t *testing.T, source, target *StateMachine) []string {
 	t.Helper()
 	var keys []string
 	for {
-		out, err := source.ReadOutbox()
+		out, err := source.ReadOutbox(&rpb.ReadOutboxRequest{TargetRegion: "b"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -61,8 +59,8 @@ func TestReplicationIncludesAcknowledgedEvictionsAfterRestore(t *testing.T) {
 	}
 	drainReplication(t, source, target)
 	putReplicationKey(t, source, "d", bytes.Repeat([]byte("y"), 200))
-	if source.outboxPending.Load() != 3 {
-		t.Fatalf("pending = %d, want two evictions and a write", source.outboxPending.Load())
+	if source.outboxPending["b"].Load() != 3 {
+		t.Fatalf("pending = %d, want two evictions and a write", source.outboxPending["b"].Load())
 	}
 	checkpoint, err := source.Checkpoint()
 	if err != nil {
@@ -80,12 +78,12 @@ func TestReplicationIncludesAcknowledgedEvictionsAfterRestore(t *testing.T) {
 			t.Fatalf("regions disagree on %q", key)
 		}
 	}
-	if restored.outboxPending.Load() != 0 || target.outboxPending.Load() != 0 {
+	if restored.outboxPending["b"].Load() != 0 || len(target.outboxPending) != 0 {
 		t.Fatal("ACK did not drain source, or receiver generated outgoing events")
 	}
 }
 
-func TestEvictingPutReservesWholeOutboxChange(t *testing.T) {
+func TestEvictingPutTriggersSnapshotWhenBatchExceedsOutboxLimit(t *testing.T) {
 	cfg := store.Config{MaxVersions: 1, MaxBytes: 420, MaxValueBytes: 256}
 	source := replicationMachineWithStore(t, true, 3, cfg)
 	target := replicationMachine(t, false, 10)
@@ -94,24 +92,19 @@ func TestEvictingPutReservesWholeOutboxChange(t *testing.T) {
 	}
 	drainReplication(t, source, target)
 	last := putReplicationKey(t, source, "c", bytes.Repeat([]byte("z"), 10))
-	before, err := source.Checkpoint()
-	if err != nil {
-		t.Fatal(err)
-	}
+	pending := source.outboxPending["b"].Load()
 	data := bytes.Repeat([]byte("y"), 200)
-	if _, err := source.Put(context.Background(), &pb.PutRequest{Key: "d", Data: data}); status.Code(err) != codes.ResourceExhausted {
-		t.Fatalf("want admission failure for three events with two free slots, got %v", err)
-	}
-	after, err := source.Checkpoint()
-	if err != nil || !bytes.Equal(before, after) || source.outboxPending.Load() != 1 {
-		t.Fatal("failed Put changed data, rev, LRU or outbox", err)
-	}
-	drainReplication(t, source, target)
 	if rev := putReplicationKey(t, source, "d", data); rev != last+1 {
-		t.Fatalf("rejected Put consumed revision: %d after %d", rev, last)
+		t.Fatalf("unexpected revision %d after %d", rev, last)
 	}
-	if keys := drainReplication(t, source, target); !slices.Equal(keys, []string{"a", "b", "d"}) {
-		t.Fatal("retry changed victims or queue", keys)
+	out, err := source.ReadOutbox(&rpb.ReadOutboxRequest{TargetRegion: "b"})
+	if err != nil || !out.GetNeedsSnapshot() || out.GetEntry() != nil {
+		t.Fatalf("want snapshot recovery for the lagging target, got %v, %v", out, err)
+	}
+	if source.outboxPending["b"].Load() != pending+3 ||
+		source.s.Peek("a", 0).Status != store.GetMiss ||
+		source.s.Peek("b", 0).Status != store.GetMiss {
+		t.Fatal("write did not apply both evictions and account for all events")
 	}
 }
 
@@ -121,14 +114,14 @@ func TestDelayedEvictionCannotEraseRecreatedKey(t *testing.T) {
 	putReplicationKey(t, source, "key", []byte("old"))
 	drainReplication(t, source, target)
 	putReplicationKey(t, source, "other", []byte("other"))
-	old, err := source.ReadOutbox()
+	old, err := source.ReadOutbox(&rpb.ReadOutboxRequest{TargetRegion: "b"})
 	if err != nil || old.Entry.GetKey() != "key" || len(old.Entry.Versions) != 0 {
 		t.Fatal("missing explicit eviction", old, err)
 	}
 	rev := putReplicationKey(t, source, "key", []byte("new"))
-	current, err := source.ReadOutbox()
-	if err != nil || len(current.Entry.Versions) != 1 || current.Entry.Versions[0].Rev != rev {
-		t.Fatal("outbox must read recreated key's current state", current, err)
+	current, err := source.ReadOutbox(&rpb.ReadOutboxRequest{TargetRegion: "b"})
+	if err != nil || !reflect.DeepEqual(old.GetEntry(), current.GetEntry()) || current.GetEntry().GetMutation() != rpb.Mutation_MUTATION_DELETE {
+		t.Fatal("recreating the key changed the original eviction", current, err)
 	}
 	// A sender may still carry the earlier deletion. Later events restore the key;
 	// retrying the old payload after ACK loss must not delete that new revision.
@@ -167,8 +160,12 @@ func TestReplicationDropsEvictedVersions(t *testing.T) {
 			target := replicationMachine(t, false, 10)
 			for i := 0; i < 3; i++ {
 				putReplicationKey(t, source, "k", bytes.Repeat([]byte{byte(i)}, 32))
-				if keys := drainReplication(t, source, target); !slices.Equal(keys, []string{"k"}) {
-					t.Fatal("version trimming needs only the key's current state", keys)
+				want := []string{"k"}
+				if i >= tt.retained {
+					want = []string{"k", "k"}
+				}
+				if keys := drainReplication(t, source, target); !slices.Equal(keys, want) {
+					t.Fatalf("replication keys = %v, want %v", keys, want)
 				}
 			}
 			versions := target.s.Versions("k")

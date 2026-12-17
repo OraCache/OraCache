@@ -89,19 +89,15 @@ func (m *StateMachine) Expire(r *spb.ExpireRequest) (*spb.ExpireResponse, error)
 
 	limit := int(r.Limit)
 	cfg := m.replication.Config()
-	if cfg.TargetRegion != "" && limit > cfg.OutboxLimit {
+	if len(cfg.TargetRegions) != 0 && limit > cfg.OutboxLimit {
 		limit = cfg.OutboxLimit
 	}
 
-	keys, err := m.s.ExpireWithAdmission(r.CutoffUnixMs, limit,
-		func(keys []string) error {
-			return m.replication.Enqueue(keys...)
-		},
-	)
+	keys, err := m.s.ExpireWithAdmission(r.CutoffUnixMs, limit, m.replication.EnqueueDeletes)
 	if err != nil {
 		return nil, err
 	}
 
-	m.outboxPending.Store(int64(m.replication.Pending()))
+	m.updateOutboxMetrics()
 	return &spb.ExpireResponse{ExpiredKeys: keys}, nil
 }

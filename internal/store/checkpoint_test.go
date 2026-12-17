@@ -82,6 +82,47 @@ func TestRestoreRejectsBadCheckpointsAndKeepsState(t *testing.T) {
 	}
 }
 
+func TestReplicationSnapshotRejectsOversizedRetainedValue(t *testing.T) {
+	src := newStore(t, Config{MaxVersions: 2, MaxValueBytes: 16})
+	put(t, src, "key", "large value", nil)
+	snapshot, err := src.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dst := newStore(t, Config{MaxVersions: 1, MaxValueBytes: 4})
+	put(t, dst, "old", "data", nil)
+	before, err := dst.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.ImportReplicationSnapshot(snapshot); err == nil {
+		t.Fatal("import accepted a retained value above the replica's limit")
+	}
+	after, err := dst.Checkpoint()
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("failed import changed the store: %v", err)
+	}
+
+	put(t, src, "key", "ok", nil)
+	snapshot, err = src.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.RestoreReplica(snapshot); err == nil {
+		t.Fatal("local Raft restore accepted a different store config")
+	}
+	if err := dst.ImportReplicationSnapshot(snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if got := dst.Peek("key", 0); got.Version.Rev != 2 || string(got.Version.Data) != "ok" {
+		t.Fatalf("import did not keep the newest revision: %+v", got)
+	}
+	if dst.Peek("key", 1).Status != GetVersionNotFound || dst.Peek("old", 0).Status != GetMiss {
+		t.Fatal("import retained an old version or a stale key")
+	}
+}
+
 func TestFrozenCheckpointSurvivesMutationsAndRestore(t *testing.T) {
 	s := newStore(t, Config{MaxVersions: 5})
 	for _, v := range []string{"one", "two", "three", "four"} {
