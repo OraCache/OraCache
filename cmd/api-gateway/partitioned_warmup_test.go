@@ -232,7 +232,7 @@ func TestPartitionedWarmupGateRejectsMissingOutgoingReplication(t *testing.T) {
 	cluster := newPartitionedWarmupCluster(t, ctx, budget, manifest.Generation, warmupLink{})
 	broken := &cluster.groups[0]
 	for i := range broken.configs {
-		broken.configs[i].Replication.TargetRegion = ""
+		broken.configs[i].Replication.TargetRegions = nil
 	}
 	cluster.startGroups(t, ctx, func(context.Context, *partitionedWarmupGroup) (string, error) {
 		return filepath.Join(bundle, warmup.ManifestFilename), nil
@@ -371,7 +371,7 @@ func newPartitionedWarmupCluster(t *testing.T, ctx context.Context, budget int64
 					SnapshotSendTimeout: 15 * time.Second, Logger: logger}
 				rc := &group.configs[i].Replication
 				if r == 0 {
-					*rc = replication.Config{TargetRegion: "b", OutboxLimit: 128}
+					*rc = replication.Config{TargetRegions: []string{"b"}, OutboxLimit: 128}
 				} else {
 					*rc = replication.Config{SourceRegion: "a", SourceGroupID: groupIDFor("a", part)}
 				}

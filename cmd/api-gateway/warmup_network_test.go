@@ -164,6 +164,20 @@ func (p warmupReplicationProxy) Replicate(ctx context.Context, req *rpb.Replicat
 	return result, nil
 }
 
+func (p warmupReplicationProxy) InstallSnapshot(ctx context.Context, req *rpb.InstallSnapshotRequest) (*rpb.InstallSnapshotResponse, error) {
+	if err := waitWarmupNetwork(ctx, p.link.rtt/2+p.link.transmit(int64(proto.Size(req)))); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	result, err := p.target.InstallSnapshot(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if err := waitWarmupNetwork(ctx, p.link.rtt/2+p.link.transmit(int64(proto.Size(result)))); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	return result, nil
+}
+
 func serveWarmupReplicationLink(listener net.Listener, target *grpc.ClientConn, link warmupLink) *grpc.Server {
 	server := grpc.NewServer(grpc.MaxRecvMsgSize(16 << 20))
 	rpb.RegisterReplicationServiceServer(server, warmupReplicationProxy{link: link, target: rpb.NewReplicationServiceClient(target)})

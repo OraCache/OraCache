@@ -59,7 +59,11 @@ func TestRestoreRejectsBadCheckpointsAndKeepsState(t *testing.T) {
 	other := newStore(t, Config{MaxVersions: 3})
 	otherData, _ := other.Checkpoint()
 
-	hdr := `"format":1,"config":{"MaxVersions":2,"MaxBytes":268435456,"MaxValueBytes":10240}`
+	hdr := fmt.Sprintf(
+		`"format":%d,"config":{"MaxVersions":2,"MaxBytes":%d,"MaxValueBytes":10240}`,
+		checkpointFormat,
+		s.Config().MaxBytes,
+	)
 	bad := map[string]string{
 		"garbage":      "{",
 		"format":       `{"format":9}`,
@@ -84,6 +88,9 @@ func TestWriteCheckpointRoundTripsThroughRestore(t *testing.T) {
 	src := newStore(t, Config{})
 	put(t, src, "a", "one", nil)
 	put(t, src, "b", "two", nil)
+	if _, err := src.PutWithExpiration("ttl", []byte("expiry"), nil, 1234); err != nil {
+		t.Fatal(err)
+	}
 	put(t, src, "a", "three", nil)
 	var data bytes.Buffer
 
@@ -134,6 +141,47 @@ func TestRestorePartitionRejectsRowCountMismatch(t *testing.T) {
 
 	if err := dst.RestorePartition(empty, 0, 1, 1); err == nil {
 		t.Fatal("restore accepted empty data for a nonempty partition")
+	}
+}
+
+func TestReplicationSnapshotRejectsOversizedRetainedValue(t *testing.T) {
+	src := newStore(t, Config{MaxVersions: 2, MaxValueBytes: 16})
+	put(t, src, "key", "large value", nil)
+	snapshot, err := src.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dst := newStore(t, Config{MaxVersions: 1, MaxValueBytes: 4})
+	put(t, dst, "old", "data", nil)
+	before, err := dst.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.ImportReplicationSnapshot(snapshot); err == nil {
+		t.Fatal("import accepted a retained value above the replica's limit")
+	}
+	after, err := dst.Checkpoint()
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("failed import changed the store: %v", err)
+	}
+
+	put(t, src, "key", "ok", nil)
+	snapshot, err = src.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.RestoreReplica(snapshot); err == nil {
+		t.Fatal("local Raft restore accepted a different store config")
+	}
+	if err := dst.ImportReplicationSnapshot(snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if got := dst.Peek("key", 0); got.Version.Rev != 2 || string(got.Version.Data) != "ok" {
+		t.Fatalf("import did not keep the newest revision: %+v", got)
+	}
+	if dst.Peek("key", 1).Status != GetVersionNotFound || dst.Peek("old", 0).Status != GetMiss {
+		t.Fatal("import retained an old version or a stale key")
 	}
 }
 

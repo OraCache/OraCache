@@ -62,7 +62,7 @@ func TestWarmupReplicationReadinessRequiresStreamsForCachedRegionRoles(t *testin
 		topology.Partitions[i].GroupID = warmup.GroupID(generation, assignment.Region, assignment.PartitionID)
 	}
 	source := replication.Config{SourceRegion: "eu", SourceGroupID: warmup.GroupID(generation, "eu", p)}
-	target := replication.Config{TargetRegion: "us"}
+	target := replication.Config{TargetRegions: []string{"us"}}
 	for _, tc := range []struct {
 		name, region string
 		replication  replication.Config
@@ -72,9 +72,9 @@ func TestWarmupReplicationReadinessRequiresStreamsForCachedRegionRoles(t *testin
 		{name: "incoming on slave", region: "us", replication: source, ready: true},
 		{name: "missing outgoing", region: "eu"},
 		{name: "missing incoming", region: "us"},
-		{name: "wrong target region", region: "eu", replication: replication.Config{TargetRegion: "other"}},
+		{name: "wrong target region", region: "eu", replication: replication.Config{TargetRegions: []string{"other"}}},
 		{name: "wrong source region", region: "us", replication: replication.Config{SourceRegion: "other", SourceGroupID: warmup.GroupID(generation, "other", p)}},
-		{name: "outgoing on slave", region: "us", replication: replication.Config{TargetRegion: "eu"}},
+		{name: "outgoing on slave", region: "us", replication: replication.Config{TargetRegions: []string{"eu"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := &Node{cfg: Config{Join: true, Region: tc.region, ShardID: p, GroupID: warmup.GroupID(generation, tc.region, p), Replication: tc.replication}}

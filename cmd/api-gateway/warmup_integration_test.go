@@ -116,33 +116,39 @@ func TestFileWarmup(t *testing.T) {
 			cancel()
 			<-finished
 		}()
-		// Hold B until A fills its outbox so every run exercises admission
-		// failure, partial BatchPut and recovery while streaming the dump.
-		var overload time.Duration
+		// Current replication bounds retention and resyncs a lagging
+		// replica. It no longer blocks master writes when the outbox fills.
+		// Prove the whole import finishes before the offline replica starts,
+		// then verify every row after it catches up through a snapshot.
+		var replicaStart time.Duration
 		if b == nil {
-			waitRaftScenario(t, ctx, "outbox full while B is stopped", func() bool {
-				return a.Store().Stats().Keys == outboxLimit
-			})
-			overload = time.Since(started)
+			select {
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-finished:
+			}
+			if ingested.err != nil || a.Store().Stats().Keys != rows {
+				t.Fatalf("master import with replica offline: %+v, %v", ingested.stats, ingested.err)
+			}
+			replicaStart = time.Since(started)
 			b = cluster.start(t, 1, "", "")
 		}
 		first, replicated := waitForWarmupRows(t, ctx, b, rows, finished, func() error { return ingested.err })
 		<-finished
-		if ingested.err != nil || ingested.stats.Rows != int64(rows) ||
-			(network.name == "" && ingested.stats.Retries == 0) || input.bytes != size || input.end.IsZero() {
+		if ingested.err != nil || ingested.stats.Rows != int64(rows) || input.bytes != size || input.end.IsZero() {
 			t.Fatalf("batch import result: %+v, %v", ingested.stats, ingested.err)
 		}
 		if a.Store().Stats().Keys != rows {
 			t.Fatal("master discarded imported keys")
 		}
-		if network.name != "" && replicated.Sub(first) < time.Duration(rows-2)*network.outbox.rtt {
+		if network.name != "" && rows <= outboxLimit && replicated.Sub(first) < time.Duration(rows-2)*network.outbox.rtt {
 			t.Fatal("outbox replication bypassed the WAN delay")
 		}
 		checkWarmupValues(t, a, rows)
 		checkWarmupValues(t, b, rows)
-		t.Logf("warmup mode=batch rows=%d payload_bytes=%d dump_bytes=%d retries=%d replay_rows=%d overload_s=%.6f source_http_s=%.6f source_read_s=%.6f a_applied_s=%.6f b_first_s=%.6f b_applied_s=%.6f b_transfer_s=%.6f",
+		t.Logf("warmup mode=batch rows=%d payload_bytes=%d dump_bytes=%d retries=%d replay_rows=%d replica_start_s=%.6f source_http_s=%.6f source_read_s=%.6f a_applied_s=%.6f b_first_s=%.6f b_applied_s=%.6f b_transfer_s=%.6f",
 			rows, ingested.stats.PayloadBytes, size, ingested.stats.Retries, ingested.stats.Existing,
-			overload.Seconds(), sourceDownload.Seconds(), input.end.Sub(started).Seconds(),
+			replicaStart.Seconds(), sourceDownload.Seconds(), input.end.Sub(started).Seconds(),
 			ingested.at.Sub(started).Seconds(), first.Sub(started).Seconds(),
 			replicated.Sub(started).Seconds(), replicated.Sub(first).Seconds())
 	})
@@ -239,7 +245,7 @@ func newWarmupCluster(t *testing.T, ctx context.Context, maxBytes int64, outboxL
 			ConfigPullInterval: 25 * time.Millisecond, HeartbeatInterval: 25 * time.Millisecond, TickInterval: 15 * time.Millisecond,
 			ElectionTicks: 10, SnapshotEntries: 16384, Logger: logger}
 	}
-	cluster.regions[0].Replication = replication.Config{TargetRegion: "b", OutboxLimit: outboxLimit}
+	cluster.regions[0].Replication = replication.Config{TargetRegions: []string{"b"}, OutboxLimit: outboxLimit}
 	cluster.regions[1].Replication = replication.Config{SourceRegion: "a", SourceGroupID: cluster.regions[0].GroupID}
 	if err := memory.ApplyConfig(ctx, config); err != nil {
 		t.Fatal(err)

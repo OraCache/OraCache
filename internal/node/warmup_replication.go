@@ -35,7 +35,7 @@ func (n *Node) warmupReplicationReady(config *cpconfig.Config) bool {
 	rc := cfg.Replication
 	switch len(config.Regions) {
 	case 1:
-		return rc.SourceRegion == "" && rc.TargetRegion == ""
+		return rc.SourceRegion == "" && len(rc.TargetRegions) == 0
 	case 2:
 		master := config.MasterRegion()
 		if cfg.Region != master {
@@ -45,9 +45,9 @@ func (n *Node) warmupReplicationReady(config *cpconfig.Config) bool {
 		if slave == master {
 			slave = config.Regions[1].ID
 		}
-		return rc.TargetRegion == slave
+		return len(rc.TargetRegions) == 1 && rc.TargetRegions[0] == slave
 	default:
-		// A Raft group can replicate to only one other region.
+		// Cold-bootstrap activation currently supports at most two regions.
 		return false
 	}
 }

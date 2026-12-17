@@ -110,8 +110,8 @@ func (b *batch) send(ctx context.Context, client BatchClient, stats *Stats) erro
 			return fmt.Errorf("BatchPut from line %d: %w", b.lines[0], err)
 		}
 		if code == codes.ResourceExhausted && attempt > 0 && len(b.items) > 1 {
-			// A slow replica can free fewer outbox slots than a full batch
-			// needs between attempts. Keep progress in smaller chunks.
+			// A command-size limit can reject a full batch. Try smaller
+			// commands without losing the create-only replay checks.
 			mid := len(b.items) / 2
 			for _, part := range []batch{
 				{items: b.items[:mid], lines: b.lines[:mid]},

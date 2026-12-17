@@ -67,11 +67,26 @@ func (n *Instance) awaitingBootstrapCheckpoint() bool {
 	return n.cfg.SnapshotOnBootstrap && n.snapshotIndex == 0
 }
 
+// CheckpointByteLimit returns the space available for a checkpoint in a Raft
+// message. A zero transport limit selects DefaultMaxWireBytes.
+func CheckpointByteLimit(maxWireBytes int64) int64 {
+	if maxWireBytes == 0 {
+		maxWireBytes = DefaultMaxWireBytes
+	}
+	if maxWireBytes <= wireOverhead {
+		return 0
+	}
+	return min(maxWireBytes-wireOverhead, int64(^uint(0)>>1))
+}
+
 func (n *Instance) maybeCheckpoint() error {
 	// A new learner rejects a snapshot from before its membership change.
 	bootstrap := n.awaitingBootstrapCheckpoint() && n.configIndex > 0
 	due := bootstrap || n.applied-n.snapshotIndex >= n.cfg.SnapshotEntries || (n.snapshotIndex > 0 && n.configIndex > n.snapshotIndex)
 	if !due || n.checkpointDone != nil {
+		return nil
+	}
+	if machine, ok := n.cache.(interface{ CheckpointBlocked() bool }); ok && machine.CheckpointBlocked() {
 		return nil
 	}
 
@@ -96,7 +111,7 @@ func (n *Instance) maybeCheckpoint() error {
 		encode = func(_ context.Context, w io.Writer) error { _, err := w.Write(data); return err }
 	}
 	result.capture = time.Since(result.start)
-	limit := int(min(n.cfg.MaxWireBytes-wireOverhead, int64(^uint(0)>>1)))
+	limit := int(CheckpointByteLimit(n.cfg.MaxWireBytes))
 	done := make(chan checkpointResult, 1)
 	n.checkpointDone = done
 	ctx := n.workerCtx

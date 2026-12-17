@@ -1,8 +1,11 @@
 package replication
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 
@@ -11,12 +14,16 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// Config describes a fixed, one-way replication stream for one shard.
+const DefaultOutboxBytesLimit int64 = 128 << 20
+
+// Config describes fixed incoming or outgoing replication for one shard.
 type Config struct {
-	TargetRegion  string
-	SourceRegion  string
-	SourceGroupID string
-	OutboxLimit   int // zero selects 10000 events
+	TargetRegions    []string
+	SourceRegion     string
+	SourceGroupID    string
+	OutboxLimit      int   // zero selects 10000 events
+	ReadLagLimit     int   // zero selects half the outbox limit
+	OutboxBytesLimit int64 // zero selects DefaultOutboxBytesLimit
 }
 
 // StateOptions supplies the local group identity and stream configuration.
@@ -35,24 +42,48 @@ type identity struct {
 }
 
 type outboxItem struct {
-	ID  uint64
-	Key string
+	ID       uint64
+	Key      string
+	Mutation pb.Mutation
+	Rev      uint64
+	Data     []byte
+
+	endOffset uint64 // cumulative JSON size of entries, with one separator per entry
+}
+
+func (item outboxItem) encodedSize() uint64 {
+	// All fields have infallible JSON encodings. Let encoding/json account for
+	// key escaping and metadata, and size the payload without encoding it.
+	payload := item.Data
+	item.Data = nil
+	metadata, _ := json.Marshal(item)
+	size := len(metadata)
+	if payload != nil {
+		size += base64.StdEncoding.EncodedLen(len(payload)) + 2 - len("null")
+	}
+	return uint64(size)
 }
 
 // stateData is the private snapshot representation. Its JSON shape is stable.
 type stateData struct {
-	Identity  identity
-	NextID    uint64
-	AckedID   uint64
-	Outbox    []outboxItem
-	AppliedID uint64
+	Format            int
+	Identity          identity
+	NextID            uint64
+	AckedIDs          map[string]uint64
+	Outbox            []outboxItem
+	AppliedID         uint64
+	AppliedGeneration uint64
+	AbortedGeneration uint64
+	InstalledCut      uint64
+	Sync              map[string]targetSync
 }
 
 // State owns the outbox and incoming position. All methods must be called by
 // the Raft owner loop; State does not provide concurrent access.
 // The zero value represents disabled replication.
 type State struct {
-	data stateData
+	data       stateData
+	outboxBase uint64 // end offset of the last pruned entry
 }
 
 func NewState(opts StateOptions) (*State, error) {
@@ -63,84 +94,191 @@ func NewState(opts StateOptions) (*State, error) {
 	if rc.OutboxLimit < 1 {
 		return nil, fmt.Errorf("replication: outbox limit must be positive")
 	}
-	if rc.TargetRegion != "" {
-		if rc.TargetRegion == opts.Region || rc.SourceRegion != "" || rc.SourceGroupID != "" {
-			return nil, fmt.Errorf("replication: source needs a different target region without an incoming stream")
+	if rc.OutboxBytesLimit == 0 {
+		rc.OutboxBytesLimit = DefaultOutboxBytesLimit
+	}
+	if rc.OutboxBytesLimit < 1 {
+		return nil, fmt.Errorf("replication: outbox bytes limit must be positive")
+	}
+	if rc.ReadLagLimit == 0 {
+		rc.ReadLagLimit = max(1, rc.OutboxLimit/2)
+	}
+	if rc.ReadLagLimit < 1 || rc.ReadLagLimit > rc.OutboxLimit {
+		return nil, fmt.Errorf("replication: read lag limit must be within the outbox limit")
+	}
+	rc.TargetRegions = slices.Clone(rc.TargetRegions)
+	slices.Sort(rc.TargetRegions)
+	ackedIDs := make(map[string]uint64, len(rc.TargetRegions))
+	for _, target := range rc.TargetRegions {
+		if target == "" || target == opts.Region || rc.SourceRegion != "" || rc.SourceGroupID != "" {
+			return nil, fmt.Errorf("replication: outgoing targets must be other regions and cannot have an incoming stream")
 		}
+		if _, exists := ackedIDs[target]; exists {
+			return nil, fmt.Errorf("replication: duplicate target region %q", target)
+		}
+		ackedIDs[target] = 0
 	}
 	if (rc.SourceRegion == "") != (rc.SourceGroupID == "") || (rc.SourceRegion != "" && rc.SourceRegion == opts.Region) {
 		return nil, fmt.Errorf("replication: incoming stream needs a different source region and its group ID")
 	}
 	id := identity{Config: rc}
-	if rc.TargetRegion != "" || rc.SourceRegion != "" {
+	if len(rc.TargetRegions) != 0 || rc.SourceRegion != "" {
 		if opts.Region == "" || opts.GroupID == "" {
 			return nil, fmt.Errorf("replication: region and group ID are required")
 		}
 		id.Region, id.ShardID, id.GroupID = opts.Region, opts.ShardID, opts.GroupID
 	}
-	return &State{data: stateData{Identity: id}}, nil
+	return &State{data: stateData{Format: 1, Identity: id, AckedIDs: ackedIDs, Sync: make(map[string]targetSync)}}, nil
 }
 
 func (s *State) Config() Config {
-	return s.data.Identity.Config
+	cfg := s.data.Identity.Config
+	cfg.TargetRegions = slices.Clone(cfg.TargetRegions)
+	return cfg
 }
 
 func (s *State) Configured() bool {
 	return s.data.Identity.Region != ""
 }
 
-// Pending returns the number of entries not yet acknowledged on the source.
-func (s *State) Pending() int { return len(s.data.Outbox) }
+// Pending returns the number of entries awaiting this target's acknowledgment.
+func (s *State) Pending(target string) uint64 {
+	return s.data.NextID - s.data.AckedIDs[target]
+}
 
 func (s *State) CanWrite() error {
-	if s.Config().SourceRegion != "" {
+	return s.canWrite(1)
+}
+
+func (s *State) canWrite(count uint64) error {
+	cfg := s.data.Identity.Config
+	if cfg.SourceRegion != "" {
 		return status.Error(codes.FailedPrecondition, "replica region rejects client writes")
 	}
-	if s.Config().TargetRegion != "" && (len(s.data.Outbox) >= s.Config().OutboxLimit || s.data.NextID == math.MaxUint64) {
-		return status.Error(codes.ResourceExhausted, "replication outbox is full or sequence exhausted")
+	if len(cfg.TargetRegions) != 0 && count > math.MaxUint64-s.data.NextID {
+		return status.Error(codes.ResourceExhausted, "replication sequence exhausted")
 	}
 	return nil
 }
 
-func (s *State) Enqueue(key string) error {
-	if err := s.CanWrite(); err != nil {
+// Enqueue records a successful cache mutation. The caller must check CanWrite
+// before applying it, within the same Raft owner loop.
+func (s *State) Enqueue(key string, mutation pb.Mutation, rev uint64, data []byte) {
+	if len(s.data.AckedIDs) == 0 {
+		return
+	}
+	s.appendMutation(key, mutation, rev, data)
+	s.finishEnqueue(data)
+}
+
+// EnqueuePut checks the whole change before appending it. Deletes precede the
+// put so targets with more memory or versions also drop the source's victims.
+func (s *State) EnqueuePut(key string, rev uint64, data []byte, evicted []string, trimmed []uint64) error {
+	if err := s.canWrite(uint64(len(evicted)) + uint64(len(trimmed)) + 1); err != nil {
 		return err
 	}
-	if s.Config().TargetRegion == "" {
+	if len(s.data.AckedIDs) == 0 {
 		return nil
 	}
-	if key == "" {
+	if key == "" || slices.Contains(evicted, "") {
 		return status.Error(codes.InvalidArgument, "replication key is required")
 	}
-	s.data.NextID++
-	s.data.Outbox = append(s.data.Outbox, outboxItem{ID: s.data.NextID, Key: key})
+	for _, victim := range evicted {
+		s.appendMutation(victim, pb.Mutation_MUTATION_DELETE, 0, nil)
+	}
+	for _, oldRev := range trimmed {
+		s.appendMutation(key, pb.Mutation_MUTATION_DELETE, oldRev, nil)
+	}
+	s.appendMutation(key, pb.Mutation_MUTATION_PUT, rev, data)
+	s.finishEnqueue(data)
 	return nil
 }
 
-func (s *State) Peek() (*pb.Entry, error) {
-	if s.Config().TargetRegion == "" {
-		return nil, status.Error(codes.FailedPrecondition, "outbox not configured")
+// EnqueueDeletes records a batch of whole-key deletions, such as a TTL sweep.
+func (s *State) EnqueueDeletes(keys []string) error {
+	if err := s.canWrite(uint64(len(keys))); err != nil {
+		return err
 	}
-	if len(s.data.Outbox) == 0 {
-		return nil, nil
-	}
-	item := s.data.Outbox[0]
-	return &pb.Entry{Id: item.ID, Key: item.Key}, nil
-}
-
-func (s *State) Acknowledge(id uint64) error {
-	if s.Config().TargetRegion == "" {
-		return status.Error(codes.FailedPrecondition, "outbox not configured")
-	}
-	if id <= s.data.AckedID {
+	if len(keys) == 0 || len(s.data.AckedIDs) == 0 {
 		return nil
 	}
-	if len(s.data.Outbox) == 0 || id != s.data.Outbox[0].ID {
-		return status.Error(codes.FailedPrecondition, "outbox ACK must confirm the oldest item")
+	if slices.Contains(keys, "") {
+		return status.Error(codes.InvalidArgument, "replication key is required")
 	}
-	s.data.Outbox[0] = outboxItem{}
-	s.data.Outbox = s.data.Outbox[1:]
-	s.data.AckedID = id
+	for _, key := range keys {
+		s.appendMutation(key, pb.Mutation_MUTATION_DELETE, 0, nil)
+	}
+	s.finishEnqueue(nil)
+	return nil
+}
+
+func (s *State) appendMutation(key string, mutation pb.Mutation, rev uint64, data []byte) {
+	s.data.NextID++
+	item := outboxItem{ID: s.data.NextID, Key: key, Mutation: mutation, Rev: rev, Data: data}
+	if n := len(s.data.Outbox); n > 0 {
+		item.endOffset = s.data.Outbox[n-1].endOffset
+	}
+	item.endOffset += item.encodedSize() + 1
+	s.data.Outbox = append(s.data.Outbox, item)
+}
+
+func (s *State) finishEnqueue(data []byte) {
+	s.updateLag()
+	s.pruneOutbox()
+	if n := len(s.data.Outbox); n > 0 {
+		s.data.Outbox[n-1].Data = bytes.Clone(data)
+	}
+}
+
+func (s *State) targetCursor(target string) (string, uint64, error) {
+	// ACK commands written before target-specific delivery carried no region.
+	if target == "" && len(s.data.AckedIDs) == 1 {
+		target = s.data.Identity.Config.TargetRegions[0]
+	}
+	cursor, ok := s.data.AckedIDs[target]
+	if !ok {
+		return "", 0, status.Errorf(codes.FailedPrecondition, "replication target %q is not configured", target)
+	}
+	return target, cursor, nil
+}
+
+func (s *State) Peek(target string) (*pb.Entry, error) {
+	target, cursor, err := s.targetCursor(target)
+	if err != nil {
+		return nil, err
+	}
+	if s.NeedsSnapshot(target) || cursor == s.data.NextID {
+		return nil, nil
+	}
+	item := s.data.Outbox[cursor+1-s.data.Outbox[0].ID]
+	entry := &pb.Entry{Id: item.ID, Key: item.Key, Mutation: item.Mutation}
+	switch item.Mutation {
+	case pb.Mutation_MUTATION_PUT:
+		entry.Versions = []*pb.Version{{Rev: item.Rev, Data: bytes.Clone(item.Data)}}
+	case pb.Mutation_MUTATION_DELETE:
+		entry.DeleteRev = item.Rev
+	}
+	return entry, nil
+}
+
+func (s *State) Acknowledge(target string, id, generation uint64) error {
+	target, cursor, err := s.targetCursor(target)
+	if err != nil {
+		return err
+	}
+	progress := s.data.Sync[target]
+	if progress.Generation != generation || s.NeedsSnapshot(target) {
+		return status.Error(codes.FailedPrecondition, "outbox ACK belongs to a stale replication attempt")
+	}
+	if id <= cursor {
+		return nil
+	}
+	if id > s.data.NextID || id != cursor+1 {
+		return status.Error(codes.FailedPrecondition, "outbox ACK must confirm the target's next item")
+	}
+	s.data.AckedIDs[target] = id
+	s.advanceReadiness(target)
+	s.pruneOutbox()
 	return nil
 }
 
@@ -152,6 +290,9 @@ func (s *State) Apply(req *pb.ReplicateRequest, apply func(*pb.Entry) error) (*p
 	}
 	if req.Entry == nil || req.Entry.Id == 0 || req.Entry.Key == "" {
 		return nil, status.Error(codes.InvalidArgument, "replication entry is required")
+	}
+	if req.Generation != s.data.AppliedGeneration {
+		return nil, status.Error(codes.FailedPrecondition, "replication generation mismatch")
 	}
 	if req.Entry.Id <= s.data.AppliedID {
 		return &pb.ReplicateResponse{AppliedId: s.data.AppliedID}, nil
@@ -170,7 +311,9 @@ func (s *State) Apply(req *pb.ReplicateRequest, apply func(*pb.Entry) error) (*p
 func (s *State) Frozen() *State {
 	data := s.data
 	data.Outbox = slices.Clone(data.Outbox)
-	return &State{data: data}
+	data.AckedIDs = maps.Clone(data.AckedIDs)
+	data.Sync = maps.Clone(data.Sync)
+	return &State{data: data, outboxBase: s.outboxBase}
 }
 
 func (s *State) Checkpoint() ([]byte, error) {
@@ -182,17 +325,100 @@ func (s *State) Restored(data []byte) (*State, error) {
 	if err := json.Unmarshal(data, &r); err != nil {
 		return nil, err
 	}
-	if r.Identity != s.data.Identity || r.AckedID > r.NextID ||
-		uint64(len(r.Outbox)) != r.NextID-r.AckedID || len(r.Outbox) > r.Identity.Config.OutboxLimit {
-		return nil, fmt.Errorf("replication: invalid checkpoint or identity")
-	}
-	if (r.Identity.Config.TargetRegion == "" && r.NextID != 0) || (r.Identity.Config.SourceRegion == "" && r.AppliedID != 0) {
-		return nil, fmt.Errorf("replication: checkpoint has wrong role")
-	}
-	for i, item := range r.Outbox {
-		if item.Key == "" || item.ID != r.AckedID+uint64(i)+1 {
-			return nil, fmt.Errorf("replication: invalid checkpoint outbox order")
+	if r.Format == 0 {
+		// Old snapshots describe a single target and contain key references.
+		// Keep the old pending entries until that same target acknowledges them.
+		var old struct {
+			Identity struct {
+				Config struct{ TargetRegion string }
+			}
+			AckedID uint64
+		}
+		if err := json.Unmarshal(data, &old); err != nil {
+			return nil, err
+		}
+		r.Format = 1
+		r.AckedIDs = make(map[string]uint64)
+		if target := old.Identity.Config.TargetRegion; target != "" {
+			r.Identity.Config.TargetRegions = []string{target}
+			r.AckedIDs[target] = old.AckedID
+		} else if old.AckedID != 0 {
+			return nil, fmt.Errorf("replication: checkpoint has an ACK without a target")
 		}
 	}
-	return &State{data: r}, nil
+	got, want := r.Identity, s.data.Identity
+	if r.Sync == nil {
+		r.Sync = make(map[string]targetSync)
+	}
+	if got.Config.ReadLagLimit == 0 {
+		got.Config.ReadLagLimit = want.Config.ReadLagLimit
+		r.Identity.Config.ReadLagLimit = want.Config.ReadLagLimit
+	}
+	if got.Config.OutboxBytesLimit == 0 {
+		got.Config.OutboxBytesLimit = want.Config.OutboxBytesLimit
+		r.Identity.Config.OutboxBytesLimit = want.Config.OutboxBytesLimit
+	}
+	targets := got.Config.TargetRegions
+	if r.Format != 1 || got.Region != want.Region || got.ShardID != want.ShardID || got.GroupID != want.GroupID ||
+		got.Config.SourceRegion != want.Config.SourceRegion || got.Config.SourceGroupID != want.Config.SourceGroupID ||
+		got.Config.OutboxLimit != want.Config.OutboxLimit || got.Config.ReadLagLimit != want.Config.ReadLagLimit ||
+		got.Config.OutboxBytesLimit != want.Config.OutboxBytesLimit || !slices.Equal(targets, want.Config.TargetRegions) ||
+		len(r.AckedIDs) != len(targets) || len(r.Outbox) > got.Config.OutboxLimit {
+		return nil, fmt.Errorf("replication: invalid checkpoint or identity")
+	}
+	for _, target := range targets {
+		if id, ok := r.AckedIDs[target]; !ok || id > r.NextID {
+			return nil, fmt.Errorf("replication: invalid checkpoint cursor for %q", target)
+		}
+	}
+	for target, progress := range r.Sync {
+		_, exists := r.AckedIDs[target]
+		if !exists || progress.Cut > r.NextID || progress.ReadyAt > r.NextID || progress.Phase > catchingUp ||
+			(progress.Phase != streaming && !progress.ReadPaused) ||
+			(progress.Phase == sendingSnapshot && progress.Generation == 0) ||
+			(progress.Phase == catchingUp && (progress.Generation == 0 || progress.ReadyAt <= r.AckedIDs[target])) {
+			return nil, fmt.Errorf("replication: invalid checkpoint recovery for %q", target)
+		}
+	}
+	if r.InstalledCut > r.AppliedID || (got.Config.SourceRegion == "" && (r.AppliedGeneration != 0 || r.AbortedGeneration != 0)) {
+		return nil, fmt.Errorf("replication: invalid checkpoint applied generation")
+	}
+	base := (&State{data: r}).retainedThrough()
+	if uint64(len(r.Outbox)) != r.NextID-base {
+		return nil, fmt.Errorf("replication: checkpoint outbox does not cover its cursors")
+	}
+	if (len(targets) == 0 && r.NextID != 0) || (got.Config.SourceRegion == "" && r.AppliedID != 0) {
+		return nil, fmt.Errorf("replication: checkpoint has wrong role")
+	}
+	var offset uint64
+	for i := range r.Outbox {
+		item := &r.Outbox[i]
+		if item.Key == "" || item.ID != base+uint64(i)+1 {
+			return nil, fmt.Errorf("replication: invalid checkpoint outbox order")
+		}
+		offset += item.encodedSize() + 1
+		item.endOffset = offset
+		switch item.Mutation {
+		case pb.Mutation_MUTATION_PUT:
+			if item.Rev != 0 {
+				continue
+			}
+		case pb.Mutation_MUTATION_DELETE:
+			if len(item.Data) == 0 {
+				continue
+			}
+		case pb.Mutation_MUTATION_UNSPECIFIED:
+			if item.Rev == 0 && len(item.Data) == 0 {
+				continue
+			}
+		}
+		return nil, fmt.Errorf("replication: invalid checkpoint outbox mutation")
+	}
+	restored := &State{data: r}
+	// Older checkpoints may contain a queue larger than the current byte limit.
+	if restored.outboxExceedsByteLimit(base) {
+		restored.updateLag()
+		restored.pruneOutbox()
+	}
+	return restored, nil
 }
