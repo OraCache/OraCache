@@ -65,7 +65,7 @@ func TestSenderUpdatesCPRoutesAndReleasesOldConnections(t *testing.T) {
 func (*testSource) Status() shardraft.Status {
 	return shardraft.Status{Running: true, Ready: true, Role: "StateLeader"}
 }
-func (s *testSource) ReadOutbox(context.Context) (*pb.ReadOutboxResponse, error) {
+func (s *testSource) ReadOutbox(context.Context, string) (*pb.ReadOutboxResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := &pb.ReadOutboxResponse{}
@@ -74,7 +74,7 @@ func (s *testSource) ReadOutbox(context.Context) (*pb.ReadOutboxResponse, error)
 	}
 	return out, nil
 }
-func (s *testSource) AckOutbox(_ context.Context, id uint64) error {
+func (s *testSource) AckOutbox(_ context.Context, _ string, id, _ uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.queue) == 0 || s.queue[0] != id {

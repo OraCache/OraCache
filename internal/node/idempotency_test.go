@@ -6,6 +6,7 @@ import (
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	rpb "github.com/OraCache/oracache/gen/replication/v1"
+	spb "github.com/OraCache/oracache/gen/shardraft/v1"
 	"github.com/OraCache/oracache/internal/replication"
 	"github.com/OraCache/oracache/internal/store"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -69,12 +70,12 @@ func TestFrozenCheckpointKeepsIdempotencyAndOutboxAtCapturedIndex(t *testing.T) 
 	if err != nil || !proto.Equal(replay, first) {
 		t.Fatalf("replayed result = %v, want %v; error = %v", replay, first, err)
 	}
-	if restored.replication.Pending() != 1 || restored.s.Peek("later", 0).Status != store.GetMiss {
+	if restored.replication.Pending("b") != 1 || restored.s.Peek("later", 0).Status != store.GetMiss {
 		t.Fatal("snapshot includes changes after capture or a replay added an outbox event")
 	}
 }
 
-func TestIdempotentReplayBypassesBothFullBudgets(t *testing.T) {
+func TestIdempotentReplayBypassesFullRegistry(t *testing.T) {
 	m := replicationMachine(t, true, 1)
 	req := &pb.PutRequest{IdempotencyKey: new("onetime"), Key: "k", Data: []byte("one")}
 	budget := recordCost(13)
@@ -82,19 +83,13 @@ func TestIdempotentReplayBypassesBothFullBudgets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := range 2 {
-		other := &pb.PutRequest{IdempotencyKey: new("new"), Key: "other"}
-		capacity := budget
-		if i == 1 {
-			capacity = 4096 // this time only the outbox is full
-		}
-		if _, err := m.ApplyIdempotent(other, 0, capacity); status.Code(err) != codes.ResourceExhausted {
-			t.Fatalf("new mutation with full capacity: %v", err)
-		}
-		replay, err := m.ApplyIdempotent(req, 0, capacity)
-		if err != nil || !proto.Equal(replay, first) {
-			t.Fatalf("replay = %v, %v; first %v", replay, err, first)
-		}
+	other := &pb.PutRequest{IdempotencyKey: new("new"), Key: "other"}
+	if _, err := m.ApplyIdempotent(other, 0, budget); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("new mutation with full registry: %v", err)
+	}
+	replay, err := m.ApplyIdempotent(req, 0, budget)
+	if err != nil || !proto.Equal(replay, first) {
+		t.Fatalf("replay = %v, %v; first %v", replay, err, first)
 	}
 	variants := []proto.Message{
 		&pb.PutRequest{IdempotencyKey: new("onetime"), Key: "k", Data: []byte("different")},
@@ -131,14 +126,14 @@ func TestIdempotentBatchAdmissionAndOrderedReplay(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := m.ApplyIdempotent(req, 0, 4096); status.Code(err) != codes.ResourceExhausted {
+		if _, err := m.ApplyIdempotent(req, 0, recordCost(45)-1); status.Code(err) != codes.ResourceExhausted {
 			t.Fatalf("got %v for batch without reservation", err)
 		}
 		after, err := m.Checkpoint()
 		if err != nil || !bytes.Equal(before, after) {
 			t.Fatalf("denied batch changed checkpoint, err %v", err)
 		}
-		if _, err := m.AckOutbox(&rpb.AckOutboxRequest{Id: 1}); err != nil {
+		if _, err := m.AckOutbox(&rpb.AckOutboxRequest{Id: 1, TargetRegion: "b"}); err != nil {
 			t.Fatal(err)
 		}
 		first, err := m.ApplyIdempotent(req, 0, 4096)
@@ -156,8 +151,8 @@ func TestIdempotentBatchAdmissionAndOrderedReplay(t *testing.T) {
 		replayReq := proto.CloneOf(req)
 		replayReq.Items[0].Hints = &pb.RoutingHints{PreferRegion: "elsewhere"}
 		replay, err := m.ApplyIdempotent(replayReq, 0, 4096)
-		if err != nil || !proto.Equal(replay, want) || m.replication.Pending() != 2 {
-			t.Fatalf("batch replay = %v, %v; outbox %d", replay, err, m.replication.Pending())
+		if err != nil || !proto.Equal(replay, want) || m.replication.Pending("b") != 2 {
+			t.Fatalf("batch replay = %v, %v; outbox %d", replay, err, m.replication.Pending("b"))
 		}
 		replayReq.Items[0], replayReq.Items[2] = replayReq.Items[2], replayReq.Items[0]
 		if _, err := m.ApplyIdempotent(replayReq, 0, 4096); status.Code(err) != codes.AlreadyExists {
@@ -210,7 +205,7 @@ func TestIdempotentDeleteReplaysOriginalEffectAfterKeyReturns(t *testing.T) {
 		t.Fatal(err)
 	}
 	replay, err := m.ApplyIdempotent(req, 1, 4096)
-	if err != nil || !proto.Equal(first, replay) || m.s.Peek("k", 0).LatestRev != 2 || m.replication.Pending() != 3 {
+	if err != nil || !proto.Equal(first, replay) || m.s.Peek("k", 0).LatestRev != 2 || m.replication.Pending("b") != 3 {
 		t.Fatalf("replay: %v, %v", replay, err)
 	}
 }
@@ -251,7 +246,8 @@ func TestIdempotencyUpgradeRestoresRawStoreAndFormat2(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i, checkpoint := range [][]byte{raw, format2} {
+	legacyRaw := bytes.Replace(raw, []byte(`"format":2`), []byte(`"format":1`), 1)
+	for i, checkpoint := range [][]byte{legacyRaw, format2} {
 		restored := replicationMachine(t, true, 10)
 		if err := restored.Restore(checkpoint); err != nil {
 			t.Fatal(err)
@@ -259,8 +255,31 @@ func TestIdempotencyUpgradeRestoresRawStoreAndFormat2(t *testing.T) {
 		if got := restored.s.Peek("legacy", 0); string(got.Version.Data) != "value" || got.LatestRev != 1 {
 			t.Fatalf("legacy data was lost: %v", got)
 		}
-		if restored.replication.Pending() != i {
+		if restored.replication.Pending("b") != uint64(i) {
 			t.Fatalf("checkpoint %d restored wrong outbox", i)
 		}
+	}
+}
+
+// Retrying an expired Put uses the saved reply rather than refreshing the TTL
+// or writing another replication event.
+func TestIdempotentTTLReplayAfterExpiration(t *testing.T) {
+	m := replicationMachine(t, true, 10)
+	req := &pb.PutRequest{IdempotencyKey: new("ttl-retry"), Key: "ttl-key"}
+	apply := func(deadline int64) (proto.Message, error) {
+		return m.ApplyIdempotent(&spb.PutWithExpirationRequest{Request: req, ExpiresAtUnixMs: deadline}, 0, 4096)
+	}
+	first, err := apply(1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Expire(&spb.ExpireRequest{CutoffUnixMs: 1000, Limit: 1}); err != nil {
+		t.Fatal(err)
+	}
+	pending := m.replication.Pending("b")
+	replay, err := apply(2000)
+	if err != nil || !proto.Equal(replay, first) || m.replication.Pending("b") != pending ||
+		m.s.Peek(req.Key, 0).Status != store.GetMiss {
+		t.Fatalf("TTL replay changed state: first=%v, replay=%v, err=%v", first, replay, err)
 	}
 }

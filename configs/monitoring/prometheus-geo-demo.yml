@@ -16,6 +16,8 @@ scrape_configs:
         labels: {region: region-a}
       - targets: ["api-gateway-b:9466"]
         labels: {region: region-b}
+      - targets: ["api-gateway-c:9466"]
+        labels: {region: region-c}
   - job_name: storage-node
     metrics_path: /metrics
     follow_redirects: false
@@ -23,6 +25,8 @@ scrape_configs:
       - url: http://cp-api:9464/discovery/storage-nodes?region=region-a
         refresh_interval: 2s
       - url: http://cp-api:9464/discovery/storage-nodes?region=region-b
+        refresh_interval: 2s
+      - url: http://cp-api:9464/discovery/storage-nodes?region=region-c
         refresh_interval: 2s
     metric_relabel_configs:
       - action: labeldrop

@@ -3,7 +3,6 @@ package statestore
 import (
 	"context"
 	"fmt"
-	"maps"
 	"reflect"
 	"slices"
 	"sync"
@@ -24,7 +23,11 @@ type MemoryStore struct {
 	mu                 sync.RWMutex
 	heartbeats         map[string]Heartbeat
 	memberships        map[groupKey]cpconfig.GroupMembership
+	replicaReads       map[uint32]replicaReadDecisions
 	membershipFile     string
+	membershipVersion  uint64
+	checkpointMu       sync.Mutex
+	checkpointVersion  uint64
 	bootstrapDiscovery bool
 	receipts           map[heartbeatSource]heartbeatReceiptTime // keys are the configured node-region pairs
 	snapshot           Snapshot
@@ -125,18 +128,12 @@ func (s *MemoryStore) UpsertHeartbeat(ctx context.Context, heartbeat Heartbeat) 
 		updates[key] = copyOf
 	}
 	for key, m := range updates {
-		if s.membershipFile != "" && m.Index > s.memberships[key].Index {
-			next := maps.Clone(s.memberships)
-			maps.Copy(next, updates)
-			if err := writeMemberships(s.membershipFile, next); err != nil {
-				return 0, err
-			}
-			break
+		if m.Index > s.memberships[key].Index {
+			s.membershipVersion++
 		}
-	}
-	for key, m := range updates {
 		s.memberships[key] = m
 	}
+	s.recordReplicaReads(heartbeat, updates)
 	s.heartbeats[heartbeat.NodeID] = CloneHeartbeat(heartbeat)
 	// Track receipt times by region independently of the routing heartbeat.
 	source := heartbeatSource{nodeID: heartbeat.NodeID, region: heartbeat.Region}
@@ -212,23 +209,17 @@ func (s *MemoryStore) ApplyConfig(ctx context.Context, config *cpconfig.Config) 
 			return fmt.Errorf("%w: have %d, got %d", cpconfig.ErrPartitionCountChanged, s.snapshot.Config.PartitionCount, config.PartitionCount)
 		}
 	}
-	var obsolete []groupKey
 	for key, m := range s.memberships {
 		if assignment, ok := config.Assignment(key.region, key.partition); !ok || (assignment.GroupID != "" && assignment.GroupID != m.GroupID) {
-			obsolete = append(obsolete, key)
+			delete(s.memberships, key)
+			s.membershipVersion++
 		}
 	}
-	if s.membershipFile != "" && len(obsolete) > 0 {
-		next := maps.Clone(s.memberships)
-		for _, key := range obsolete {
-			delete(next, key)
+	for partition, report := range s.replicaReads {
+		a, ok := config.Assignment(config.MasterRegion(), partition)
+		if !ok || a.Region != report.region || (a.GroupID != "" && a.GroupID != report.groupID) {
+			delete(s.replicaReads, partition)
 		}
-		if err := writeMemberships(s.membershipFile, next); err != nil {
-			return err
-		}
-	}
-	for _, key := range obsolete {
-		delete(s.memberships, key)
 	}
 	// Keep receipt times only for pairs present in both configurations.
 	receipts := make(map[heartbeatSource]heartbeatReceiptTime, len(config.Nodes))
@@ -258,6 +249,10 @@ func (s *MemoryStore) LiveConfig(ctx context.Context, now time.Time, ttl time.Du
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.liveConfigLocked(now, ttl), nil
+}
+
+func (s *MemoryStore) liveConfigLocked(now time.Time, ttl time.Duration) Snapshot {
 	view := projectLiveConfig(s.snapshot, s.memberships, func(node cpconfig.Node) replicaHeartbeat {
 		heartbeat, ok := s.heartbeats[node.ID]
 		received := ok && heartbeat.Region == node.Region
@@ -267,8 +262,59 @@ func (s *MemoryStore) LiveConfig(ctx context.Context, now time.Time, ttl time.Du
 			live:      received && now.Sub(heartbeat.ReceivedAt) <= ttl,
 		}
 	})
+	if view.Config != nil {
+		master := view.Config.MasterRegion()
+		for i := range view.Config.Partitions {
+			assignment := &view.Config.Partitions[i]
+			if assignment.Region != master {
+				paused, observed := s.replicaReads[assignment.PartitionID].paused[assignment.Region]
+				assignment.ReplicationReadObserved, assignment.ReplicationReadPaused = observed, paused
+				// Until CP can restore read decisions from disk, a fresh CP must
+				// get the master's explicit permission before reopening local reads.
+				assignment.Readable = assignment.Readable && observed && !paused
+			}
+		}
+	}
 	view.BootstrapDiscovery = s.bootstrapDiscovery
-	return view, nil
+	return view
+}
+
+type replicaReadDecisions struct {
+	region, groupID string
+	term, index     uint64
+	paused          map[string]bool
+}
+
+// Keep explicit master decisions across heartbeat expiry. A follower report or
+// a missing field cannot reopen a route that the source leader suspended.
+func (s *MemoryStore) recordReplicaReads(heartbeat Heartbeat, accepted map[groupKey]cpconfig.GroupMembership) {
+	cfg := s.snapshot.Config
+	if cfg == nil || heartbeat.Region != cfg.MasterRegion() {
+		return
+	}
+	for _, p := range heartbeat.Partitions {
+		m, ok := accepted[groupKey{heartbeat.Region, p.PartitionID}]
+		if !ok || !p.Ready || len(p.ReplicaReads) == 0 {
+			continue
+		}
+		previous := s.replicaReads[p.PartitionID]
+		if previous.groupID == m.GroupID && (p.Term < previous.term || p.AppliedIndex < previous.index) {
+			continue
+		}
+		if previous.groupID != m.GroupID {
+			previous.paused = make(map[string]bool)
+		}
+		for region, pause := range p.ReplicaReads {
+			if _, ok := cfg.Assignment(region, p.PartitionID); ok && region != heartbeat.Region {
+				previous.paused[region] = pause
+			}
+		}
+		previous.region, previous.groupID, previous.term, previous.index = heartbeat.Region, m.GroupID, p.Term, p.AppliedIndex
+		if s.replicaReads == nil {
+			s.replicaReads = make(map[uint32]replicaReadDecisions)
+		}
+		s.replicaReads[p.PartitionID] = previous
+	}
 }
 
 func sameMembership(a, b cpconfig.GroupMembership) bool {

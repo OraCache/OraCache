@@ -124,6 +124,14 @@ func newIdempotencyFixture(t *testing.T, interceptor grpc.UnaryServerInterceptor
 	if err := memory.ApplyConfig(ctx, topology); err != nil {
 		t.Fatal(err)
 	}
+	// The controlled replica is only a receiver, not a Storage Node.
+	// Publish its liveness as the current sender excludes dead CP routes.
+	if _, err := memory.UpsertHeartbeat(ctx, statestore.Heartbeat{
+		NodeID: "replica", Region: slave, Instance: "replica", ReceivedAt: time.Now(),
+		Partitions: []statestore.PartitionStatus{{LeaderID: "replica", Ready: true}},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	fixture := &idempotencyFixture{ctx: ctx, endpoint: clientListen.Addr().String(), replica: receiver, cpAddr: cpListen.Addr().String(), probes: probes}
 	for i, peer := range peers {
 		election := 7
@@ -136,7 +144,7 @@ func newIdempotencyFixture(t *testing.T, interceptor grpc.UnaryServerInterceptor
 			HeartbeatInterval: 40 * time.Millisecond, ConfigPullInterval: 40 * time.Millisecond,
 			TickInterval: 20 * time.Millisecond, ElectionTicks: election, SnapshotEntries: 4, Logger: logger,
 			Store:       store.Config{MaxBytes: 16 << 20},
-			Replication: replication.Config{TargetRegion: slave, OutboxLimit: 4},
+			Replication: replication.Config{TargetRegions: []string{slave}, OutboxLimit: 4},
 			Idempotency: node.IdempotencyConfig{Enabled: i != disabled},
 		})
 		if err != nil {
@@ -529,7 +537,7 @@ func startIdempotencyLearner(t *testing.T, cluster *idempotencyFixture, leader *
 		NodeID: f.peer.NodeID, Region: "region-a", GroupID: "idem-e2e", PeerID: f.peer.ID,
 		Join: true, Peers: []node.Peer{local, leaderPeer}, GRPCListener: client, RaftListener: raft,
 		CPAddr: cluster.cpAddr, SnapshotEntries: 4, TickInterval: 20 * time.Millisecond,
-		Store: store.Config{MaxBytes: 16 << 20}, Replication: replication.Config{TargetRegion: "region-b", OutboxLimit: 4},
+		Store: store.Config{MaxBytes: 16 << 20}, Replication: replication.Config{TargetRegions: []string{"region-b"}, OutboxLimit: 4},
 		Idempotency: node.IdempotencyConfig{Enabled: true}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
@@ -662,7 +670,7 @@ func TestIdempotentGCRequiresFreshClockAgreementAfterLeaderChange(t *testing.T) 
 	follower := clocks[3-old-index]
 
 	// Bias the remaining witness both ways relative to the new leader. The Raft
-	// log stays unchanged once membership settles while health probes fail.
+	// idempotency cutoff must not advance, even as TTL entries are applied.
 	for offsetIndex, offset := range []time.Duration{3 * time.Second, -3 * time.Second} {
 		follower.offset.Store(int64(offset))
 		if offsetIndex == 0 {
@@ -674,20 +682,20 @@ func TestIdempotentGCRequiresFreshClockAgreementAfterLeaderChange(t *testing.T) 
 			s := newLeader.Status()
 			return !newLeader.Membership().Joint && s.LastIndex == s.AppliedIndex
 		})
-		before := newLeader.Status().LastIndex
+		before := newLeader.Status().IdempotencyClock
 		for seen := 0; seen < 2; {
 			if waitValue(t, cluster.ctx, follower.samples) == offset {
 				seen++
 			}
 		}
-		if newLeader.Status().LastIndex != before {
+		if newLeader.Status().IdempotencyClock != before {
 			t.Fatalf("GC proposed while the new leader disagreed by %s with its witness", offset)
 		}
 	}
 	follower.offset.Store(0)
-	before := newLeader.Status().LastIndex
+	before := newLeader.Status().IdempotencyClock
 	waitRaftScenario(t, cluster.ctx, "committed expiration cutoff after clocks agree", func() bool {
-		return newLeader.Status().AppliedIndex > before
+		return newLeader.Status().IdempotencyClock > before
 	})
 	out, err := gateway.Put(cluster.ctx, seed)
 	if err != nil || out.GetRev() != 1 {

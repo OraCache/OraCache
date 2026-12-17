@@ -61,8 +61,11 @@ RPC. Каждый процесс отдельно сравнивает ход н
 бюджета новый ID получает `ResourceExhausted`, известные ID обслуживаются.
 
 Checkpoint хранит реестр, Raft snapshot хранит флаг группы и логический
-cutoff. Storage Node читает старый raw Store checkpoint и Format 2.
-Raw Store checkpoint содержит только значения, ревизии и порядок LRU.
+cutoff. Storage Node читает старый raw Store checkpoint и репликационный
+checkpoint Format 2. Незавершенный импорт snapshot восстанавливается отдельно
+от реестра. Повтор Put/BatchPut возвращает прежний ответ и не продлевает TTL.
+ID команд idempotency в Raft log идут после команд TTL и resync из main;
+не переносите журналы из старой тестовой сборки PR с прежними ID.
 
 ## Включение на стенде
 

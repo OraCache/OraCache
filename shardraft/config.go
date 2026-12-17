@@ -85,6 +85,7 @@ type Config struct {
 	SnapshotEntries uint64
 	Logger          raft.Logger
 	Observer        Observer
+	TTL             time.Duration
 }
 
 func (c Config) normalized() (Config, error) {
@@ -149,6 +150,10 @@ func (c Config) normalized() (Config, error) {
 	}
 	if c.IdempotencyPolicy != "" && (c.PartitionCount <= c.ShardID || c.IdempotencyBytes <= 0) {
 		return c, fmt.Errorf("invalid idempotency_v1 configuration")
+	}
+
+	if c.TTL < 0 {
+		return c, fmt.Errorf("write TTL must be nonnegative")
 	}
 	return c, nil
 }
@@ -251,4 +256,5 @@ type Status struct {
 	Running            bool
 	LastError          string
 	IdempotencyEnabled bool
+	IdempotencyClock   uint64 `json:",omitzero"` // replicated cutoff; distinct from the TTL clock
 }

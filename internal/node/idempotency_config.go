@@ -46,13 +46,8 @@ func (c IdempotencyConfig) policy(shard uint32, wire int64, sc store.Config, rc 
 		return "", c, fmt.Errorf("idempotency: Store and registry budgets exceed Raft snapshot limit")
 	}
 	remaining -= 6 * sc.MaxBytes
-	if rc.TargetRegion != "" {
-		// The leader already limits every write command to 16 MiB. A legacy
-		// write can still use a long key, so reserve for that upper bound.
-		eventBytes := 6*min(sc.MaxBytes, 16<<20) + 128
-		if int64(rc.OutboxLimit) > remaining/eventBytes {
-			return "", c, fmt.Errorf("idempotency: outbox budget exceeds Raft snapshot limit")
-		}
+	if len(rc.TargetRegions) != 0 && rc.OutboxBytesLimit > remaining {
+		return "", c, fmt.Errorf("idempotency: outbox budget exceeds Raft snapshot limit")
 	}
 	settings, err := json.Marshal(struct {
 		Idempotency IdempotencyConfig

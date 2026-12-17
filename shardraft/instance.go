@@ -118,6 +118,13 @@ func NewInstance(cfg Config, cache StateMachine, transport Transport) (*Instance
 	if cache == nil || transport == nil {
 		return nil, fmt.Errorf("cache and transport are required")
 	}
+
+	if cfg.TTL > 0 {
+		if _, ok := cache.(TTLStateMachine); !ok {
+			return nil, fmt.Errorf("TTL requires a TTLStateMachine")
+		}
+	}
+
 	storage := raft.NewMemoryStorage()
 	raw, err := raft.NewRawNode(&raft.Config{
 		ID: cfg.PeerID, Storage: storage,
@@ -184,7 +191,7 @@ func (n *Instance) HeartbeatState() (Status, Membership) {
 
 func (n *Instance) snapshot(running bool, lastError string) *Status {
 	s := n.raw.BasicStatus()
-	return &Status{IdempotencyEnabled: n.idempotencyEnabled,
+	return &Status{IdempotencyEnabled: n.idempotencyEnabled, IdempotencyClock: n.idempotencyClock,
 		RegionID: n.cfg.RegionID, ShardID: n.cfg.ShardID, GroupID: n.cfg.GroupID, PeerID: n.cfg.PeerID,
 		LastCheckpoint: n.lastCheckpoint, Role: s.RaftState.String(), Term: s.Term, LeaderID: s.Lead,
 		CommitIndex: s.Commit, AppliedIndex: n.applied, SnapshotIndex: n.snapshotIndex, LastIndex: n.lastIndex,
@@ -396,8 +403,9 @@ func (n *Instance) accept(r request) {
 		r.reply <- result{err: unavailable("member is joining, a learner, or removed")}
 		return
 	}
-	read := r.op == opGet || r.op == opBatchGet || r.op == opReadOutbox
-	if read && r.op != opReadOutbox && n.cfg.ReadMode == Local {
+	localRead := r.op == opGet || r.op == opBatchGet
+	read := localRead || r.op == opReadOutbox || r.op == opProbeSnapshot
+	if localRead && n.cfg.ReadMode == Local {
 		if s.Lead == 0 || n.applied < s.Commit {
 			r.reply <- result{err: unavailable("replica is not ready")}
 			return
@@ -419,6 +427,12 @@ func (n *Instance) accept(r request) {
 		r.reply <- result{err: status.Error(codes.Unimplemented, "idempotency_v1 is disabled for this Raft Group")}
 		return
 	}
+	prepared, err := n.prepareTTLWrite(r)
+	if err != nil {
+		r.reply <- result{err: err}
+		return
+	}
+	r = prepared
 	if n.sequence == math.MaxUint64 {
 		r.reply <- result{err: status.Error(codes.ResourceExhausted, "proposal sequence exhausted")}
 		return

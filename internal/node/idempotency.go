@@ -7,6 +7,7 @@ import (
 	"errors"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
+	spb "github.com/OraCache/oracache/gen/shardraft/v1"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -41,6 +42,15 @@ func canonicalPut(r *pb.PutRequest) *pb.PutRequest {
 
 // ApplyIdempotent runs on the Raft owner loop after the command commits.
 func (m *StateMachine) ApplyIdempotent(req proto.Message, clock uint64, budget int64) (proto.Message, error) {
+	// The leader's deadline is replicated with the first write, but it is
+	// not part of the client fingerprint: a retry can propose a new deadline.
+	var expiresAt int64
+	switch wrapped := req.(type) {
+	case *spb.PutWithExpirationRequest:
+		req, expiresAt = wrapped.GetRequest(), wrapped.GetExpiresAtUnixMs()
+	case *spb.BatchPutWithExpirationRequest:
+		req, expiresAt = wrapped.GetRequest(), wrapped.GetExpiresAtUnixMs()
+	}
 	var key string
 	var canonical, reply proto.Message
 	var kind writeKind
@@ -97,16 +107,22 @@ func (m *StateMachine) ApplyIdempotent(req proto.Message, clock uint64, budget i
 	}
 	var writes int
 	for _, put := range puts {
+		if put.GetKey() == "" {
+			return nil, errEmptyKey
+		}
 		if !m.putTooLarge(put) {
 			writes++
 		}
 	}
-	events := writes
+	var events uint64
 	if deletion != nil {
 		events = 1
+	} else if writes != 0 && len(m.outboxPending) != 0 {
+		// A put may trim one version and evict keys. Each key that existed
+		// before the batch can be evicted once; later victims must have been
+		// inserted in this batch. The remaining events are puts and trims.
+		events = uint64(m.s.Stats().Keys) + 3*uint64(writes)
 	}
-	// Reserve for the worst case before applying a single item. A CAS conflict
-	// can only lower this reservation, including for repeated keys.
 	if err := m.replication.CanWriteN(events); err != nil {
 		if status.Code(err) == codes.ResourceExhausted {
 			m.countIdempotency("capacity_refused")
@@ -120,11 +136,11 @@ func (m *StateMachine) ApplyIdempotent(req proto.Message, clock uint64, budget i
 	if deletion != nil {
 		reply, err = m.Delete(context.Background(), deletion)
 	} else if kind == protectedPut {
-		reply, err = m.putIdempotentItem(puts[0])
+		reply, err = m.putIdempotentItem(puts[0], expiresAt)
 	} else {
 		batch := &pb.BatchPutResponse{Items: make([]*pb.PutResponse, 0, len(puts))}
 		for _, put := range puts {
-			item, putErr := m.putIdempotentItem(put)
+			item, putErr := m.putIdempotentItem(put, expiresAt)
 			if putErr != nil {
 				// Preflight covered all expected errors. Never return an
 				// application refusal after a partially applied batch.
@@ -151,11 +167,11 @@ func (m *StateMachine) ApplyIdempotent(req proto.Message, clock uint64, budget i
 	return reply, nil
 }
 
-func (m *StateMachine) putIdempotentItem(put *pb.PutRequest) (*pb.PutResponse, error) {
+func (m *StateMachine) putIdempotentItem(put *pb.PutRequest, expiresAt int64) (*pb.PutResponse, error) {
 	if m.putTooLarge(put) {
 		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_TOO_LARGE}, nil
 	}
-	return m.Put(context.Background(), put)
+	return m.put(put, expiresAt)
 }
 
 // HasIdempotencyRecords reports whether the replicated logical clock has work.

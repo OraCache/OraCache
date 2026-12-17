@@ -145,17 +145,19 @@ type Node struct {
 // Ready/Readable/Writable заполняются live-view по heartbeat. В статическом
 // bootstrap snapshot они могут быть false.
 type PartitionAssignment struct {
-	PartitionID         uint32   `json:"partition_id"`
-	Region              string   `json:"region"`
-	GroupID             string   `json:"group_id,omitempty"`
-	LeaderNodeID        string   `json:"leader_node_id"`
-	ReplicaNodeIDs      []string `json:"replica_node_ids"`
-	Ready               bool     `json:"ready,omitempty"`
-	Readable            bool     `json:"readable,omitempty"`
-	Writable            bool     `json:"writable,omitempty"`
-	ObservedTerm        uint64   `json:"observed_term,omitempty"`
-	ReadyReplicaNodeIDs []string `json:"ready_replica_node_ids,omitempty"`
-	LeaderConflict      bool     `json:"leader_conflict,omitempty"`
+	PartitionID             uint32   `json:"partition_id"`
+	Region                  string   `json:"region"`
+	GroupID                 string   `json:"group_id,omitempty"`
+	LeaderNodeID            string   `json:"leader_node_id"`
+	ReplicaNodeIDs          []string `json:"replica_node_ids"`
+	Ready                   bool     `json:"ready,omitempty"`
+	Readable                bool     `json:"readable,omitempty"`
+	ReplicationReadPaused   bool     `json:"replication_read_paused,omitempty"`
+	ReplicationReadObserved bool     `json:"replication_read_observed,omitempty"`
+	Writable                bool     `json:"writable,omitempty"`
+	ObservedTerm            uint64   `json:"observed_term,omitempty"`
+	ReadyReplicaNodeIDs     []string `json:"ready_replica_node_ids,omitempty"`
+	LeaderConflict          bool     `json:"leader_conflict,omitempty"`
 }
 
 // Validate проверяет инварианты конфигурации Control Plane. Вызывается перед
@@ -282,6 +284,9 @@ func (c *Config) Validate() error {
 		}
 		if a.Readable && !a.Ready {
 			return fmt.Errorf("%w: assignment (%s,%d) is readable but not ready", ErrInvalidConfig, a.Region, a.PartitionID)
+		}
+		if a.ReplicationReadPaused && (a.Readable || regions[a.Region].Role == RegionRoleMaster) {
+			return fmt.Errorf("%w: invalid replication read pause for (%s,%d)", ErrInvalidConfig, a.Region, a.PartitionID)
 		}
 		if a.Writable && (!a.Ready || !a.Readable) {
 			return fmt.Errorf("%w: assignment (%s,%d) is writable but not ready/readable", ErrInvalidConfig, a.Region, a.PartitionID)
@@ -443,4 +448,13 @@ func (c *Config) memberVoter(region string, partition uint32, nodeID string) boo
 		}
 	}
 	return false
+}
+
+func (c *Config) Membership(region string, partitionID uint32) (GroupMembership, bool) {
+    for _, m := range c.Memberships {
+        if m.Region == region && m.PartitionID == partitionID {
+            return m, true
+        }
+    }
+    return GroupMembership{}, false
 }

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
+	spb "github.com/OraCache/oracache/gen/shardraft/v1"
 	"github.com/OraCache/oracache/internal/partition"
 	"go.etcd.io/raft/v3"
 	"google.golang.org/grpc/codes"
@@ -44,8 +45,19 @@ type capabilitySample struct {
 
 // HasIdempotencyKey reports whether the request contains a nonempty mutation ID.
 func HasIdempotencyKey(req any) bool {
-	write, ok := req.(interface{ GetIdempotencyKey() string })
+	write, ok := idempotencyRequest(req).(interface{ GetIdempotencyKey() string })
 	return ok && write.GetIdempotencyKey() != ""
+}
+
+func idempotencyRequest(req any) any {
+	switch r := req.(type) {
+	case *spb.PutWithExpirationRequest:
+		return r.GetRequest()
+	case *spb.BatchPutWithExpirationRequest:
+		return r.GetRequest()
+	default:
+		return req
+	}
 }
 
 func (op operation) maintenance() bool { return op == opEnableIdempotency || op == opExpireIdempotency }
@@ -61,7 +73,7 @@ func (n *Instance) validatePartition(req proto.Message) error {
 		}
 		return nil
 	}
-	switch r := req.(type) {
+	switch r := idempotencyRequest(req).(type) {
 	case *pb.PutRequest:
 		return check(r.Key)
 	case *pb.DeleteRequest:

@@ -8,11 +8,14 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"sync"
 	"sync/atomic"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
+	rpb "github.com/OraCache/oracache/gen/replication/v1"
 	"github.com/OraCache/oracache/internal/replication"
 	"github.com/OraCache/oracache/internal/store"
+	"github.com/OraCache/oracache/internal/ttl"
 	"github.com/OraCache/oracache/shardraft"
 	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc"
@@ -22,11 +25,8 @@ import (
 
 // StateMachine adapts the versioned LRU store to shardraft.StateMachine.
 //
-// Determinism contract for replication: Raft serves Get on one replica only,
-// while Put and Delete are applied on all replicas. Get therefore uses
-// Store.Peek and never promotes a key. LRU order, and so eviction, is driven
-// exclusively by replicated writes. Reading a key does not keep it alive; this
-// is a documented PoC semantic (see docs/architecture).
+// Get reads without directly changing LRU. Successful reads are buffered
+// and applied through the master's Raft log to update LRU and expiration.
 //
 // Revisions are the store's global sequence: strictly increasing and never
 // reused, but not dense per key. expected_rev follows the protobuf contract
@@ -34,7 +34,14 @@ import (
 type StateMachine struct {
 	s                  *store.Store
 	replication        *replication.State
-	outboxPending      atomic.Int64
+	outboxPending      map[string]*atomic.Uint64
+	readPaused         map[string]*atomic.Bool
+	readChanged        chan struct{}
+	snapshotMu         sync.RWMutex
+	snapshots          map[string]preparedSnapshot
+	importing          *snapshotImport
+	snapshotLimit      uint64
+	reads              *ttl.Buffer
 	idempotency        map[string]idempotencyRecord
 	idempotencyBytes   int64
 	idempotencyMetrics *prometheus.CounterVec
@@ -44,16 +51,31 @@ var _ shardraft.StateMachine = (*StateMachine)(nil)
 
 // NewStateMachine wraps s. The store must be private to the Raft instance.
 func NewStateMachine(s *store.Store, replication *replication.State) *StateMachine {
-	return &StateMachine{s: s, replication: replication}
+	pending := make(map[string]*atomic.Uint64)
+	paused := make(map[string]*atomic.Bool)
+	for _, target := range replication.Config().TargetRegions {
+		pending[target] = new(atomic.Uint64)
+		pending[target].Store(replication.Pending(target))
+		paused[target] = new(atomic.Bool)
+		paused[target].Store(replication.ReadPaused(target))
+	}
+	return &StateMachine{s: s, replication: replication, outboxPending: pending, readPaused: paused,
+		readChanged: make(chan struct{}, 1),
+		snapshots:   make(map[string]preparedSnapshot), snapshotLimit: uint64(shardraft.DefaultMaxWireBytes),
+		reads: ttl.NewBuffer(ttl.DefaultBufferCapacity)}
 }
 
 func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOption) (*pb.GetResponse, error) {
+	if m.importing != nil {
+		return nil, status.Error(codes.Unavailable, "replica is installing a replication snapshot")
+	}
 	if r.GetKey() == "" {
 		return nil, errEmptyKey
 	}
 	res := m.s.Peek(r.Key, r.Rev)
 	switch res.Status {
 	case store.GetHit:
+		m.reads.Record(r.Key, res.Version.Rev)
 		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_HIT, Rev: res.Version.Rev, Data: res.Version.Data, LatestRev: res.LatestRev}, nil
 	case store.GetVersionNotFound:
 		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_VERSION_NOT_FOUND, LatestRev: res.LatestRev}, nil
@@ -63,6 +85,10 @@ func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOp
 }
 
 func (m *StateMachine) Put(_ context.Context, r *pb.PutRequest, _ ...grpc.CallOption) (*pb.PutResponse, error) {
+	return m.put(r, 0)
+}
+
+func (m *StateMachine) put(r *pb.PutRequest, expiresAt int64) (*pb.PutResponse, error) {
 	if r.GetKey() == "" {
 		return nil, errEmptyKey
 	}
@@ -74,7 +100,23 @@ func (m *StateMachine) Put(_ context.Context, r *pb.PutRequest, _ ...grpc.CallOp
 	if err := m.replication.CanWrite(); err != nil {
 		return nil, err
 	}
-	res, err := m.s.Put(r.Key, r.Data, r.ExpectedRev)
+	var admit func([]string, []uint64, uint64) error
+	if len(m.outboxPending) != 0 {
+		admit = func(evicted []string, trimmed []uint64, rev uint64) error {
+			return m.replication.EnqueuePut(r.Key, rev, r.Data, evicted, trimmed)
+		}
+	}
+	var res store.PutResult
+	var err error
+	if expiresAt > 0 {
+		res, err = m.s.PutWithExpirationAndAdmission(
+			r.Key, r.Data, r.ExpectedRev, expiresAt, admit,
+		)
+	} else {
+		res, err = m.s.PutWithAdmission(
+			r.Key, r.Data, r.ExpectedRev, admit,
+		)
+	}
 	if err != nil {
 		if errors.Is(err, store.ErrRevisionsExhausted) {
 			return nil, status.Error(codes.ResourceExhausted, err.Error())
@@ -83,10 +125,7 @@ func (m *StateMachine) Put(_ context.Context, r *pb.PutRequest, _ ...grpc.CallOp
 	}
 	switch res.Status {
 	case store.PutOK:
-		if err := m.replication.Enqueue(r.Key); err != nil {
-			return nil, err
-		}
-		m.outboxPending.Store(int64(m.replication.Pending()))
+		m.updateOutboxMetrics()
 		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_OK, Rev: res.Rev}, nil
 	case store.PutConflict:
 		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_CONFLICT, Rev: res.Rev}, nil
@@ -108,10 +147,8 @@ func (m *StateMachine) Delete(_ context.Context, r *pb.DeleteRequest, _ ...grpc.
 		return nil, err
 	}
 	if m.s.Delete(r.Key, r.Rev) {
-		if err := m.replication.Enqueue(r.Key); err != nil {
-			return nil, err
-		}
-		m.outboxPending.Store(int64(m.replication.Pending()))
+		m.replication.Enqueue(r.Key, rpb.Mutation_MUTATION_DELETE, r.Rev, nil)
+		m.updateOutboxMetrics()
 		return &pb.DeleteResponse{Status: pb.DeleteStatus_DELETE_STATUS_DELETED}, nil
 	}
 	return &pb.DeleteResponse{Status: pb.DeleteStatus_DELETE_STATUS_NOT_FOUND}, nil
@@ -122,6 +159,7 @@ type stateCheckpoint struct {
 	Store       json.RawMessage
 	Replication json.RawMessage              `json:",omitempty"`
 	Idempotency map[string]idempotencyRecord `json:",omitempty"`
+	Import      *snapshotImport
 }
 
 // CaptureCheckpoint freezes the store, outbox and replay results at the same
@@ -141,6 +179,12 @@ func (m *StateMachine) CaptureCheckpoint() func(context.Context, io.Writer) erro
 	header := `{"Format":2,"Store":`
 	if len(records) != 0 {
 		header = `{"Format":3,"Store":`
+	}
+	var importing *snapshotImport
+	if m.importing != nil {
+		frozen := *m.importing
+		frozen.Data = frozen.Data[:len(frozen.Data):len(frozen.Data)]
+		importing = &frozen
 	}
 	return func(ctx context.Context, w io.Writer) error {
 		if _, err := io.WriteString(w, header); err != nil {
@@ -173,6 +217,14 @@ func (m *StateMachine) CaptureCheckpoint() func(context.Context, io.Writer) erro
 				return err
 			}
 		}
+		if importing != nil {
+			if _, err := io.WriteString(w, `,"Import":`); err != nil {
+				return err
+			}
+			if err := json.NewEncoder(w).Encode(importing); err != nil {
+				return err
+			}
+		}
 		_, err := io.WriteString(w, "}")
 		return err
 	}
@@ -189,12 +241,17 @@ func (m *StateMachine) Restore(data []byte) error {
 	if err := json.Unmarshal(data, &c); err != nil {
 		return err
 	}
-	switch c.Format {
-	case 1:
-		c.Store = data
-	case 2, 3:
-	default:
-		return fmt.Errorf("node: unsupported checkpoint format %d", c.Format)
+	if len(c.Store) == 0 && (c.Format == 1 || c.Format == 2) {
+		// Store checkpoints are bare; only V1 was supported for a legacy
+		// upgrade into a replication-configured group.
+		if !m.replication.Configured() || c.Format == 1 {
+			c.Store = data
+		}
+	} else if c.Format == 1 {
+		return fmt.Errorf("node: unsupported replication checkpoint format %d", c.Format)
+	}
+	if len(c.Store) == 0 || c.Format < 1 || c.Format > 3 {
+		return fmt.Errorf("node: invalid checkpoint format %d", c.Format)
 	}
 	restored := m.replication
 	if len(c.Replication) != 0 {
@@ -215,12 +272,28 @@ func (m *StateMachine) Restore(data []byte) error {
 		}
 		bytes += recordCost(len(record.Response))
 	}
-	if err := m.s.Restore(c.Store); err != nil {
+	if c.Import != nil {
+		point := &rpb.ResyncPoint{Generation: c.Import.Generation, Position: c.Import.Position}
+		if restored.Config().SourceRegion == "" || uint64(len(c.Import.Data)) > m.snapshotLimit || restored.CheckSnapshotPoint(point) != nil {
+			return fmt.Errorf("node: invalid in-progress replication snapshot")
+		}
+	}
+	var err error
+	if restored.Config().SourceRegion != "" {
+		err = m.s.RestoreReplica(c.Store)
+	} else {
+		err = m.s.Restore(c.Store)
+	}
+	if err != nil {
 		return err
 	}
 	m.idempotency, m.idempotencyBytes = c.Idempotency, bytes
 	m.replication = restored
-	m.outboxPending.Store(int64(restored.Pending()))
+	m.importing = c.Import
+	m.snapshotMu.Lock()
+	clear(m.snapshots)
+	m.snapshotMu.Unlock()
+	m.updateOutboxMetrics()
 	return nil
 }
 

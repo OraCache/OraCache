@@ -8,6 +8,7 @@ import (
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	rpb "github.com/OraCache/oracache/gen/replication/v1"
+	spb "github.com/OraCache/oracache/gen/shardraft/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -24,9 +25,21 @@ const (
 	opReadOutbox
 	opAckOutbox
 	opReplicate
-	_ // reserved
-	_
-	_
+	// IDs 9–12 were used by both the snapshot and TTL implementations
+	// before they were merged. Keep those IDs reserved for replay.
+	legacyOp9
+	legacyOp10
+	legacyOp11
+	legacyOp12
+	opBeginResync
+	opConfirmSnapshot
+	opInstallSnapshot
+	opProbeSnapshot
+	opPutWithExpiration
+	opBatchPutWithExpiration
+	opTouchBatch
+	opExpire
+	// Appended after the existing version-1 operations; do not reuse IDs 9–12.
 	opEnableIdempotency
 	opExpireIdempotency
 )
@@ -52,15 +65,45 @@ func decodeCommand(data []byte) (operation, requestID, []byte, error) {
 	if len(data) < commandHeader || data[0] != 1 {
 		return 0, id, nil, fmt.Errorf("invalid command header")
 	}
+
 	op := operation(data[1])
-	if op != opPut && op != opDelete && op != opBatchPut && op != opAckOutbox && op != opReplicate && !op.maintenance() {
+	payload := data[commandHeader:]
+	switch op {
+	case legacyOp9, legacyOp10, legacyOp11, legacyOp12:
+		var err error
+		op, err = decodeLegacyOperation(op, payload)
+		if err != nil {
+			return 0, id, nil, err
+		}
+	case opPut, opDelete, opBatchPut, opAckOutbox, opReplicate,
+		opBeginResync, opConfirmSnapshot, opInstallSnapshot,
+		opPutWithExpiration, opBatchPutWithExpiration, opTouchBatch, opExpire, opEnableIdempotency, opExpireIdempotency:
+	default:
 		return 0, id, nil, fmt.Errorf("invalid replicated operation %d", op)
 	}
+
 	copy(id[:], data[2:commandHeader])
 	if binary.BigEndian.Uint64(id[:8]) == 0 || binary.BigEndian.Uint64(id[8:]) == 0 {
 		return 0, id, nil, fmt.Errorf("invalid proposal ID")
 	}
-	return op, id, data[commandHeader:], nil
+	return op, id, payload, nil
+}
+
+// Each legacy TTL request has a required positive integer deadline or cutoff.
+// A snapshot request at the same ID has a string region instead of the cutoff
+// or a different protobuf shape. The old probe was never written to Raft.
+func decodeLegacyOperation(op operation, payload []byte) (operation, error) {
+	ttlOp := opPutWithExpiration + (op - legacyOp9)
+	if _, err := decodeRequest(ttlOp, payload); err == nil {
+		return ttlOp, nil
+	}
+	if op != legacyOp12 {
+		snapshotOp := opBeginResync + (op - legacyOp9)
+		if _, err := decodeRequest(snapshotOp, payload); err == nil {
+			return snapshotOp, nil
+		}
+	}
+	return 0, fmt.Errorf("invalid legacy replicated operation %d", op)
 }
 
 func decodeRequest(op operation, data []byte) (proto.Message, error) {
@@ -82,6 +125,20 @@ func decodeRequest(op operation, data []byte) (proto.Message, error) {
 		message = &rpb.AckOutboxRequest{}
 	case opReplicate:
 		message = &rpb.ReplicateRequest{}
+	case opBeginResync:
+		message = &rpb.BeginResyncRequest{}
+	case opConfirmSnapshot:
+		message = &rpb.ConfirmSnapshotRequest{}
+	case opInstallSnapshot, opProbeSnapshot:
+		message = &rpb.InstallSnapshotRequest{}
+	case opPutWithExpiration:
+		message = &spb.PutWithExpirationRequest{}
+	case opBatchPutWithExpiration:
+		message = &spb.BatchPutWithExpirationRequest{}
+	case opTouchBatch:
+		message = &spb.TouchBatchRequest{}
+	case opExpire:
+		message = &spb.ExpireRequest{}
 	default:
 		return nil, fmt.Errorf("unknown operation")
 	}
@@ -114,6 +171,21 @@ func validateRequest(message proto.Message) error {
 				return bad()
 			}
 			prev = v.Rev
+		}
+	case *rpb.BeginResyncRequest:
+		if r.TargetRegion == "" {
+			return bad()
+		}
+	case *rpb.ConfirmSnapshotRequest:
+		if r.TargetRegion == "" || r.Point.GetGeneration() == 0 {
+			return bad()
+		}
+	case *rpb.InstallSnapshotRequest:
+		if r.SourceRegion == "" || r.SourceGroupId == "" || r.TargetRegion == "" {
+			return bad()
+		}
+		if r.Phase != rpb.SnapshotPhase_SNAPSHOT_PHASE_PROBE && (r.TargetGroupId == "" || r.Point.GetGeneration() == 0) {
+			return bad()
 		}
 	case *pb.GetRequest:
 		if r.Key == "" {
@@ -156,6 +228,38 @@ func validateRequest(message proto.Message) error {
 				return status.Error(codes.InvalidArgument, "idempotency_key belongs on the batch request")
 			}
 		}
+	case *spb.PutWithExpirationRequest:
+		if r.ExpiresAtUnixMs <= 0 {
+			return status.Error(codes.InvalidArgument, "expiration deadline must be positive")
+		}
+		return validateRequest(r.Request)
+	case *spb.BatchPutWithExpirationRequest:
+		if r.ExpiresAtUnixMs <= 0 {
+			return status.Error(codes.InvalidArgument, "expiration deadline must be positive")
+		}
+		return validateRequest(r.Request)
+	case *spb.TouchBatchRequest:
+		if r.ExpiresAtUnixMs <= 0 {
+			return status.Error(codes.InvalidArgument, "expiration deadline must be positive")
+		}
+		if len(r.Touches) == 0 || len(r.Touches) > maxBatch {
+			return status.Error(codes.InvalidArgument, "touch batch must contain 1 to 1000 items")
+		}
+		for _, touch := range r.Touches {
+			if touch == nil || touch.Key == "" || touch.ObservedRev == 0 {
+				return status.Error(
+					codes.InvalidArgument,
+					"touch requires a nonempty key and an observed revision",
+				)
+			}
+		}
+	case *spb.ExpireRequest:
+		if r.CutoffUnixMs <= 0 {
+			return status.Error(codes.InvalidArgument, "expiration cutoff must be positive")
+		}
+		if r.Limit == 0 || r.Limit > maxBatch {
+			return status.Error(codes.InvalidArgument, "expiration limit must be between 1 and 1000")
+		}
 	default:
 		return bad()
 	}
@@ -182,7 +286,7 @@ func (n *Instance) execute(message proto.Message) (response proto.Message, err e
 	switch r := message.(type) {
 	case *rpb.ReadOutboxRequest:
 		if sm, ok := n.cache.(ReplicationStateMachine); ok {
-			return sm.ReadOutbox()
+			return sm.ReadOutbox(r)
 		}
 		return nil, status.Error(codes.FailedPrecondition, "replication is not configured")
 	case *rpb.AckOutboxRequest:
@@ -193,6 +297,21 @@ func (n *Instance) execute(message proto.Message) (response proto.Message, err e
 	case *rpb.ReplicateRequest:
 		if sm, ok := n.cache.(ReplicationStateMachine); ok {
 			return sm.Replicate(r)
+		}
+		return nil, status.Error(codes.FailedPrecondition, "replication is not configured")
+	case *rpb.BeginResyncRequest:
+		if sm, ok := n.cache.(ReplicationSnapshotStateMachine); ok {
+			return sm.BeginResync(r)
+		}
+		return nil, status.Error(codes.FailedPrecondition, "replication is not configured")
+	case *rpb.ConfirmSnapshotRequest:
+		if sm, ok := n.cache.(ReplicationSnapshotStateMachine); ok {
+			return sm.ConfirmSnapshot(r)
+		}
+		return nil, status.Error(codes.FailedPrecondition, "replication is not configured")
+	case *rpb.InstallSnapshotRequest:
+		if sm, ok := n.cache.(ReplicationSnapshotStateMachine); ok {
+			return sm.InstallSnapshot(r)
 		}
 		return nil, status.Error(codes.FailedPrecondition, "replication is not configured")
 	case *pb.GetRequest:
@@ -227,6 +346,33 @@ func (n *Instance) execute(message proto.Message) (response proto.Message, err e
 			out.Items = append(out.Items, response)
 		}
 		return out, nil
+	case *spb.PutWithExpirationRequest:
+		sm, ok := n.cache.(TTLStateMachine)
+		if !ok {
+			return nil, status.Error(codes.FailedPrecondition, "state machine does not support TTL commands")
+		}
+		return sm.PutWithExpiration(r)
+
+	case *spb.BatchPutWithExpirationRequest:
+		sm, ok := n.cache.(TTLStateMachine)
+		if !ok {
+			return nil, status.Error(codes.FailedPrecondition, "state machine does not support TTL commands")
+		}
+		return sm.BatchPutWithExpiration(r)
+
+	case *spb.TouchBatchRequest:
+		sm, ok := n.cache.(TTLStateMachine)
+		if !ok {
+			return nil, status.Error(codes.FailedPrecondition, "state machine does not support TTL commands")
+		}
+		return sm.TouchBatch(r)
+
+	case *spb.ExpireRequest:
+		sm, ok := n.cache.(TTLStateMachine)
+		if !ok {
+			return nil, status.Error(codes.FailedPrecondition, "state machine does not support TTL commands")
+		}
+		return sm.Expire(r)
 	default:
 		return nil, fmt.Errorf("unexpected state machine operation")
 	}
