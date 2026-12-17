@@ -9,44 +9,180 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"testing"
 	"time"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 )
 
+const chaosProxyImage = "ghcr.io/shopify/toxiproxy:2.13.0@sha256:5d3dae09bc185dcc5ff6cf43abf6062a4a720aff0c4306a471e773acdcd107aa"
+
+func regionName(index int) string {
+	switch index {
+	case 0:
+		return "region-a"
+	case 1:
+		return "region-b"
+	case 2:
+		return "region-c"
+	default:
+		return fmt.Sprintf("region-%d", index+1)
+	}
+}
+
+type regionalOptions struct {
+	regions  int
+	outbox   int
+	netem    bool
+	postgres bool
+}
+
+func regionalNodes(index int) []string {
+	region := regionName(index)
+	return []string{region + "-1", region + "-2", region + "-3"}
+}
+
+func regionalFixtureConfig(opts regionalOptions, configPath string) chaosFixture {
+	if opts.outbox == 0 {
+		opts.outbox = 10000
+	}
+	services := map[string]fixtureFields{}
+	f := chaosFixture{
+		compose: fixtureFields{"services": services,
+			"networks": fixtureFields{"control": fixtureFields{}, "sender": fixtureFields{}, "receiver": fixtureFields{}},
+			"volumes":  fixtureFields{"cp-state": fixtureFields{}},
+		},
+	}
+	var regions, nodes, partitions []fixtureFields
+	add := func(name string, service fixtureFields) {
+		services[name] = service
+		f.services = append(f.services, name)
+	}
+	app := func(command []string, nets any, ports ...string) fixtureFields {
+		v := fixtureFields{"image": "${ORACACHE_CP_IMAGE}", "pull_policy": "never", "command": command, "networks": nets}
+		if len(ports) > 0 {
+			v["ports"] = ports
+		}
+		return v
+	}
+	cp := app([]string{"/cp-api", "--config=/fixture.json", "--listen=0.0.0.0:28081", "--metrics-listen=0.0.0.0:9464", "--membership-state=/state/membership.json"}, []string{"control", "receiver"})
+	cp["volumes"] = []string{configPath + ":/fixture.json:ro", "cp-state:/state"}
+	add("cp-api", cp)
+	for i := range opts.regions {
+		region := regionName(i)
+		role := "slave"
+		if i == 0 {
+			role = "master"
+		}
+		group := region + "/shard-0/replication-1"
+		regions = append(regions, fixtureFields{"id": region, "role": role})
+		ids := regionalNodes(i)
+		partitions = append(partitions, fixtureFields{"partition_id": 0, "region": region, "group_id": group, "leader_node_id": ids[0], "replica_node_ids": ids})
+		gw := app([]string{"/api-gateway", "--region=" + region, "--node-id=gw-" + region, "--cp-addr=cp-api:28081", "--listen=0.0.0.0:28080", "--status-listen=0.0.0.0:9466", "--poll-interval=1s"},
+			[]string{"control", "receiver"}, "127.0.0.1:0:28080", "127.0.0.1:0:9466")
+		gw["depends_on"] = []string{"cp-api"}
+		add("gw-"+region, gw)
+		for j, id := range ids {
+			nodes = append(nodes, fixtureFields{"id": id, "region": region, "address": id + ":28091", "raft_address": "http://" + id + ":28191/raft"})
+			args := []string{"/storage-node", "--cp-addr=cp-api:28081", "--heartbeat-interval=1s", "--grpc-listen=0.0.0.0:28091",
+				"--raft-listen=0.0.0.0:28191", "--region=" + region, "--group-id=" + group, "--node-id=" + id, fmt.Sprintf("--peer-id=%d", j+1), "--ttl=15m"}
+			for k, peer := range ids {
+				args = append(args, fmt.Sprintf("--peer=%d,%s,%s:28091,http://%s:28191/raft", k+1, peer, peer, peer))
+			}
+			var nets any = fixtureFields{"receiver": fixtureFields{"aliases": []string{"real-" + id}}}
+			if i == 0 {
+				nets = []string{"control", "sender"}
+				args = append(args, fmt.Sprintf("--replication-outbox-limit=%d", opts.outbox))
+				for k := 1; k < opts.regions; k++ {
+					args = append(args, "--replication-target-region="+regionName(k))
+				}
+			} else {
+				args = append(args, "--replication-source-region=region-a", "--replication-source-group=region-a/shard-0/replication-1")
+				add("proxy-"+id, fixtureFields{"image": chaosProxyImage, "ports": []string{"127.0.0.1:0:8474"},
+					"networks": fixtureFields{"receiver": fixtureFields{}, "sender": fixtureFields{"aliases": []string{id}}}})
+			}
+			port := []string{"127.0.0.1:0:28091"}
+			if i == 0 {
+				port = []string{"127.0.0.1:0:28191"}
+			}
+			v := app(args, nets, port...)
+			v["depends_on"] = []string{"cp-api"}
+			add(id, v)
+		}
+	}
+	if opts.netem {
+		addNetemHelpers(&f)
+	}
+	if opts.postgres {
+		// The reference subscriber uses psql via exec. PostgreSQL needs no network.
+		add("postgres", fixtureFields{
+			"image": chaosToolboxImage, "network_mode": "none",
+			"tmpfs":       []string{"/var/lib/postgresql/data:size=128m"},
+			"environment": map[string]string{"POSTGRES_USER": "chaos", "POSTGRES_DB": "chaos", "POSTGRES_PASSWORD": "chaos"},
+			"healthcheck": fixtureFields{
+				"test":     []string{"CMD", "pg_isready", "-U", "chaos", "-d", "chaos", "-h", "127.0.0.1"},
+				"interval": "1s", "timeout": "2s", "retries": 45,
+			},
+		})
+	}
+	f.config = fixtureFields{"revision": 1, "partition_count": 1, "regions": regions, "nodes": nodes, "partitions": partitions}
+	return f
+}
+
+type replicationProxy struct {
+	url      string
+	upstream string
+}
+
 type regionalStack struct {
 	*chaosStack
 	a, b    pb.CacheGatewayClient
+	regions []pb.CacheGatewayClient
 	routes  string
 	metrics map[string]string
-	proxies []string
+	proxies [][]replicationProxy
 }
 
-func newRegionalStack(t *testing.T, r *chaosReport, extra ...string) *regionalStack {
+func newRegionalStack(t *testing.T, r *chaosReport, opts regionalOptions) *regionalStack {
 	t.Helper()
-	services := []string{"cp-api", "api-gateway", "api-gateway-b", "a-1", "a-2", "a-3", "b-1", "b-2", "b-3", "proxy-1", "proxy-2", "proxy-3"}
-	base := newChaosStack(t, r, []string{"../../compose.replication.yaml", "compose.regional-chaos.yaml"}, append(services, extra...)...)
-	s := &regionalStack{chaosStack: base, metrics: make(map[string]string)}
-	for i := 1; i <= 3; i++ {
-		name := fmt.Sprintf("a-%d", i)
-		s.metrics[name] = s.endpoint(name, "28191/tcp", "http") + "/metrics"
-		endpoint := s.endpoint(fmt.Sprintf("proxy-%d", i), "8474/tcp", "http")
-		waitGeo(t, s.ctx, "proxy ready", func(ctx context.Context) error {
-			return s.proxyAPI(ctx, endpoint+"/proxies", http.MethodGet, nil, nil)
-		})
-		upstream := fmt.Sprintf("receiver-%d:28091", i)
-		proxy := map[string]any{"name": "replication", "listen": "0.0.0.0:28091", "upstream": upstream, "enabled": true}
-		if err := s.proxyAPI(s.ctx, endpoint+"/proxies", http.MethodPost, proxy, nil); err != nil {
-			t.Fatal(err)
-		}
-		s.proxies = append(s.proxies, endpoint+"/proxies/replication")
+	r.measure("regions", opts.regions)
+	dir := t.TempDir()
+	f := regionalFixtureConfig(opts, filepath.Join(dir, "cp.json"))
+	base := startChaosFixture(t, r, dir, f)
+	s := &regionalStack{
+		chaosStack: base,
+		regions:    make([]pb.CacheGatewayClient, opts.regions),
+		routes:     base.endpoint("gw-region-a", "9466/tcp", "http") + "/routes",
+		metrics:    make(map[string]string),
+		proxies:    make([][]replicationProxy, opts.regions),
 	}
-	s.checkLinks(true, "", 0)
-	s.routes = s.endpoint("api-gateway", "9466/tcp", "http") + "/routes"
-	s.a = s.gateway("api-gateway", "region-a")
-	s.b = s.gateway("api-gateway-b", "region-b")
-	s.waitPending(0)
+	for _, node := range regionalNodes(0) {
+		s.metrics[node] = s.endpoint(node, "28191/tcp", "http") + "/metrics"
+	}
+	for i := 1; i < opts.regions; i++ {
+		for _, node := range regionalNodes(i) {
+			url := s.endpoint("proxy-"+node, "8474/tcp", "http") + "/proxies"
+			waitGeo(t, s.ctx, "proxy "+node, func(ctx context.Context) error {
+				return s.proxyAPI(ctx, url, http.MethodGet, nil, nil)
+			})
+			upstream := "real-" + node + ":28091"
+			req := fixtureFields{"name": "replication", "listen": "0.0.0.0:28091", "upstream": upstream, "enabled": true}
+			if err := s.proxyAPI(s.ctx, url, http.MethodPost, req, nil); err != nil {
+				t.Fatalf("enable route to %s: %v", node, err)
+			}
+			s.proxies[i] = append(s.proxies[i], replicationProxy{url: url + "/replication", upstream: upstream})
+		}
+		s.checkLinks(i, true, "", 0)
+	}
+	for i := range s.regions {
+		region := regionName(i)
+		s.regions[i] = s.gateway("gw-"+region, region)
+	}
+	s.a, s.b = s.regions[0], s.regions[1]
+	for i := 1; i < opts.regions; i++ {
+		s.pendingIs(i, 0)
+	}
 	r.phase("ready")
 	return s
 }
@@ -91,7 +227,7 @@ func (s *regionalStack) waitPending(want int) {
 	})
 }
 
-func (s *regionalStack) proxyAPI(ctx context.Context, url, method string, in, out any) error {
+func (s *chaosStack) proxyAPI(ctx context.Context, url, method string, in, out any) error {
 	var body bytes.Buffer
 	if in != nil {
 		if err := json.NewEncoder(&body).Encode(in); err != nil {
@@ -119,9 +255,9 @@ func (s *regionalStack) proxyAPI(ctx context.Context, url, method string, in, ou
 
 // All three CP-discovered destination addresses must have the intended
 // fault. Verify by reading the proxy state back, not just HTTP success.
-func (s *regionalStack) checkLinks(enabled bool, stream string, latency time.Duration) {
+func (s *regionalStack) checkLinks(region int, enabled bool, stream string, latency time.Duration) {
 	s.t.Helper()
-	for i, url := range s.proxies {
+	for _, proxy := range s.proxies[region] {
 		var p struct {
 			Upstream, Listen string
 			Enabled          bool
@@ -131,48 +267,53 @@ func (s *regionalStack) checkLinks(enabled bool, stream string, latency time.Dur
 				Attributes         struct{ Latency int64 }
 			}
 		}
-		if err := s.proxyAPI(s.ctx, url, http.MethodGet, nil, &p); err != nil {
+		if err := s.proxyAPI(s.ctx, proxy.url, http.MethodGet, nil, &p); err != nil {
 			s.t.Fatal(err)
 		}
-		if p.Enabled != enabled || p.Upstream != fmt.Sprintf("receiver-%d:28091", i+1) || (p.Listen != "0.0.0.0:28091" && p.Listen != "[::]:28091") {
-			s.t.Fatalf("unexpected replication proxy %d: %+v", i+1, p)
+		if p.Enabled != enabled || p.Upstream != proxy.upstream || (p.Listen != "0.0.0.0:28091" && p.Listen != "[::]:28091") {
+			s.t.Fatalf("unexpected replication proxy %s: %+v", proxy.upstream, p)
 		}
 		if stream == "" && len(p.Toxics) == 0 {
 			continue
 		}
 		if stream == "" || len(p.Toxics) != 1 || p.Toxics[0].Stream != stream || p.Toxics[0].Type != "latency" ||
 			p.Toxics[0].Toxicity != 1 || p.Toxics[0].Attributes.Latency != latency.Milliseconds() {
-			s.t.Fatalf("proxy %d: unexpected toxics %+v", i+1, p.Toxics)
+			s.t.Fatalf("proxy %s: unexpected toxics %+v", proxy.upstream, p.Toxics)
 		}
 	}
 }
 
 func (s *regionalStack) setLink(enabled bool) {
 	s.t.Helper()
-	for _, url := range s.proxies {
-		if err := s.proxyAPI(s.ctx, url, http.MethodPost, map[string]bool{"enabled": enabled}, nil); err != nil {
+	s.setLinkWithLatency(enabled, "", 0)
+}
+
+func (s *regionalStack) setLinkWithLatency(enabled bool, stream string, latency time.Duration) {
+	s.t.Helper()
+	for _, proxy := range s.proxies[1] {
+		if err := s.proxyAPI(s.ctx, proxy.url, http.MethodPost, map[string]bool{"enabled": enabled}, nil); err != nil {
 			s.t.Fatal(err)
 		}
 	}
-	s.checkLinks(enabled, "", 0)
+	s.checkLinks(1, enabled, stream, latency)
 	s.r.phase(fmt.Sprintf("all three replication routes enabled=%t", enabled))
 }
 
 func (s *regionalStack) delay(stream string, d time.Duration) {
 	s.t.Helper()
-	for _, url := range s.proxies {
+	for _, proxy := range s.proxies[1] {
 		if d == 0 {
-			if err := s.proxyAPI(s.ctx, url+"/toxics/lag", http.MethodDelete, nil, nil); err != nil {
+			if err := s.proxyAPI(s.ctx, proxy.url+"/toxics/lag", http.MethodDelete, nil, nil); err != nil {
 				s.t.Fatal(err)
 			}
 			continue
 		}
 		toxic := map[string]any{"name": "lag", "type": "latency", "stream": stream, "attributes": map[string]int64{"latency": d.Milliseconds()}}
-		if err := s.proxyAPI(s.ctx, url+"/toxics", http.MethodPost, toxic, nil); err != nil {
+		if err := s.proxyAPI(s.ctx, proxy.url+"/toxics", http.MethodPost, toxic, nil); err != nil {
 			s.t.Fatal(err)
 		}
 	}
-	s.checkLinks(true, stream, d)
+	s.checkLinks(1, true, stream, d)
 	if d == 0 {
 		s.r.phase("latency removed on all replication routes")
 		return

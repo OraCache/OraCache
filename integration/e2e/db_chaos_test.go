@@ -43,7 +43,7 @@ func TestChaosDBNotificationDelay(t *testing.T) {
 
 func runDBNotification(t *testing.T, slug string, delayed bool) {
 	r := newChaosReport(t, slug)
-	s := newRegionalStack(t, r, "postgres")
+	s := newRegionalStack(t, r, regionalOptions{regions: 2, postgres: true})
 	pg, err := s.stack.ServiceContainer(s.ctx, "postgres")
 	if err != nil {
 		t.Fatal(err)
@@ -347,7 +347,7 @@ func (db profileSource) read(ctx context.Context, t *testing.T, site profileRegi
 // subscriber invalidates by key, never writes event payloads into the cache.
 func TestChaosDBNotificationDuplicateReorder(t *testing.T) {
 	r := newChaosReport(t, "db-notification-duplicate-reorder")
-	s := newRegionalStack(t, r, "postgres")
+	s := newRegionalStack(t, r, regionalOptions{regions: 2, postgres: true})
 	db := profileSource{container: s.serviceID("postgres"), prefix: uuid.NewString()}
 	db.sql(s.ctx, t, profilesDDL)
 	db.sql(s.ctx, t, "ALTER TABLE changes DROP CONSTRAINT changes_pkey; ALTER TABLE changes ADD COLUMN id bigserial PRIMARY KEY;")

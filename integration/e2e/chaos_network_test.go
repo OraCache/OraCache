@@ -20,10 +20,10 @@ import (
 
 const chaosNetshootImage = "ghcr.io/nicolaka/netshoot:v0.16@sha256:147f2c4cb0aa7a741151bce2bfef71d9e1a04631636e24665ee2a5ed799feb47"
 
-func addNetemHelpers(f *regionalFixture) {
+func addNetemHelpers(f *chaosFixture) {
 	services := f.compose["services"].(map[string]fixtureFields)
-	for i := 1; i <= 3; i++ {
-		proxy := fmt.Sprintf("proxy-region-b-%d", i)
+	for _, node := range regionalNodes(1) {
+		proxy := "proxy-" + node
 		sidecar := "netem-" + proxy
 		services[sidecar] = fixtureFields{"image": chaosNetshootImage, "network_mode": "service:" + proxy,
 			"depends_on": []string{proxy}, "entrypoint": []string{"sleep", "3600"}, "user": "0", "read_only": true,
@@ -40,7 +40,7 @@ func (s *chaosStack) execFixture(ctx context.Context, service string, args ...st
 	return string(out), err
 }
 
-func (s *multiRegionChaos) writeNetworkPayloads(j *chaosJournal, label string) {
+func (s *regionalStack) writeNetworkPayloads(j *chaosJournal, label string) {
 	s.t.Helper()
 	for i := range 3 {
 		key := uuid.NewString()
@@ -56,37 +56,37 @@ func (s *multiRegionChaos) writeNetworkPayloads(j *chaosJournal, label string) {
 }
 
 func TestChaosReplicationBandwidth(t *testing.T) {
-	s := newMultiRegionChaos(t, "replication-bandwidth", 100)
+	s := newRegionalStack(t, newChaosReport(t, "replication-bandwidth"), regionalOptions{regions: chaosRegionCount(t, 2), outbox: 100})
 	j := s.baseline()
 	const name = "slow-link"
 	const rate = 1 // KB/s; a 10 KiB mutation cannot fit the sender's 1s attempt.
-	for _, url := range s.links[1] {
+	for _, proxy := range s.proxies[1] {
 		request := fixtureFields{"name": name, "type": "bandwidth", "stream": "upstream", "toxicity": 1, "attributes": map[string]int{"rate": rate}}
-		if err := s.proxyAPI(s.ctx, url+"/toxics", http.MethodPost, request, nil); err != nil {
+		if err := s.proxyAPI(s.ctx, proxy.url+"/toxics", http.MethodPost, request, nil); err != nil {
 			t.Fatal(err)
 		}
 		var got struct {
 			Type, Stream string
 			Attributes   struct{ Rate int }
 		}
-		if err := s.proxyAPI(s.ctx, url+"/toxics/"+name, http.MethodGet, nil, &got); err != nil || got.Type != "bandwidth" || got.Stream != "upstream" || got.Attributes.Rate != rate {
+		if err := s.proxyAPI(s.ctx, proxy.url+"/toxics/"+name, http.MethodGet, nil, &got); err != nil || got.Type != "bandwidth" || got.Stream != "upstream" || got.Attributes.Rate != rate {
 			t.Fatalf("bandwidth injection not confirmed: %+v %v", got, err)
 		}
 	}
 	s.r.measure("bandwidth_kilobytes_per_second", rate)
 	s.r.phase("bandwidth constrained on isolated B replication proxies")
 	s.writeNetworkPayloads(j, "bandwidth_limited")
-	for i := 2; i < s.count; i++ {
+	for i := 2; i < len(s.regions); i++ {
 		s.expectJournal(j, i, "during_bandwidth_limit")
 	}
 	s.pendingIs(1, 3)
 	start := time.Now()
-	for _, url := range s.links[1] {
-		if err := s.proxyAPI(s.ctx, url+"/toxics/"+name, http.MethodDelete, nil, nil); err != nil {
+	for _, proxy := range s.proxies[1] {
+		if err := s.proxyAPI(s.ctx, proxy.url+"/toxics/"+name, http.MethodDelete, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for i := range s.count {
+	for i := range s.regions {
 		s.expectJournal(j, i, "bandwidth_recovered")
 	}
 	s.r.measure("recovery_ms", time.Since(start).Milliseconds())
@@ -94,11 +94,11 @@ func TestChaosReplicationBandwidth(t *testing.T) {
 
 type netemPeer struct{ sidecar, iface string }
 
-func (s *multiRegionChaos) netemPeers() []netemPeer {
+func (s *regionalStack) netemPeers() []netemPeer {
 	s.t.Helper()
 	var peers []netemPeer
-	for i := 1; i <= 3; i++ {
-		proxy := fmt.Sprintf("proxy-region-b-%d", i)
+	for _, node := range regionalNodes(1) {
+		proxy := "proxy-" + node
 		container, err := s.docker.ContainerInspect(s.ctx, s.serviceID(proxy))
 		if err != nil || container.NetworkSettings == nil {
 			s.t.Fatalf("inspect dedicated replication proxy: %v", err)
@@ -138,7 +138,7 @@ func (s *multiRegionChaos) netemPeers() []netemPeer {
 }
 
 func TestChaosReplicationPacketLoss(t *testing.T) {
-	s := startMultiRegionChaos(t, "replication-packet-loss", 100, true)
+	s := newRegionalStack(t, newChaosReport(t, "replication-packet-loss"), regionalOptions{regions: chaosRegionCount(t, 2), outbox: 100, netem: true})
 	j := s.baseline()
 	peers := s.netemPeers()
 	for _, p := range peers {
@@ -148,7 +148,7 @@ func TestChaosReplicationPacketLoss(t *testing.T) {
 	}
 	s.r.phase("netem drops egress packets only on B's three proxy-to-sender interfaces")
 	s.writeNetworkPayloads(j, "packet_loss")
-	for i := 2; i < s.count; i++ {
+	for i := 2; i < len(s.regions); i++ {
 		s.expectJournal(j, i, "during_packet_loss")
 	}
 	s.pendingIs(1, 3)
@@ -174,7 +174,7 @@ func TestChaosReplicationPacketLoss(t *testing.T) {
 			t.Fatalf("remove qdisc from fixture namespace: %v (%s)", err, out)
 		}
 	}
-	for i := range s.count {
+	for i := range s.regions {
 		s.expectJournal(j, i, "packet_loss_recovered")
 	}
 	s.r.measure("recovery_ms", time.Since(start).Milliseconds())

@@ -27,6 +27,35 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
+type fixtureFields map[string]any
+
+type chaosFixture struct {
+	compose  fixtureFields
+	config   fixtureFields
+	services []string
+}
+
+const chaosToolboxImage = "postgres:16-alpine@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139"
+
+func startChaosFixture(t *testing.T, r *chaosReport, dir string, f chaosFixture) *chaosStack {
+	t.Helper()
+	writeFixture(t, filepath.Join(dir, "cp.json"), f.config, 0644) // Readable by the CP's container UID.
+	manifest := filepath.Join(dir, "compose.json")
+	writeFixture(t, manifest, f.compose, 0600)
+	return newChaosStack(t, r, manifest, f.services...)
+}
+
+func writeFixture(t *testing.T, path string, body any, mode os.FileMode) {
+	t.Helper()
+	data, err := json.MarshalIndent(body, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, data, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // One process per scenario: Testcontainers' reaper is process-scoped.
 type chaosStack struct {
 	t      *testing.T
@@ -37,7 +66,7 @@ type chaosStack struct {
 	http   *http.Client
 }
 
-func newChaosStack(t *testing.T, r *chaosReport, manifests []string, services ...string) *chaosStack {
+func newChaosStack(t *testing.T, r *chaosReport, manifest string, services ...string) *chaosStack {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 	t.Cleanup(cancel)
@@ -61,16 +90,10 @@ func newChaosStack(t *testing.T, r *chaosReport, manifests []string, services ..
 		t.Fatalf("prebuilt ORACACHE_CP_IMAGE: %v", err)
 	}
 	r.measure("image_id", img.ID)
-	for i, path := range manifests {
-		manifests[i], err = filepath.Abs(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
 	project := "oracache-chaos-" + uuid.NewString()
 	r.measure("compose_project", project)
 	stack, err := compose.NewDockerComposeWith(
-		compose.WithStackFiles(manifests...),
+		compose.WithStackFiles(manifest),
 		compose.StackIdentifier(project),
 	)
 	if err != nil {
@@ -104,10 +127,7 @@ func newChaosStack(t *testing.T, r *chaosReport, manifests []string, services ..
 			}
 		}
 	})
-	if err := stack.WithEnv(map[string]string{
-		"ORACACHE_CP_IMAGE": image, "ORACACHE_REPLICATION_PORT": "0",
-		"ORACACHE_CP_PORT": "0", "ORACACHE_CP_STATUS_PORT": "0", "ORACACHE_GATEWAY_CP_ADDR": "cp-api:28081",
-	}).Up(ctx, compose.Wait(true), compose.RunServices(services...)); err != nil {
+	if err := stack.WithEnv(map[string]string{"ORACACHE_CP_IMAGE": image}).Up(ctx, compose.Wait(true), compose.RunServices(services...)); err != nil {
 		t.Fatalf("compose up: %v", err)
 	}
 

@@ -29,6 +29,7 @@ jobs:
       max-parallel: 2
       matrix:
         pair: ${{ fromJSON(inputs.mode == 'pilot' && '[1,2,3,4,5,6,7,8,9,10]' || '[0]') }}
+        regions: ${{ fromJSON(github.event_name == 'pull_request' && '[3,4]' || format('[{0}]', inputs.regions || 3)) }}
     env:
       ORACACHE_CP_IMAGE: oracache-cp:ci
       ORACACHE_GATEWAY_IMAGE: oracache-gateway:ci
@@ -79,8 +80,8 @@ jobs:
       - name: Run independent chaos scenarios
         if: ${{ !cancelled() && matrix.pair == 0 }}
         env:
-          CHAOS_SUITE: ${{ github.event_name == 'pull_request' && 'pr' || 'full' }}
-          ORACACHE_CHAOS_REGIONS: ${{ inputs.regions || 3 }}
+          CHAOS_SUITE: full
+          ORACACHE_CHAOS_REGIONS: ${{ matrix.regions }}
         run: make test-chaos
       - name: Measure one independent pair
         if: matrix.pair != 0
@@ -89,7 +90,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: chaos-${{ github.run_attempt }}-${{ matrix.pair }}
+          name: chaos-${{ github.run_attempt }}-${{ matrix.pair }}-regions-${{ matrix.regions }}
           path: .reports/
           include-hidden-files: true
           if-no-files-found: error

@@ -3,13 +3,10 @@
 package e2e
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -26,91 +23,6 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 )
-
-const localChaosGroup = "region-a/shard-0/poc-1"
-const chaosToolboxImage = "postgres:16-alpine@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139"
-
-type lifecycleOptions struct {
-	raftNetwork bool
-	learner     bool
-	disk        bool
-	storeLimit  int
-}
-
-func newLifecycleChaos(t *testing.T, slug string, opts lifecycleOptions) *localChaos {
-	t.Helper()
-	r := newChaosReport(t, slug)
-	dir := t.TempDir()
-	configPath := filepath.Join(dir, "cp.json")
-	config, err := os.ReadFile("../../configs/cp-raft-compose.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	configAddrPrefix := "node-"
-	if opts.raftNetwork {
-		configAddrPrefix = "raft-node-"
-		config = bytes.ReplaceAll(config, []byte("http://node-"), []byte("http://raft-node-"))
-	}
-	if err := os.WriteFile(configPath, config, 0644); err != nil {
-		t.Fatal(err)
-	}
-	cpArgs := []string{"/cp-api", "--config=/fixture.json", "--listen=0.0.0.0:28081", "--metrics-listen=0.0.0.0:9464", "--membership-state=/state/membership.json"}
-	services := map[string]fixtureFields{
-		"cp-api": {"command": cpArgs, "volumes": []string{configPath + ":/fixture.json:ro", "cp-state:/state"},
-			"ports": []string{"127.0.0.1:0:28081", "127.0.0.1:0:9464"}},
-		"api-backup": {"image": "${ORACACHE_CP_IMAGE}", "pull_policy": "never", "depends_on": []string{"cp-api"},
-			"command": []string{"/api-gateway", "--region=region-a", "--node-id=gw-backup", "--cp-addr=cp-api:28081", "--listen=0.0.0.0:28080",
-				"--status-listen=0.0.0.0:9466", "--poll-interval=1s"}, "ports": []string{"127.0.0.1:0:28080", "127.0.0.1:0:9466"}},
-	}
-	svcNames := []string{"cp-api", "api-gateway", "api-backup"}
-	volume := fixtureFields{}
-	if opts.disk {
-		volume = fixtureFields{"driver": "local", "driver_opts": map[string]string{"type": "tmpfs", "device": "tmpfs", "o": "size=4m,uid=65532,gid=65532,mode=0700"}}
-		services["disk-fixture"] = fixtureFields{"image": chaosToolboxImage, "network_mode": "none", "user": "65532:65532",
-			"entrypoint": []string{"sleep", "3600"}, "volumes": []string{"cp-state:/state"}}
-		svcNames = append(svcNames, "disk-fixture")
-	}
-	doc := fixtureFields{"services": services, "volumes": fixtureFields{"cp-state": volume}}
-	if opts.raftNetwork {
-		doc["networks"] = fixtureFields{"raft": fixtureFields{}}
-	}
-	size := 3
-	if opts.learner {
-		size++
-	}
-	for i := 1; i <= size; i++ {
-		name := fmt.Sprintf("node-%d", i)
-		args := []string{"/storage-node", "--cp-addr=cp-api:28081", "--heartbeat-interval=1s", "--grpc-listen=0.0.0.0:28091",
-			"--raft-listen=0.0.0.0:28191", "--ttl=15m", "--node-id=" + name, fmt.Sprintf("--peer-id=%d", i)}
-		for j := 1; j <= 3; j++ {
-			args = append(args, fmt.Sprintf("--peer=%d,node-%d,node-%d:28091,http://%s%d:28191/raft", j, j, j, configAddrPrefix, j))
-		}
-		if opts.storeLimit > 0 {
-			args = append(args, fmt.Sprintf("--max-bytes=%d", opts.storeLimit))
-		}
-		if i == 4 {
-			args = append(args, "--join", fmt.Sprintf("--peer=4,node-4,node-4:28091,http://%s4:28191/raft", configAddrPrefix))
-		}
-		service := fixtureFields{"image": "${ORACACHE_CP_IMAGE}", "pull_policy": "never", "depends_on": []string{"cp-api"},
-			"entrypoint": args, "command": []string{}, "ports": []string{"127.0.0.1:0:28091", "127.0.0.1:0:28191"}}
-		if opts.raftNetwork {
-			service["networks"] = fixtureFields{"default": fixtureFields{}, "raft": fixtureFields{"aliases": []string{configAddrPrefix + strconv.Itoa(i)}}}
-		}
-		if opts.storeLimit > 0 {
-			service["mem_limit"] = "192m"
-			service["memswap_limit"] = "192m"
-		}
-		services[name] = service
-		svcNames = append(svcNames, name)
-	}
-	manifest := filepath.Join(dir, "lifecycle.json")
-	writeFixture(t, manifest, doc)
-	s := startLocalChaos(t, r, 1, []string{"../../compose.cp.yaml", manifest}, svcNames)
-	if opts.learner {
-		s.extraVoter = "node-4"
-	}
-	return s
-}
 
 func (s *chaosStack) grpcConn(service string, port nat.Port) *grpc.ClientConn {
 	s.t.Helper()
@@ -136,7 +48,7 @@ func (s *chaosStack) startService(service string) {
 }
 
 func TestChaosGatewayRestart(t *testing.T) {
-	s := newLifecycleChaos(t, "gateway-restart", lifecycleOptions{})
+	s := startLocalChaos(t, "gateway-restart", 1, localOptions{backup: true})
 	backup := s.gateway("api-backup", "region-a")
 	s.stopNodes(true, "api-gateway")
 	start := time.Now()
@@ -167,13 +79,12 @@ type replicaProgress struct {
 
 func (s *localChaos) progress(ctx context.Context, url string) (replicaProgress, error) {
 	var v replicaProgress
-	r := &regionalStack{chaosStack: s.chaosStack}
-	err := r.proxyAPI(ctx, url+"/status", http.MethodGet, nil, &v)
+	err := s.proxyAPI(ctx, url+"/status", http.MethodGet, nil, &v)
 	return v, err
 }
 
 func TestChaosRaftLeaderNetworkIsolation(t *testing.T) {
-	s := newLifecycleChaos(t, "raft-leader-network-isolation", lifecycleOptions{raftNetwork: true})
+	s := startLocalChaos(t, "raft-leader-network-isolation", 1, localOptions{raftNetwork: true})
 	old := s.before.Write[0].NodeID
 	id := s.serviceID(old)
 	oldAPI := pb.NewCacheGatewayClient(s.grpcConn(old, "28091/tcp"))
@@ -387,7 +298,7 @@ func runMembershipAndCP(t *testing.T, disk bool) {
 	if disk {
 		slug = "cp-disk-exhaustion"
 	}
-	s := newLifecycleChaos(t, slug, lifecycleOptions{learner: true, disk: disk})
+	s := startLocalChaos(t, slug, 1, localOptions{learner: true, disk: disk})
 	client := cp.NewControlPlaneAPIClient(s.grpcConn("cp-api", "28081/tcp"))
 	original := s.cpMembership(client, func(m *cp.GroupMembership) bool { return len(m.GetMembers()) == 3 })
 	lost := s.followers()[0]

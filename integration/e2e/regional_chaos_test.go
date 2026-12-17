@@ -92,7 +92,7 @@ func (s *regionalStack) createBacklog(j *chaosJournal, count int) {
 func runRegionOutage(t *testing.T, slug string, kill, lag bool) {
 	t.Helper()
 	r := newChaosReport(t, slug)
-	s := newRegionalStack(t, r)
+	s := newRegionalStack(t, r, regionalOptions{regions: 2})
 	j := s.seed()
 	if lag {
 		s.createBacklog(j, 4)
@@ -102,7 +102,7 @@ func runRegionOutage(t *testing.T, slug string, kill, lag bool) {
 		s.writeBatch(j, "in_flight", 4)
 	}
 	started := time.Now()
-	resume := s.stopNodes(kill, "api-gateway", "a-1", "a-2", "a-3")
+	resume := s.stopNodes(kill, append([]string{"gw-region-a"}, regionalNodes(0)...)...)
 	confirmedAt := time.Now()
 	r.measure("fault_confirmed", true)
 	r.measure("injection_ms", confirmedAt.Sub(started).Milliseconds())

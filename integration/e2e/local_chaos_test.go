@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -33,19 +34,16 @@ type localChaos struct {
 
 func newLocalChaos(t *testing.T, slug string, partitions int) *localChaos {
 	t.Helper()
-	files := []string{"../../compose.cp.yaml"}
-	services := []string{"cp-api", "api-gateway", "node-1", "node-2", "node-3"}
-	if partitions == 2 {
-		files = append(files, "compose.partitions.yaml")
-		services = append(services, localVoters[1]...)
-	}
-	return startLocalChaos(t, newChaosReport(t, slug), partitions, files, services)
+	return startLocalChaos(t, slug, partitions, localOptions{})
 }
 
-func startLocalChaos(t *testing.T, r *chaosReport, partitions int, files, services []string) *localChaos {
+func startLocalChaos(t *testing.T, slug string, partitions int, opts localOptions) *localChaos {
 	t.Helper()
+	r := newChaosReport(t, slug)
+	dir := t.TempDir()
+	f := localFixture(partitions, opts, filepath.Join(dir, "cp.json"))
 	s := &localChaos{
-		chaosStack: newChaosStack(t, r, files, services...),
+		chaosStack: startChaosFixture(t, r, dir, f),
 		logs:       make([]chaosJournal, partitions),
 	}
 	s.statusURL = s.endpoint("api-gateway", "9466/tcp", "http")
@@ -66,6 +64,9 @@ func startLocalChaos(t *testing.T, r *chaosReport, partitions int, files, servic
 	})
 	r.measure("initial_routes", s.before)
 	r.phase("ready")
+	if opts.learner {
+		s.extraVoter = "node-4"
+	}
 	for p := range s.logs {
 		call, cancel := context.WithTimeout(s.ctx, 5*time.Second)
 		ack, err := s.write(call, p, "seed")

@@ -15,7 +15,7 @@ import (
 
 func TestChaosStorageMemoryBudget(t *testing.T) {
 	const budget = 32 << 10
-	s := newLifecycleChaos(t, "storage-memory-budget", lifecycleOptions{storeLimit: budget})
+	s := startLocalChaos(t, "storage-memory-budget", 1, localOptions{storeLimit: budget})
 	leader := s.before.Write[0].NodeID
 	address := s.endpoint(leader, "28191/tcp", "http")
 	key := func(label string) string { return "lru/" + label }
@@ -78,7 +78,7 @@ func TestChaosStorageMemoryBudget(t *testing.T) {
 }
 
 func TestChaosStorageContainerOOM(t *testing.T) {
-	s := newLifecycleChaos(t, "storage-container-oom", lifecycleOptions{})
+	s := newLocalChaos(t, "storage-container-oom", 1)
 	victim := s.followers()[0]
 	id := s.serviceID(victim)
 	const limit = 6 << 20 // Minimum supported container memory limit; no swap for this fixture.

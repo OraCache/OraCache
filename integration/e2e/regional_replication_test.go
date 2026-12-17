@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -30,7 +31,7 @@ func TestChaosReplicationDisconnect(t *testing.T) {
 		count = n
 	}
 	r.measure("queued_keys", count)
-	s := newRegionalStack(t, r)
+	s := newRegionalStack(t, r, regionalOptions{regions: 2})
 	j := s.seed()
 	s.createBacklog(j, count)
 	s.setLink(true)
@@ -43,7 +44,7 @@ func TestChaosReplicationDisconnect(t *testing.T) {
 
 func TestChaosReplicationUpstream(t *testing.T) {
 	r := newChaosReport(t, "replication-upstream")
-	s := newRegionalStack(t, r)
+	s := newRegionalStack(t, r, regionalOptions{regions: 2})
 	j := s.seed()
 	const delay = 400 * time.Millisecond
 	s.delay("upstream", delay)
@@ -69,7 +70,7 @@ func TestChaosReplicationUpstream(t *testing.T) {
 
 func TestChaosReplicationDownstream(t *testing.T) {
 	r := newChaosReport(t, "replication-downstream")
-	s := newRegionalStack(t, r)
+	s := newRegionalStack(t, r, regionalOptions{regions: 2})
 	j := s.seed()
 	// A polls one entry at a time with a 1s send deadline. Delaying only
 	// the reply beyond that bound forces a retry after B already applied it.
@@ -122,7 +123,7 @@ func (s *regionalStack) readerB(previous string) string {
 		}
 		name = got.GetServedBy().GetInstance()
 		if got.GetServedBy().GetRegion() != "region-b" || got.GetServedBy().GetFailover() || got.GetStatus() != pb.GetStatus_GET_STATUS_MISS ||
-			name == previous || (name != "b-1" && name != "b-2" && name != "b-3") {
+			name == previous || !slices.Contains(regionalNodes(1), name) {
 			return fmt.Errorf("no new B read route yet: %q", name)
 		}
 		return nil
@@ -132,7 +133,7 @@ func (s *regionalStack) readerB(previous string) string {
 
 func TestChaosReplicationLeaderChange(t *testing.T) {
 	r := newChaosReport(t, "replication-leader-change")
-	s := newRegionalStack(t, r)
+	s := newRegionalStack(t, r, regionalOptions{regions: 2})
 	j := s.seed()
 	oldA := waitCPRoute(t, s.ctx, s.routes, "").Write[0].NodeID
 	oldB := s.readerB("")
@@ -146,7 +147,7 @@ func TestChaosReplicationLeaderChange(t *testing.T) {
 	newB := s.readerB(oldB)
 	r.phase(fmt.Sprintf("successors %s and %s", newA, newB))
 	r.measure("both_routes_after_election_ms", time.Since(started).Milliseconds())
-	s.checkLinks(true, "upstream", delay)
+	s.checkLinks(1, true, "upstream", delay)
 	s.writeBatch(j, "after_election", 2)
 	s.requireBacklog("pending_after_election")
 	s.waitPending(0)
@@ -159,7 +160,7 @@ func TestChaosReplicationLeaderChange(t *testing.T) {
 // automatically trimmed revision and each successful explicit deletion.
 func TestChaosReplicationVersions(t *testing.T) {
 	r := newChaosReport(t, "replication-versions")
-	s := newRegionalStack(t, r)
+	s := newRegionalStack(t, r, regionalOptions{regions: 2})
 	key, removed := uuid.NewString(), uuid.NewString()
 	put := func(key string, value []byte) uint64 {
 		t.Helper()
