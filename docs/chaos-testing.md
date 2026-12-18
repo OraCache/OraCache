@@ -7,6 +7,7 @@
 ```sh
 make test-chaos
 make test-chaos CHAOS_SUITE=full
+make test-chaos CHAOS_SUITE=wan
 make test-chaos CHAOS_SCENARIO=TestChaosRegionKillLag
 ORACACHE_CHAOS_REGIONS=4 make test-chaos CHAOS_SCENARIO=TestChaosIndependentSlaveRecovery
 ```
@@ -20,6 +21,21 @@ Go и свой Compose проект. Для повторного запуска 
 (например, из домашнего каталога, не из `/private/tmp`). При необходимости
 укажите `DOCKER_HOST=unix://$HOME/.colima/default/docker.sock` и
 `TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock`.
+
+## Фоновая задержка WAN
+
+Отдельный набор `CHAOS_SUITE=wan` запускает только
+`TestChaosIndependentSlaveRecovery` и `TestChaosOutboxOverflowRecovery` в трех
+регионах. Toxiproxy добавляет по 20 мс в каждую сторону A ↔ B (+40 мс к RTT)
+и по 40 мс A ↔ C (+80 мс к RTT), без jitter. Это параметры стенда, а не
+замеры реальных каналов. Задержка действует на всех трех адресах репликации
+каждого получателя; Raft внутри региона, Control Plane и клиентский трафик
+не меняются. В отчете `wan_added_rtt_ms_by_region` это добавленная задержка,
+а не измеренный RTT.
+
+В тесте overflow отдельные +750 мс на ответах B → A после восстановления
+связи позволяют наблюдать импорт snapshot. После снятия этой задержки
+WAN-фон остается. Короткий и обычный полный наборы не включают WAN-фон.
 
 ## Матрица
 

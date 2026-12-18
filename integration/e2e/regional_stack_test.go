@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -36,6 +37,7 @@ type regionalOptions struct {
 	outbox   int
 	netem    bool
 	postgres bool
+	allowWAN bool
 }
 
 func regionalNodes(index int) []string {
@@ -142,10 +144,15 @@ type regionalStack struct {
 	routes  string
 	metrics map[string]string
 	proxies [][]replicationProxy
+	wan     bool
 }
 
 func newRegionalStack(t *testing.T, r *chaosReport, opts regionalOptions) *regionalStack {
 	t.Helper()
+	wan := opts.allowWAN && os.Getenv("ORACACHE_CHAOS_WAN") == "1"
+	if wan && opts.regions != 3 {
+		t.Fatal("WAN baseline requires exactly three regions")
+	}
 	r.measure("regions", opts.regions)
 	dir := t.TempDir()
 	f := regionalFixtureConfig(opts, filepath.Join(dir, "cp.json"))
@@ -156,11 +163,14 @@ func newRegionalStack(t *testing.T, r *chaosReport, opts regionalOptions) *regio
 		routes:     base.endpoint("gw-region-a", "9466/tcp", "http") + "/routes",
 		metrics:    make(map[string]string),
 		proxies:    make([][]replicationProxy, opts.regions),
+		wan:        wan,
 	}
 	for _, node := range regionalNodes(0) {
 		s.metrics[node] = s.endpoint(node, "28191/tcp", "http") + "/metrics"
 	}
+	wanRTT := make(map[string]int64)
 	for i := 1; i < opts.regions; i++ {
+		delay := s.wanDelay(i)
 		for _, node := range regionalNodes(i) {
 			url := s.endpoint("proxy-"+node, "8474/tcp", "http") + "/proxies"
 			waitGeo(t, s.ctx, "proxy "+node, func(ctx context.Context) error {
@@ -171,9 +181,21 @@ func newRegionalStack(t *testing.T, r *chaosReport, opts regionalOptions) *regio
 			if err := s.proxyAPI(s.ctx, url, http.MethodPost, req, nil); err != nil {
 				t.Fatalf("enable route to %s: %v", node, err)
 			}
-			s.proxies[i] = append(s.proxies[i], replicationProxy{url: url + "/replication", upstream: upstream})
+			proxy := replicationProxy{url: url + "/replication", upstream: upstream}
+			s.proxies[i] = append(s.proxies[i], proxy)
+			if delay != 0 {
+				s.addLinkDelay(proxy, "wan-upstream", "upstream", delay)
+				s.addLinkDelay(proxy, "wan-downstream", "downstream", delay)
+			}
 		}
 		s.checkLinks(i, true, "", 0)
+		if delay != 0 {
+			wanRTT[regionName(i)] = (2 * delay).Milliseconds()
+		}
+	}
+	if wan {
+		r.measure("wan_added_rtt_ms_by_region", wanRTT)
+		r.phase("wan_baseline_verified")
 	}
 	for i := range s.regions {
 		region := regionName(i)
@@ -253,8 +275,25 @@ func (s *chaosStack) proxyAPI(ctx context.Context, url, method string, in, out a
 	return json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(out)
 }
 
-// All three CP-discovered destination addresses must have the intended
-// fault. Verify by reading the proxy state back, not just HTTP success.
+func (s *regionalStack) wanDelay(region int) time.Duration {
+	if !s.wan {
+		return 0
+	}
+	// The three-region WAN profile adds 20ms each way for B and 40ms for C.
+	return time.Duration(region) * 20 * time.Millisecond
+}
+
+func (s *regionalStack) addLinkDelay(proxy replicationProxy, name, stream string, delay time.Duration) {
+	s.t.Helper()
+	toxic := fixtureFields{"name": name, "type": "latency", "stream": stream,
+		"attributes": map[string]int64{"latency": delay.Milliseconds()}}
+	if err := s.proxyAPI(s.ctx, proxy.url+"/toxics", http.MethodPost, toxic, nil); err != nil {
+		s.t.Fatalf("add delay %q to %s: %v", name, proxy.upstream, err)
+	}
+}
+
+// Verify the baseline and any temporary fault on all three proxies by reading
+// the configuration back. A successful write to the proxy API is not enough.
 func (s *regionalStack) checkLinks(region int, enabled bool, stream string, latency time.Duration) {
 	s.t.Helper()
 	for _, proxy := range s.proxies[region] {
@@ -264,7 +303,7 @@ func (s *regionalStack) checkLinks(region int, enabled bool, stream string, late
 			Toxics           []struct {
 				Name, Type, Stream string
 				Toxicity           float64
-				Attributes         struct{ Latency int64 }
+				Attributes         struct{ Latency, Jitter int64 }
 			}
 		}
 		if err := s.proxyAPI(s.ctx, proxy.url, http.MethodGet, nil, &p); err != nil {
@@ -273,12 +312,24 @@ func (s *regionalStack) checkLinks(region int, enabled bool, stream string, late
 		if p.Enabled != enabled || p.Upstream != proxy.upstream || (p.Listen != "0.0.0.0:28091" && p.Listen != "[::]:28091") {
 			s.t.Fatalf("unexpected replication proxy %s: %+v", proxy.upstream, p)
 		}
-		if stream == "" && len(p.Toxics) == 0 {
-			continue
+		wanDelay := s.wanDelay(region)
+		var wanUp, wanDown, fault bool
+		for _, toxic := range p.Toxics {
+			wantStream, wantDelay, seen := stream, latency, &fault
+			switch toxic.Name {
+			case "wan-upstream":
+				wantStream, wantDelay, seen = "upstream", wanDelay, &wanUp
+			case "wan-downstream":
+				wantStream, wantDelay, seen = "downstream", wanDelay, &wanDown
+			}
+			if *seen || wantDelay == 0 || toxic.Stream != wantStream || toxic.Type != "latency" ||
+				toxic.Toxicity != 1 || toxic.Attributes.Latency != wantDelay.Milliseconds() || toxic.Attributes.Jitter != 0 {
+				s.t.Fatalf("proxy %s: unexpected toxic %+v", proxy.upstream, toxic)
+			}
+			*seen = true
 		}
-		if stream == "" || len(p.Toxics) != 1 || p.Toxics[0].Stream != stream || p.Toxics[0].Type != "latency" ||
-			p.Toxics[0].Toxicity != 1 || p.Toxics[0].Attributes.Latency != latency.Milliseconds() {
-			s.t.Fatalf("proxy %s: unexpected toxics %+v", proxy.upstream, p.Toxics)
+		if wanUp != (wanDelay != 0) || wanDown != (wanDelay != 0) || fault != (stream != "") {
+			s.t.Fatalf("proxy %s: missing expected latency configuration: %+v", proxy.upstream, p.Toxics)
 		}
 	}
 }
@@ -308,10 +359,7 @@ func (s *regionalStack) delay(stream string, d time.Duration) {
 			}
 			continue
 		}
-		toxic := map[string]any{"name": "lag", "type": "latency", "stream": stream, "attributes": map[string]int64{"latency": d.Milliseconds()}}
-		if err := s.proxyAPI(s.ctx, proxy.url+"/toxics", http.MethodPost, toxic, nil); err != nil {
-			s.t.Fatal(err)
-		}
+		s.addLinkDelay(proxy, "lag", stream, d)
 	}
 	s.checkLinks(1, true, stream, d)
 	if d == 0 {

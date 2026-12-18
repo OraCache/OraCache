@@ -81,7 +81,7 @@ func TestChaosIndependentSlaveRecovery(t *testing.T) {
 	var resumeB, resumeC func()
 	runChaosScenario(t,
 		chaosStep{"как минимум три региона с подтверждёнными записями и пустыми очередями", func() {
-			s = newRegionalStack(t, newChaosReport(t, "independent-slave-recovery"), regionalOptions{regions: chaosRegionCount(t, 3), outbox: 100})
+			s = newRegionalStack(t, newChaosReport(t, "independent-slave-recovery"), regionalOptions{regions: chaosRegionCount(t, 3), outbox: 100, allowWAN: true})
 			j = s.baseline()
 		}},
 		chaosStep{"по очереди приостанавливаем два региона-реплики и продолжаем писать в мастер", func() {
@@ -130,7 +130,7 @@ func TestChaosOutboxOverflowRecovery(t *testing.T) {
 	var resume func()
 	runChaosScenario(t,
 		chaosStep{"в регионе-получателе есть ключ, который мастер удалит", func() {
-			s = newRegionalStack(t, newChaosReport(t, "outbox-overflow"), regionalOptions{regions: chaosRegionCount(t, 2), outbox: limit})
+			s = newRegionalStack(t, newChaosReport(t, "outbox-overflow"), regionalOptions{regions: chaosRegionCount(t, 2), outbox: limit, allowWAN: true})
 			j = s.baseline()
 			for _, node := range regionalNodes(1) {
 				receiverClients = append(receiverClients, pb.NewCacheGatewayClient(s.grpcConn(node, "28091/tcp")))
@@ -162,10 +162,7 @@ func TestChaosOutboxOverflowRecovery(t *testing.T) {
 					s.setLink(false)
 					return func() {
 						for _, proxy := range s.proxies[1] {
-							req := fixtureFields{"name": toxic, "type": "latency", "stream": "downstream", "attributes": map[string]int64{"latency": snapshotLatency.Milliseconds()}}
-							if err := s.proxyAPI(s.ctx, proxy.url+"/toxics", http.MethodPost, req, nil); err != nil {
-								t.Fatal(err)
-							}
+							s.addLinkDelay(proxy, toxic, "downstream", snapshotLatency)
 						}
 						start = time.Now()
 						s.setLinkWithLatency(true, "downstream", snapshotLatency)
@@ -211,6 +208,7 @@ func TestChaosOutboxOverflowRecovery(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
+					s.checkLinks(1, true, "", 0)
 					s.expectJournal(j, 1, "snapshot_and_catchup")
 					s.waitValue(1, overflowObsolete, 0, nil)
 					s.writeBatch(j, "after_recovery", 1)

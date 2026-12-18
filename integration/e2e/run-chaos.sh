@@ -5,28 +5,41 @@ cd "$(dirname "$0")/../.."
 catalog=$(GOWORK=off go -C integration/e2e run ./cmd/chaos-catalog)
 pr=()
 full=()
+wan=()
 while read -r name group; do
   full+=("$name")
   if [[ $group == pr ]]; then pr+=("$name"); fi
+  case "$name" in
+    TestChaosIndependentSlaveRecovery|TestChaosOutboxOverflowRecovery) wan+=("$name") ;;
+  esac
 done <<< "$catalog"
 if [[ ${#pr[@]} == 0 ]]; then echo "Missing @pr scenarios" >&2; exit 2; fi
 
 suite=${CHAOS_SUITE:-pr}
+export ORACACHE_CHAOS_WAN=0
 case "$suite" in
   pr) tests=("${pr[@]}") ;;
   full) tests=("${full[@]}") ;;
-  *) echo "CHAOS_SUITE must be pr or full" >&2; exit 2 ;;
+  wan)
+    if [[ ${#wan[@]} != 2 ]]; then echo "Missing WAN scenarios in catalog" >&2; exit 2; fi
+    if [[ ${ORACACHE_CHAOS_REGIONS:-3} != 3 ]]; then echo "WAN suite requires exactly 3 regions" >&2; exit 2; fi
+    export ORACACHE_CHAOS_WAN=1 ORACACHE_CHAOS_REGIONS=3
+    tests=("${wan[@]}")
+    ;;
+  *) echo "CHAOS_SUITE must be pr, full or wan" >&2; exit 2 ;;
 esac
 if [[ -n "${CHAOS_SCENARIO:-}" ]]; then
+  candidates=("${full[@]}")
+  if [[ $suite == wan ]]; then candidates=("${wan[@]}"); fi
   tests=()
-  for name in "${full[@]}"; do
+  for name in "${candidates[@]}"; do
     if [[ $name == "$CHAOS_SCENARIO" ]]; then tests=("$name"); break; fi
   done
   if [[ ${#tests[@]} != 1 ]]; then
-    printf 'CHAOS_SCENARIO must be one of: %s\n' "${full[*]}" >&2
+    printf 'CHAOS_SCENARIO must be one of: %s\n' "${candidates[*]}" >&2
     exit 2
   fi
-  suite=single
+  if [[ $suite != wan ]]; then suite=single; fi
 fi
 
 if [[ ${1:-} == --list ]]; then
@@ -103,7 +116,9 @@ for name in "${tests[@]}"; do
       if [[ $verified == true && $rc == 0 && -s $dir/junit.xml && -s $dir/events.jsonl ]] &&
         jq -se --arg test "$name" 'any(.[]; .Test == $test and .Action == "pass") and
           all(.[]; .Action != "skip")' "$dir/events.jsonl" >/dev/null &&
-        jq -e --arg digest "$image_id" '.status == "pass" and .measurements.image_id == $digest and
+        jq -e --arg digest "$image_id" --arg suite "$suite" '
+          .status == "pass" and .measurements.image_id == $digest and
+          ($suite != "wan" or any(.phases[]; .name == "wan_baseline_verified")) and
           all((.setup_ms,.scenario_ms,.cleanup_ms); type == "number" and . >= 0)' "$dir/report.json" >/dev/null; then
         status=pass
       elif [[ $rc != 0 ]] && jq -e '.status == "fail"' "$dir/report.json" >/dev/null; then
