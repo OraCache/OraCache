@@ -17,8 +17,8 @@ func (s *EtcdStore) heartbeatKey(nodeID string) string {
 	return s.heartbeatPrefix() + base64.RawURLEncoding.EncodeToString([]byte(nodeID))
 }
 
-// UpsertHeartbeat implements Store. Only the status has a lease. The receipt
-// persists while the node-region pair stays in the published configuration.
+// UpsertHeartbeat implements Store. Only the status has a lease.
+// Receipts persist while the node-region pair remains an eligible source.
 func (s *EtcdStore) UpsertHeartbeat(ctx context.Context, heartbeat Heartbeat) (uint64, error) {
 	if err := ValidateHeartbeat(heartbeat); err != nil {
 		return 0, err
@@ -36,9 +36,14 @@ func (s *EtcdStore) UpsertHeartbeat(ctx context.Context, heartbeat Heartbeat) (u
 		if err != nil {
 			return 0, err
 		}
-		node, configured := state.snapshot.Config.NodeByID(heartbeat.NodeID)
-		if !configured || node.Region != heartbeat.Region {
+		source := heartbeatSource{nodeID: heartbeat.NodeID, region: heartbeat.Region}
+		sources := heartbeatSources(state.snapshot.Config, state.memberships)
+		if !sources[source] {
 			return state.snapshot.Revision, nil
+		}
+		updates, err := acceptedMemberships(state.snapshot.Config, state.memberships, heartbeat)
+		if err != nil {
+			return 0, err
 		}
 		if leaseID == 0 {
 			lease, err := s.client.Grant(ctx, s.ttl)
@@ -49,17 +54,54 @@ func (s *EtcdStore) UpsertHeartbeat(ctx context.Context, heartbeat Heartbeat) (u
 			// superseded or a commit's outcome is unknown.
 			leaseID = lease.ID
 		}
-		compares := []clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(s.configKey()), "=", state.configMod)}
+		compares := []clientv3.Cmp{
+			clientv3.Compare(clientv3.ModRevision(s.configKey()), "=", state.configMod),
+			clientv3.Compare(clientv3.ModRevision(s.membershipsKey()), "=", state.membershipsMod),
+			clientv3.Compare(clientv3.ModRevision(s.receiptsKey()), "=", state.receiptsMod),
+		}
 		ops := []clientv3.Op{clientv3.OpPut(s.heartbeatKey(heartbeat.NodeID), string(value), clientv3.WithLease(leaseID))}
-		if previous, received := state.receipts[heartbeat.NodeID]; !received || heartbeat.ReceivedAt.After(previous.ReceivedAt) {
-			state.receipts[heartbeat.NodeID] = HeartbeatReceipt{
-				NodeID: heartbeat.NodeID, Region: heartbeat.Region, ReceivedAt: heartbeat.ReceivedAt,
+		if len(updates) != 0 {
+			for key, m := range updates {
+				state.memberships[key] = m
 			}
+			op, err := putMemberships(s.membershipsKey(), state.memberships)
+			if err != nil {
+				return 0, err
+			}
+			ops = append(ops, op)
+		}
+		if len(updates) != 0 && heartbeat.Region == state.snapshot.Config.MasterRegion() {
+			state.replicaReads = recordReplicaReads(
+				state.snapshot.Config,
+				state.replicaReads,
+				heartbeat,
+				updates,
+			)
+			op, err := putReplicaReads(s.replicaReadsKey(), state.replicaReads)
+			if err != nil {
+				return 0, err
+			}
+			compares = append(compares,
+				clientv3.Compare(clientv3.ModRevision(s.replicaReadsKey()), "=", state.replicaReadsMod),
+			)
+			ops = append(ops, op)
+		}
+		sources = heartbeatSources(state.snapshot.Config, state.memberships)
+		receiptsChanged := pruneReceipts(state.receipts, sources)
+
+		if sources[source] {
+			previous, received := state.receipts[heartbeat.NodeID]
+			if !received || previous.Region != heartbeat.Region ||
+				heartbeat.ReceivedAt.After(previous.ReceivedAt) {
+				state.receipts[heartbeat.NodeID] = HeartbeatReceipt{NodeID: heartbeat.NodeID, Region: heartbeat.Region, ReceivedAt: heartbeat.ReceivedAt}
+				receiptsChanged = true
+			}
+		}
+		if receiptsChanged {
 			op, err := putReceipts(s.receiptsKey(), state.receipts)
 			if err != nil {
 				return 0, err
 			}
-			compares = append(compares, clientv3.Compare(clientv3.ModRevision(s.receiptsKey()), "=", state.receiptsMod))
 			ops = append(ops, op)
 		}
 		result, err := s.client.Txn(ctx).If(compares...).Then(ops...).Commit()
@@ -82,26 +124,16 @@ func putReceipts(key string, receipts map[string]HeartbeatReceipt) (clientv3.Op,
 	return clientv3.OpPut(key, string(value)), nil
 }
 
-func pruneReceipts(receipts map[string]HeartbeatReceipt, config *cpconfig.Config) bool {
+func pruneReceipts(receipts map[string]HeartbeatReceipt, sources map[heartbeatSource]bool) bool {
 	changed := false
 	for id, receipt := range receipts {
-		if node, ok := config.NodeByID(id); !ok || node.Region != receipt.Region {
+		source := heartbeatSource{nodeID: id, region: receipt.Region}
+		if !sources[source] {
 			delete(receipts, id)
 			changed = true
 		}
 	}
 	return changed
-}
-
-func removesNodeRegion(current, next *cpconfig.Config) bool {
-	if current != nil {
-		for _, node := range current.Nodes {
-			if replacement, ok := next.NodeByID(node.ID); !ok || replacement.Region != node.Region {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // Heartbeat implements Store. The status disappears when its lease expires.
@@ -139,8 +171,9 @@ func (s *EtcdStore) HeartbeatReceipts(ctx context.Context) ([]HeartbeatReceipt, 
 		return nil, nil
 	}
 	receipts := make([]HeartbeatReceipt, 0, len(state.receipts))
-	for _, node := range state.snapshot.Config.Nodes {
-		if receipt, ok := state.receipts[node.ID]; ok && receipt.Region == node.Region {
+	sources := heartbeatSources(state.snapshot.Config, state.memberships)
+	for id, receipt := range state.receipts {
+		if sources[heartbeatSource{nodeID: id, region: receipt.Region}] {
 			receipts = append(receipts, receipt)
 		}
 	}
@@ -167,8 +200,8 @@ func (s *EtcdStore) LiveConfig(ctx context.Context, _ time.Time, ttl time.Durati
 		}
 		heartbeats[heartbeat.NodeID] = heartbeat
 	}
-	// Applied Raft membership is currently tracked only by MemoryStore.
-	return projectLiveConfig(state.snapshot, nil, func(node cpconfig.Node) replicaHeartbeat {
+
+	view := projectLiveConfig(state.snapshot, state.memberships, func(node cpconfig.Node) replicaHeartbeat {
 		receipt, recorded := state.receipts[node.ID]
 		received := recorded && receipt.Region == node.Region
 		heartbeat, hasLease := heartbeats[node.ID]
@@ -177,5 +210,46 @@ func (s *EtcdStore) LiveConfig(ctx context.Context, _ time.Time, ttl time.Durati
 			received:  received,
 			live:      received && hasLease && heartbeat.Region == node.Region,
 		}
-	}), nil
+	})
+	applyReplicaReads(view.Config, state.replicaReads)
+	return view, nil
+}
+
+func heartbeatSources(config *cpconfig.Config, memberships map[groupKey]cpconfig.GroupMembership) map[heartbeatSource]bool {
+	sources := make(map[heartbeatSource]bool)
+	if config == nil {
+		return sources
+	}
+
+	assigned := make(map[string]bool)
+	for _, assignment := range config.Partitions {
+		for _, id := range assignment.ReplicaNodeIDs {
+			assigned[id] = true
+		}
+	}
+	for _, node := range config.Nodes {
+		if !assigned[node.ID] {
+			sources[heartbeatSource{nodeID: node.ID, region: node.Region}] = true
+		}
+	}
+
+	for _, assignment := range config.Partitions {
+		key := groupKey{region: assignment.Region, partition: assignment.PartitionID}
+		if membership, ok := memberships[key]; ok {
+			for _, member := range membership.Members {
+				sources[heartbeatSource{
+					nodeID: member.NodeID,
+					region: membership.Region,
+				}] = true
+			}
+			continue
+		}
+		for _, id := range assignment.ReplicaNodeIDs {
+			node, ok := config.NodeByID(id)
+			if ok && node.Region == assignment.Region {
+				sources[heartbeatSource{nodeID: id, region: node.Region}] = true
+			}
+		}
+	}
+	return sources
 }

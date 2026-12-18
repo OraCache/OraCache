@@ -51,13 +51,10 @@ func TestPruneReceiptsOnNodeRegionChange(t *testing.T) {
 		"eu-2": {NodeID: "eu-2", Region: "eu"},
 		"us-1": {NodeID: "us-1", Region: "us"},
 	}
-	if !removesNodeRegion(previous, next) || !pruneReceipts(receipts, next) {
+	if !pruneReceipts(receipts, heartbeatSources(next, nil)) {
 		t.Fatal("updated topology should discard the moved and removed node receipts")
 	}
 	if receipt := receipts["eu-2"]; len(receipts) != 1 || receipt.Region != "eu" {
 		t.Fatalf("receipts after prune = %+v, want only eu-2", receipts)
-	}
-	if !removesNodeRegion(next, previous) {
-		t.Fatal("moving the node back also removes a node-region pair")
 	}
 }
