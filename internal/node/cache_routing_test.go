@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/OraCache/oracache/internal/cpconfig"
 	"github.com/OraCache/oracache/internal/partition"
 	"github.com/OraCache/oracache/internal/statestore"
+	"github.com/OraCache/oracache/internal/store"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -98,6 +100,51 @@ func TestStorageCacheRPCsRejectGroupOutsideCachedPlacement(t *testing.T) {
 	}
 }
 
+func TestProtectedMutationsUseCachedControlPlanePartitionCount(t *testing.T) {
+	var cpAvailable atomic.Bool
+	var refusedPulls atomic.Uint64
+	cpOption := grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if info.FullMethod == controlplanev1.ControlPlaneAPI_GetConfig_FullMethodName && !cpAvailable.Load() {
+			refusedPulls.Add(1)
+			return nil, status.Error(codes.Unavailable, "Control Plane offline")
+		}
+		return handler(ctx, req)
+	})
+	client, member, ctx := startCacheRoutingStorageWithCP(t, "group-1", IdempotencyConfig{Enabled: true}, cpOption)
+	waitForCacheRouting(t, ctx, "Raft idempotency enabled while CP is offline", func() bool {
+		return member.Status().IdempotencyEnabled && refusedPulls.Load() > 0
+	})
+	owned, foreign := cacheRoutingKeys(t)
+	put := &pb.PutRequest{Key: owned, Data: []byte("first"), IdempotencyKey: new("put")}
+	if _, err := client.Put(ctx, put); status.Code(err) != codes.Unavailable {
+		t.Fatalf("protected put before the first CP config: %v, want Unavailable", err)
+	}
+
+	cpAvailable.Store(true)
+	waitForCacheRouting(t, ctx, "initial Control Plane config", func() bool { return member.agent.Config() != nil })
+	first, err := client.Put(ctx, put)
+	if err != nil || first.GetStatus() != pb.PutStatus_PUT_STATUS_OK || first.GetRev() != 1 {
+		t.Fatalf("protected put on Partition 1 of 2: %v, %v", first, err)
+	}
+	cpAvailable.Store(false)
+	pulls := refusedPulls.Load()
+	waitForCacheRouting(t, ctx, "Control Plane outage", func() bool { return refusedPulls.Load() > pulls })
+
+	replay, err := client.Put(ctx, put)
+	if err != nil || replay.GetStatus() != first.GetStatus() || replay.GetRev() != first.GetRev() {
+		t.Fatalf("protected replay during outage: %v, %v, want %v", replay, err, first)
+	}
+	batch := &pb.BatchPutRequest{IdempotencyKey: new("batch"), Items: []*pb.PutRequest{{Key: owned}, {Key: foreign}}}
+	if _, err := client.BatchPut(ctx, batch); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("mixed-Partition protected batch during outage: %v, want FailedPrecondition", err)
+	}
+	batch.Items = batch.Items[:1]
+	result, err := client.BatchPut(ctx, batch)
+	if err != nil || len(result.GetItems()) != 1 || result.GetItems()[0].GetRev() != 2 {
+		t.Fatalf("valid protected batch during outage: %v, %v", result, err)
+	}
+}
+
 func cacheRoutingKeys(t *testing.T) (owned, foreign string) {
 	t.Helper()
 	var keys [2]string
@@ -114,7 +161,14 @@ func cacheRoutingKeys(t *testing.T) (owned, foreign string) {
 
 func startCacheRoutingStorage(t *testing.T, expectedGroupID string) (pb.CacheGatewayClient, *Node, context.Context) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	client, member, ctx := startCacheRoutingStorageWithCP(t, expectedGroupID, IdempotencyConfig{})
+	waitForCacheRouting(t, ctx, "initial Control Plane config", func() bool { return member.agent.Config() != nil })
+	return client, member, ctx
+}
+
+func startCacheRoutingStorageWithCP(t *testing.T, expectedGroupID string, idempotency IdempotencyConfig, opts ...grpc.ServerOption) (pb.CacheGatewayClient, *Node, context.Context) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	t.Cleanup(cancel)
 	listen := func() net.Listener {
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -144,7 +198,7 @@ func startCacheRoutingStorage(t *testing.T, expectedGroupID string) (pb.CacheGat
 		t.Fatal(err)
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	cp := grpc.NewServer()
+	cp := grpc.NewServer(opts...)
 	controlplanev1.RegisterControlPlaneAPIServer(cp, cpapi.New(memory, cpapi.WithLogger(logger)))
 	go func() { _ = cp.Serve(cpListener) }()
 	t.Cleanup(cp.Stop)
@@ -152,7 +206,7 @@ func startCacheRoutingStorage(t *testing.T, expectedGroupID string) (pb.CacheGat
 		NodeID: nodeID, Region: region, ShardID: 1, GroupID: "group-1", PeerID: peer.ID, Peers: []Peer{peer},
 		GRPCListener: clientListener, RaftListener: raftListener, CPAddr: cpListener.Addr().String(),
 		HeartbeatInterval: 25 * time.Millisecond, ConfigPullInterval: 25 * time.Millisecond,
-		TickInterval: 10 * time.Millisecond, ElectionTicks: 10, Logger: logger,
+		TickInterval: 10 * time.Millisecond, ElectionTicks: 10, Logger: logger, Idempotency: idempotency, Store: store.Config{MaxBytes: 1 << 20},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -165,19 +219,24 @@ func startCacheRoutingStorage(t *testing.T, expectedGroupID string) (pb.CacheGat
 			t.Error(err)
 		}
 	})
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	for !member.Status().Ready || member.agent.Config() == nil {
-		select {
-		case <-ctx.Done():
-			t.Fatal("timed out waiting for leader and initial Control Plane config")
-		case <-ticker.C:
-		}
-	}
+	waitForCacheRouting(t, ctx, "Raft leader", func() bool { return member.Status().Ready })
 	conn, err := grpc.NewClient(peer.ClientAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
 	return pb.NewCacheGatewayClient(conn), member, ctx
+}
+
+func waitForCacheRouting(t *testing.T, ctx context.Context, description string, condition func() bool) {
+	t.Helper()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for !condition() {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("waiting for %s: %v", description, ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }

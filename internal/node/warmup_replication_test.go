@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/OraCache/oracache/internal/cpconfig"
 	"github.com/OraCache/oracache/internal/cpconfig/cpconfigtest"
 	"github.com/OraCache/oracache/internal/replication"
 	"github.com/OraCache/oracache/internal/store"
@@ -82,5 +83,38 @@ func TestWarmupReplicationReadinessRequiresStreamsForCachedRegionRoles(t *testin
 				t.Fatalf("replication readiness=%v, want %v", ready, tc.ready)
 			}
 		})
+	}
+}
+
+func TestWarmupReplicationReadinessForMultipleTargets(t *testing.T) {
+	const generation = "generation"
+	topology := cpconfigtest.ConfigWithCount(1, 1)
+	for _, id := range []string{"ap", "af"} {
+		topology.Regions = append(topology.Regions, cpconfig.Region{ID: id, Role: cpconfig.RegionRoleSlave})
+		topology.Partitions = append(topology.Partitions, cpconfig.PartitionAssignment{Region: id})
+	}
+	for i := range topology.Partitions {
+		p := &topology.Partitions[i]
+		p.GroupID = warmup.GroupID(generation, p.Region, p.PartitionID)
+	}
+	master := &Node{cfg: Config{Region: "eu", GroupID: warmup.GroupID(generation, "eu", 0)}}
+	for _, targets := range [][]string{{"us", "ap"}, {"us", "ap", "other"}} {
+		master.cfg.Replication.TargetRegions = targets
+		if master.warmupReplicationReady(topology) {
+			t.Fatalf("master with targets %v reported ready", targets)
+		}
+	}
+	master.cfg.Replication.TargetRegions = []string{"ap", "us", "af"}
+	if !master.warmupReplicationReady(topology) {
+		t.Fatal("master with a target for every slave did not report ready")
+	}
+	for _, region := range []string{"us", "ap", "af"} {
+		member := &Node{cfg: Config{
+			Region: region, GroupID: warmup.GroupID(generation, region, 0),
+			Replication: replication.Config{SourceRegion: "eu", SourceGroupID: master.cfg.GroupID},
+		}}
+		if !member.warmupReplicationReady(topology) {
+			t.Fatalf("slave %q with the correct source did not report ready", region)
+		}
 	}
 }

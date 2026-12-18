@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/OraCache/oracache/internal/warmup"
 	"github.com/OraCache/oracache/shardraft"
@@ -68,7 +69,7 @@ func (n *Node) restoreBootstrap() error {
 			return fmt.Errorf("standalone snapshot must contain data within the Store budget")
 		}
 		n.bootstrapPartitionCount = 1
-		return nil
+		return n.initializeBootstrapExpiration(int64(len(data)), wireLimit)
 	}
 	manifest, err := warmup.ReadManifest(cfg.BootstrapManifest)
 	if err != nil {
@@ -91,5 +92,30 @@ func (n *Node) restoreBootstrap() error {
 		return fmt.Errorf("restore checkpoint for partition %d: %w", cfg.ShardID, err)
 	}
 	n.bootstrapPartitionCount = manifest.PartitionCount
-	return nil
+	return n.initializeBootstrapExpiration(int64(len(data)), wireLimit)
+}
+
+func (n *Node) initializeBootstrapExpiration(inputBytes, limit int64) error {
+	if n.cfg.TTL == 0 {
+		return nil
+	}
+	updated := n.store.InitializeBootstrapExpiration(time.Now().Add(n.cfg.TTL).UnixMilli())
+	// A legacy checkpoint may omit the field entirely. Count the rewritten
+	// checkpoint near the limit before a failed publish can consume the marker.
+	const maxBytesPerDeadline = int64(len(`,"expires_at":9223372036854775807`) + 1)
+	if updated <= (limit-inputBytes)/maxBytesPerDeadline {
+		return nil
+	}
+	remaining := bootstrapCheckpointBudget(limit)
+	return n.store.WriteCheckpoint(&remaining)
+}
+
+type bootstrapCheckpointBudget int64
+
+func (b *bootstrapCheckpointBudget) Write(data []byte) (int, error) {
+	if int64(len(data)) > int64(*b) {
+		return 0, errors.New("checkpoint with initialized TTL exceeds the Raft wire budget")
+	}
+	*b -= bootstrapCheckpointBudget(len(data))
+	return len(data), nil
 }

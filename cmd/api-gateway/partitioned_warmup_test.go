@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -217,6 +218,115 @@ func TestPartitionedFileWarmup(t *testing.T) {
 			cluster.checkGatewayAfterSeedStops(t, ctx, poller, revisions[partition.Of(warmupKey(0), warmupTestPartitions)])
 		}
 	})
+}
+
+func TestSnapshotWarmupWithIdempotencyAndReplication(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	const budget = 20 << 10 // Two 8 KiB keys per Partition.
+	const keyTTL = 8 * time.Second
+	var keys [warmupTestPartitions][]string
+	for i := 0; len(keys[0]) < 3 || len(keys[1]) < 3; i++ {
+		key := warmupKey(i)
+		p := partition.Of(key, warmupTestPartitions)
+		if len(keys[p]) < 3 {
+			keys[p] = append(keys[p], key)
+		}
+	}
+	value := bytes.Repeat([]byte("x"), warmupPayload)
+	var dump bytes.Buffer
+	encoder := json.NewEncoder(&dump)
+	for _, partitionKeys := range keys {
+		for _, key := range partitionKeys[:2] {
+			if err := encoder.Encode(map[string]any{"key": key, "data": value}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	dir := filepath.Join(t.TempDir(), "bundle")
+	manifest, _, err := warmup.BuildBundle(ctx, &dump, dir, warmupTestPartitions, store.Config{MaxBytes: budget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cluster := newPartitionedWarmupCluster(t, ctx, budget, manifest.Generation, warmupLink{})
+	for i := range cluster.groups[:warmupTestPartitions] {
+		for j := range cluster.groups[i].configs {
+			cfg := &cluster.groups[i].configs[j]
+			cfg.Idempotency.Enabled = true
+			cfg.TTL = keyTTL
+		}
+	}
+	cluster.startGroups(t, ctx, func(context.Context, *partitionedWarmupGroup) (string, error) {
+		return filepath.Join(dir, warmup.ManifestFilename), nil
+	})
+	poller := cluster.openGateway(t, ctx, manifest)
+	waitRaftScenario(t, ctx, "idempotency enabled in every master Partition", func() bool {
+		for _, group := range cluster.groups[:warmupTestPartitions] {
+			for _, member := range group.members {
+				if !member.Status().IdempotencyEnabled {
+					return false
+				}
+			}
+		}
+		return true
+	})
+	var requests [warmupTestPartitions]*pb.PutRequest
+	var revisions [warmupTestPartitions]uint64
+	for p, partitionKeys := range keys {
+		requests[p] = &pb.PutRequest{Key: partitionKeys[2], Data: value, IdempotencyKey: new("same-id-on-each-partition")}
+		created, err := cluster.client.Put(ctx, requests[p])
+		if err != nil || created.GetStatus() != pb.PutStatus_PUT_STATUS_OK || created.GetRev() <= 2 {
+			t.Fatalf("protected put on Partition %d: %v, %v", p, created, err)
+		}
+		revisions[p] = created.GetRev()
+	}
+	waitRaftScenario(t, ctx, "LRU eviction and protected writes on all replicas in both regions", func() bool {
+		for _, g := range cluster.groups {
+			oldest, next, written := keys[g.partition][0], keys[g.partition][1], keys[g.partition][2]
+			for _, member := range g.members {
+				s := member.Store()
+				if s.Peek(oldest, 0).Status != store.GetMiss ||
+					s.Peek(next, 0).Status != store.GetHit ||
+					s.Peek(written, 0).Version.Rev != revisions[g.partition] {
+					return false
+				}
+			}
+		}
+		return true
+	})
+
+	group := &cluster.groups[1]
+	if err := group.stops[0](); err != nil {
+		t.Fatal(err)
+	}
+	group.stops[0] = nil
+	waitRaftScenario(t, ctx, "new leader for master Partition 1", func() bool {
+		if err := poller.Refresh(ctx); err != nil {
+			return false
+		}
+		route, err := poller.Router.WriteLeader(1)
+		return err == nil && route.NodeID != group.configs[0].NodeID
+	})
+	waitRaftScenario(t, ctx, "TTL deletes the remaining seed and live write in both regions", func() bool {
+		for _, g := range cluster.groups {
+			for i, member := range g.members {
+				if g.stops[i] != nil && member.Store().Stats().Keys != 0 {
+					return false
+				}
+			}
+		}
+		return true
+	})
+	for p, request := range requests {
+		replayed, err := cluster.client.Put(ctx, request)
+		if err != nil || replayed.GetStatus() != pb.PutStatus_PUT_STATUS_OK || replayed.GetRev() != revisions[p] {
+			t.Fatalf("protected replay after expiration on Partition %d: %v, %v, want revision %d", p, replayed, err, revisions[p])
+		}
+		got, err := cluster.client.Get(ctx, &pb.GetRequest{Key: request.Key})
+		if err != nil || got.GetStatus() != pb.GetStatus_GET_STATUS_MISS {
+			t.Fatalf("replay resurrected the expired key on Partition %d: %v, %v", p, got, err)
+		}
+	}
 }
 
 func TestPartitionedWarmupGateRejectsMissingOutgoingReplication(t *testing.T) {
@@ -457,6 +567,9 @@ func (g *partitionedWarmupGroup) start(nodeCtx, operationCtx context.Context, fe
 			return stage, fmt.Errorf("create learner: %w", err)
 		}
 		g.run(nodeCtx, i, member)
+		if err := pollPartitionedWarmup(operationCtx, func() bool { return member.Status().Running }); err != nil {
+			return stage, fmt.Errorf("start learner: %w", err)
+		}
 		peer := cfg.Peers[i]
 		added, err := seed.AddLearner(operationCtx, fmt.Sprintf("warmup-add-%d", i), shardraft.Peer{
 			ID: peer.ID, NodeID: peer.NodeID, Address: peer.ClientAddr, RaftAddress: peer.RaftURL,

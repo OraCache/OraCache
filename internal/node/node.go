@@ -34,6 +34,7 @@ import (
 	"github.com/OraCache/oracache/internal/ttl"
 	"github.com/OraCache/oracache/internal/warmup"
 	"github.com/OraCache/oracache/shardraft"
+	"github.com/prometheus/client_golang/prometheus"
 	"go.etcd.io/raft/v3"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -73,6 +74,7 @@ type Config struct {
 
 	Store       store.Config
 	Replication replication.Config
+	Idempotency IdempotencyConfig
 	// An operator-pinned Store checkpoint for the sole voter of a new group.
 	BootstrapSnapshot       string
 	BootstrapSnapshotSHA256 string
@@ -196,6 +198,10 @@ func New(cfg Config) (*Node, error) {
 	if n.store, err = store.New(cfg.Store); err != nil {
 		return nil, err
 	}
+	policy, registryBytes, err := cfg.Idempotency.policy(cfg.MaxRaftWireBytes, n.store.Config(), cfg.Replication)
+	if err != nil {
+		return nil, err
+	}
 	if bootstrap {
 		if err := n.restoreBootstrap(); err != nil {
 			return nil, fmt.Errorf("node: restore bootstrap snapshot: %w", err)
@@ -210,6 +216,14 @@ func New(cfg Config) (*Node, error) {
 	metrics.RegisterProcessCollectors()
 	raftMetrics := newRaftMetrics(metrics.Prometheus(), n)
 	sm := NewStateMachine(n.store, replState)
+	sm.idempotencyMetrics = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "oracache_idempotency_apply_total",
+		Help: "Raft apply decisions for repeated IDs, ID conflicts and capacity refusals, per replica.",
+	}, []string{"outcome"})
+	metrics.Prometheus().MustRegister(sm.idempotencyMetrics)
+	for _, outcome := range []string{"replay", "key_conflict", "capacity_refused"} {
+		sm.idempotencyMetrics.WithLabelValues(outcome)
+	}
 	if cfg.MaxRaftWireBytes > 0 {
 		sm.snapshotLimit = uint64(cfg.MaxRaftWireBytes)
 	}
@@ -221,6 +235,7 @@ func New(cfg Config) (*Node, error) {
 		PeerID: cfg.PeerID, Peers: raftPeers, Join: cfg.Join, ReadMode: cfg.ReadMode,
 		TickInterval: cfg.TickInterval, ElectionTicks: cfg.ElectionTicks,
 		RequestTimeout: cfg.RequestTimeout, SnapshotEntries: cfg.SnapshotEntries, MaxWireBytes: cfg.MaxRaftWireBytes,
+		IdempotencyPolicy: policy, IdempotencyBytes: registryBytes,
 		SnapshotOnBootstrap: bootstrap,
 		SnapshotSendTimeout: cfg.SnapshotSendTimeout,
 		Observer:            raftMetrics,
@@ -306,7 +321,7 @@ func New(cfg Config) (*Node, error) {
 	})
 	n.httpSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	n.grpcSrv = grpc.NewServer(grpc.MaxRecvMsgSize(16<<20), grpc.ChainUnaryInterceptor(
-		cpmetrics.CacheRPCInterceptor(metrics.Prometheus()), n.requireCacheRoute,
+		cpmetrics.CacheRPCInterceptor(metrics.Prometheus()), n.requireCacheRoute, n.identifyProtectedResult,
 	))
 	pb.RegisterCacheGatewayServer(n.grpcSrv, shardraft.GatewayServer(n.inst))
 	membershipv1.RegisterMembershipAdminServer(n.grpcSrv, &membershipServer{n: n})

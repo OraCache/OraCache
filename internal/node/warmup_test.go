@@ -131,7 +131,7 @@ func TestFreshSnapshotSeedTransfersDataToAnEmptyLearner(t *testing.T) {
 	}
 	cfg := node.Config{Region: "a", GroupID: "fresh/0/1", BootstrapSnapshot: filepath.Join(t.TempDir(), "seed.snapshot"),
 		BootstrapSnapshotSHA256: fmt.Sprintf("%x", sha256.Sum256(checkpoint)),
-		TickInterval:            15 * time.Millisecond, ElectionTicks: 10, SnapshotEntries: 10000}
+		TickInterval:            15 * time.Millisecond, ElectionTicks: 10, SnapshotEntries: 10000, TTL: time.Minute}
 	if err := os.WriteFile(cfg.BootstrapSnapshot, checkpoint, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -144,6 +144,7 @@ func TestFreshSnapshotSeedTransfersDataToAnEmptyLearner(t *testing.T) {
 	if _, err := node.New(bad); err == nil {
 		t.Fatal("seed accepted a mismatching checksum")
 	}
+	startedAt := time.Now()
 	source, err := node.New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -189,6 +190,29 @@ func TestFreshSnapshotSeedTransfersDataToAnEmptyLearner(t *testing.T) {
 		return target.Status().SnapshotIndex > 0 && got.Status == store.GetHit &&
 			got.Version.Rev == 1 && string(got.Version.Data) == "x"
 	})
+	deadline := func(member *node.Node) int64 {
+		t.Helper()
+		data, err := member.Store().Checkpoint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var snapshot struct {
+			Keys []struct {
+				ExpiresAt int64 `json:"expires_at"`
+			} `json:"keys"`
+		}
+		if err := json.Unmarshal(data, &snapshot); err != nil || len(snapshot.Keys) != 1 {
+			t.Fatalf("seed checkpoint expiration: %s, %v", data, err)
+		}
+		return snapshot.Keys[0].ExpiresAt
+	}
+	seedDeadline := deadline(source)
+	if seedDeadline < startedAt.Add(cfg.TTL).UnixMilli() || seedDeadline > time.Now().Add(cfg.TTL).UnixMilli() {
+		t.Fatalf("invalid seed deadline: %v", time.UnixMilli(seedDeadline))
+	}
+	if got := deadline(target); got != seedDeadline {
+		t.Fatalf("learner deadline = %d, want the seed deadline %d", got, seedDeadline)
+	}
 	conn, err := grpc.NewClient(seed.ClientAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatal(err)

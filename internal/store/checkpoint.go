@@ -99,6 +99,22 @@ func (s *Store) CaptureCheckpoint() func(context.Context, io.Writer) error {
 	}
 }
 
+// InitializeBootstrapExpiration gives restored keys without a deadline their
+// initial TTL and returns the number of updated keys. Call it before
+// publishing the first Raft snapshot.
+func (s *Store) InitializeBootstrapExpiration(deadline int64) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var updated int64
+	for _, e := range s.entries {
+		if e.expiresAt == 0 {
+			e.expiresAt = deadline
+			updated++
+		}
+	}
+	return updated
+}
+
 func (s *Store) Checkpoint() ([]byte, error) {
 	var buf bytes.Buffer
 	err := s.CaptureCheckpoint()(context.Background(), &buf)

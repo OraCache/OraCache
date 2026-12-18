@@ -2,6 +2,7 @@ package node
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/OraCache/oracache/internal/cpconfig"
@@ -33,21 +34,18 @@ func (n *Node) warmupReplicationReady(config *cpconfig.Config) bool {
 		return false
 	}
 	rc := cfg.Replication
-	switch len(config.Regions) {
-	case 1:
-		return rc.SourceRegion == "" && len(rc.TargetRegions) == 0
-	case 2:
-		master := config.MasterRegion()
-		if cfg.Region != master {
-			return rc.SourceRegion == master && rc.SourceGroupID == warmup.GroupID(generation, master, cfg.ShardID)
-		}
-		slave := config.Regions[0].ID
-		if slave == master {
-			slave = config.Regions[1].ID
-		}
-		return len(rc.TargetRegions) == 1 && rc.TargetRegions[0] == slave
-	default:
-		// Cold-bootstrap activation currently supports at most two regions.
+	master := config.MasterRegion()
+	if cfg.Region != master {
+		return rc.SourceRegion == master && rc.SourceGroupID == warmup.GroupID(generation, master, cfg.ShardID) &&
+			len(rc.TargetRegions) == 0
+	}
+	if rc.SourceRegion != "" || len(rc.TargetRegions) != len(config.Regions)-1 {
 		return false
 	}
+	for _, region := range config.Regions {
+		if region.ID != master && !slices.Contains(rc.TargetRegions, region.ID) {
+			return false
+		}
+	}
+	return true
 }

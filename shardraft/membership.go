@@ -97,7 +97,7 @@ func (n *Instance) ChangeMembership(ctx context.Context, change MembershipChange
 	if !n.Status().Running {
 		return nil, unavailable("instance is not running")
 	}
-	r := request{ctx: ctx, change: &change, reply: make(chan result, 1)}
+	r := request{ctx: ctx, change: &change, capability: n.membershipCapability(ctx, change), reply: make(chan result, 1)}
 	select {
 	case n.requests <- r:
 	case <-ctx.Done():
@@ -233,6 +233,14 @@ func (n *Instance) proposeMembership(id requestID, p *pendingRequest) {
 	}
 	if n.proposalTerm != s.Term {
 		n.proposing = nil
+	}
+	if n.enableIndex > n.applied && n.proposalTerm == s.Term {
+		fail(unavailable("idempotency enablement is pending"))
+		return
+	}
+	if n.idempotencyEnabled && c.Action != "remove" && !p.capability {
+		fail(status.Error(codes.FailedPrecondition, "membership change requires matching idempotency_v1 capability"))
+		return
 	}
 	if n.proposing != nil {
 		if *n.proposing == c {

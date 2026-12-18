@@ -31,7 +31,7 @@ func VerifyBatch(ctx context.Context, in io.Reader, client BatchGetClient, opts 
 func (b *batch) verifyLatest(ctx context.Context, client BatchGetClient) error {
 	request := &pb.BatchGetRequest{Items: make([]*pb.GetRequest, 0, len(b.items))}
 	for _, item := range b.items {
-		request.Items = append(request.Items, &pb.GetRequest{Key: item.Key})
+		request.Items = append(request.Items, &pb.GetRequest{Key: item.Key, Hints: &pb.RoutingHints{LocalOnly: true}})
 	}
 	backoff := 10 * time.Millisecond
 	for ctx.Err() == nil {

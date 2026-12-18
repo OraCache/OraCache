@@ -19,7 +19,6 @@ jobs:
           cache: true
           cache-dependency-path: |
             go.sum
-            gen/go.sum
             cmd/oracache/go.sum
             integration/e2e/go.sum
             Makefile
@@ -61,7 +60,6 @@ jobs:
           cache: true
           cache-dependency-path: |
             go.sum
-            gen/go.sum
             cmd/oracache/go.sum
             integration/e2e/go.sum
             Makefile

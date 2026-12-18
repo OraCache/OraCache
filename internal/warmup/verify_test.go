@@ -38,8 +38,8 @@ func TestVerifyBatchGroupsByPartitionAndBoundsPayload(t *testing.T) {
 		wantPartition := partition.Of(req.Items[0].Key, partitions)
 		out := &pb.BatchGetResponse{}
 		for _, item := range req.Items {
-			if seen[item.Key] || partition.Of(item.Key, partitions) != wantPartition || item.Rev != 0 {
-				t.Fatalf("expected a unique, latest row in Partition %d, got %v", wantPartition, item)
+			if seen[item.Key] || partition.Of(item.Key, partitions) != wantPartition || item.Rev != 0 || !item.GetHints().GetLocalOnly() {
+				t.Fatalf("expected a unique, latest, local-only row in Partition %d, got %v", wantPartition, item)
 			}
 			seen[item.Key] = true
 			out.Items = append(out.Items, &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_HIT, Rev: 1, LatestRev: 1, Data: value})
