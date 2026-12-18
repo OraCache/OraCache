@@ -65,6 +65,10 @@ func (w *snapshotBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func (n *Instance) awaitingBootstrapCheckpoint() bool {
+	return n.cfg.SnapshotOnBootstrap && n.snapshotIndex == 0
+}
+
 // CheckpointByteLimit returns the space available for a checkpoint in a Raft
 // message. A zero transport limit selects DefaultMaxWireBytes.
 func CheckpointByteLimit(maxWireBytes int64) int64 {
@@ -79,7 +83,8 @@ func CheckpointByteLimit(maxWireBytes int64) int64 {
 
 func (n *Instance) maybeCheckpoint() error {
 	// A new learner rejects a snapshot from before its membership change.
-	due := n.applied-n.snapshotIndex >= n.cfg.SnapshotEntries || (n.snapshotIndex > 0 && n.configIndex > n.snapshotIndex)
+	bootstrap := n.awaitingBootstrapCheckpoint() && n.configIndex > 0
+	due := bootstrap || n.applied-n.snapshotIndex >= n.cfg.SnapshotEntries || (n.snapshotIndex > 0 && n.configIndex > n.snapshotIndex)
 	if !due || n.checkpointDone != nil {
 		return nil
 	}

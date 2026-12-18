@@ -3,8 +3,11 @@ package store
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
+
+	"github.com/OraCache/oracache/internal/partition"
 )
 
 func TestCheckpointRestorePreservesEverything(t *testing.T) {
@@ -79,6 +82,66 @@ func TestRestoreRejectsBadCheckpointsAndKeepsState(t *testing.T) {
 	after, _ := s.Checkpoint()
 	if !bytes.Equal(good, after) {
 		t.Fatal("failed restore modified the store")
+	}
+}
+
+func TestWriteCheckpointRoundTripsThroughRestore(t *testing.T) {
+	src := newStore(t, Config{})
+	put(t, src, "a", "one", nil)
+	put(t, src, "b", "two", nil)
+	if _, err := src.PutWithExpiration("ttl", []byte("expiry"), nil, 1234); err != nil {
+		t.Fatal(err)
+	}
+	put(t, src, "a", "three", nil)
+	var data bytes.Buffer
+
+	if err := src.WriteCheckpoint(&data); err != nil {
+		t.Fatal(err)
+	}
+
+	dst := newStore(t, Config{})
+	if err := dst.Restore(data.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	want, err := src.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := dst.Checkpoint()
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("checkpoint round trip failed: %v", err)
+	}
+}
+
+func TestRestorePartitionRejectsForeignKeysWithoutChangingState(t *testing.T) {
+	const key = "some-key"
+	const partitionCount = 2
+	otherPartition := (partition.Of(key, partitionCount) + 1) % partitionCount
+	src := newStore(t, Config{})
+	put(t, src, key, "seed", nil)
+	data, err := src.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := newStore(t, Config{})
+	put(t, dst, "preserved", "data", nil)
+
+	err = dst.RestorePartition(data, otherPartition, partitionCount, 1)
+
+	if err == nil || dst.Peek("preserved", 0).Status != GetHit || dst.Peek(key, 0).Status != GetMiss {
+		t.Fatalf("restore accepted a foreign key or changed existing data: %v", err)
+	}
+}
+
+func TestRestorePartitionRejectsRowCountMismatch(t *testing.T) {
+	dst := newStore(t, Config{})
+	empty, err := dst.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := dst.RestorePartition(empty, 0, 1, 1); err == nil {
+		t.Fatal("restore accepted empty data for a nonempty partition")
 	}
 }
 
@@ -165,5 +228,43 @@ func TestFrozenCheckpointSurvivesMutationsAndRestore(t *testing.T) {
 	}
 	if r := put(t, s, "key", "five", nil); r.Rev != 6 {
 		t.Fatal(r)
+	}
+}
+
+func TestBootstrapExpirationPreservesExistingDeadlinesAndLRU(t *testing.T) {
+	s, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put("oldest", []byte("x"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PutWithExpiration("newest", []byte("y"), nil, 2000); err != nil {
+		t.Fatal(err)
+	}
+	data, err := s.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Restore(data); err != nil {
+		t.Fatal(err)
+	}
+	s.InitializeBootstrapExpiration(1000)
+	data, err = s.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved checkpoint
+	if err := json.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if len(saved.Keys) != 2 ||
+		saved.Keys[0].Key != "newest" || saved.Keys[0].ExpiresAt != 2000 ||
+		saved.Keys[1].Key != "oldest" || saved.Keys[1].ExpiresAt != 1000 {
+		t.Fatalf("wrong LRU order or deadlines: %+v", saved.Keys)
+	}
+	expired, err := s.Expire(1000, 2)
+	if err != nil || len(expired) != 1 || expired[0] != "oldest" {
+		t.Fatalf("expired keys = %v, %v, want only oldest", expired, err)
 	}
 }

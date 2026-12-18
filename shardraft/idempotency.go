@@ -65,7 +65,7 @@ func (op operation) maintenance() bool { return op == opEnableIdempotency || op 
 func (n *Instance) validatePartition(req proto.Message) error {
 	count := n.cfg.PartitionCount
 	if count == 0 {
-		return nil // instances with no idempotency policy reject before proposal
+		return nil // the caller validates partition routing
 	}
 	check := func(key string) error {
 		if partition.Of(key, count) != n.cfg.ShardID {

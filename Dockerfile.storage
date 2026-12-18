@@ -6,11 +6,13 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY gen ./gen
 COPY cmd/storage-node ./cmd/storage-node
+COPY cmd/oracache-warmup ./cmd/oracache-warmup
 COPY internal ./internal
 COPY shardraft ./shardraft
-RUN CGO_ENABLED=0 go build -trimpath -o /storage-node ./cmd/storage-node
+RUN CGO_ENABLED=0 go build -trimpath -o /out/ ./cmd/storage-node ./cmd/oracache-warmup
 
 FROM scratch
-COPY --from=build /storage-node /storage-node
+COPY --from=build /out/ /
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 USER 65532:65532
 ENTRYPOINT ["/storage-node"]

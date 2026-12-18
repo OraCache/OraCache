@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"math"
+
+	"github.com/OraCache/oracache/internal/partition"
 )
 
 const checkpointFormat = 2
@@ -97,31 +99,87 @@ func (s *Store) CaptureCheckpoint() func(context.Context, io.Writer) error {
 	}
 }
 
+// InitializeBootstrapExpiration gives restored keys without a deadline their
+// initial TTL and returns the number of updated keys. Call it before
+// publishing the first Raft snapshot.
+func (s *Store) InitializeBootstrapExpiration(deadline int64) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var updated int64
+	for _, e := range s.entries {
+		if e.expiresAt == 0 {
+			e.expiresAt = deadline
+			updated++
+		}
+	}
+	return updated
+}
+
 func (s *Store) Checkpoint() ([]byte, error) {
 	var buf bytes.Buffer
 	err := s.CaptureCheckpoint()(context.Background(), &buf)
 	return buf.Bytes(), err
 }
 
+// WriteCheckpoint writes the same checkpoint format as Checkpoint one key at a
+// time while holding the Store lock. Callers must discard partial output if
+// writing fails.
+func (s *Store) WriteCheckpoint(w io.Writer) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	encoder := json.NewEncoder(w)
+	if _, err := fmt.Fprintf(w, `{"format":%d,"config":`, checkpointFormat); err != nil {
+		return fmt.Errorf("write checkpoint header: %w", err)
+	}
+	if err := encoder.Encode(s.cfg); err != nil {
+		return fmt.Errorf("write checkpoint config: %w", err)
+	}
+	if _, err := fmt.Fprintf(w, `,"seq":%d,"keys":[`, s.seq); err != nil {
+		return fmt.Errorf("write checkpoint sequence: %w", err)
+	}
+	for el := s.lru.Front(); el != nil; el = el.Next() {
+		if el.Prev() != nil {
+			if _, err := io.WriteString(w, ","); err != nil {
+				return fmt.Errorf("write checkpoint separator: %w", err)
+			}
+		}
+		if err := encoder.Encode(checkpointEntry(el.Value.(*entry))); err != nil {
+			return fmt.Errorf("write checkpoint entry: %w", err)
+		}
+	}
+	if _, err := io.WriteString(w, "]}"); err != nil {
+		return fmt.Errorf("write checkpoint footer: %w", err)
+	}
+	return nil
+}
+
+func checkpointEntry(e *entry) checkpointKey {
+	k := checkpointKey{Key: e.key, Versions: make([]checkpointVersion, len(e.versions)), ExpiresAt: e.expiresAt}
+	for i, v := range e.versions {
+		k.Versions[i] = checkpointVersion{Rev: v.Rev, Data: v.Data}
+	}
+	return k
+}
+
 // Restore validates data completely and then replaces the whole state. On any
 // error the current state is untouched. The checkpoint must have been taken
 // with the same Config, otherwise eviction would no longer be deterministic.
 func (s *Store) Restore(data []byte) error {
-	return s.restore(data, restoreLocal)
+	return s.restore(data, restoreLocal, nil)
 }
 
 // RestoreReplica restores a replica's local checkpoint without enforcing the
 // memory budget. Only the master decides which replicated contents to evict.
 // Structural and configuration validation remains unchanged.
 func (s *Store) RestoreReplica(data []byte) error {
-	return s.restore(data, restoreLocalReplica)
+	return s.restore(data, restoreLocalReplica, nil)
 }
 
 // ImportReplicationSnapshot installs a master's snapshot using the receiver's
 // version and value limits. The master's memory budget determines key evictions,
 // just as it does when applying individual mutations.
 func (s *Store) ImportReplicationSnapshot(data []byte) error {
-	return s.restore(data, importReplicationSnapshot)
+	return s.restore(data, importReplicationSnapshot, nil)
 }
 
 type checkpointRestoreMode uint8
@@ -132,7 +190,21 @@ const (
 	importReplicationSnapshot
 )
 
-func (s *Store) restore(data []byte, mode checkpointRestoreMode) error {
+type snapshotPartition struct {
+	id, count uint32
+	rows      int64
+}
+
+// RestorePartition restores a cold-bootstrap checkpoint only if its keys and
+// row count match the expected partition. On error the Store is unchanged.
+func (s *Store) RestorePartition(data []byte, partitionID, partitionCount uint32, expectedRows int64) error {
+	if partitionID >= partitionCount || partitionCount > partition.DefaultCount || expectedRows < 0 {
+		return fmt.Errorf("store: invalid checkpoint partition or row count")
+	}
+	return s.restore(data, restoreLocal, &snapshotPartition{id: partitionID, count: partitionCount, rows: expectedRows})
+}
+
+func (s *Store) restore(data []byte, mode checkpointRestoreMode, target *snapshotPartition) error {
 	var c checkpoint
 	if err := json.Unmarshal(data, &c); err != nil {
 		return fmt.Errorf("store: decode checkpoint: %w", err)
@@ -147,15 +219,21 @@ func (s *Store) restore(data []byte, mode checkpointRestoreMode) error {
 	} else if c.Config != s.cfg {
 		return fmt.Errorf("store: checkpoint config %+v differs from store config %+v", c.Config, s.cfg)
 	}
+	if target != nil && int64(len(c.Keys)) != target.rows {
+		return fmt.Errorf("store: checkpoint has %d rows, expected %d", len(c.Keys), target.rows)
+	}
 	entries := make(map[string]*entry, len(c.Keys))
 	lru := list.New()
 	var used, trimmedBytes int64
-	for _, k := range c.Keys {
+	for i, k := range c.Keys {
 		if k.Key == "" || entries[k.Key] != nil {
 			return fmt.Errorf("store: checkpoint has an empty or duplicate key")
 		}
+		if target != nil && partition.Of(k.Key, target.count) != target.id {
+			return fmt.Errorf("store: checkpoint entry %d belongs to another partition", i+1)
+		}
 		if n := len(k.Versions); n == 0 || n > c.Config.MaxVersions {
-			return fmt.Errorf("store: checkpoint entry has %d versions", n)
+			return fmt.Errorf("store: checkpoint entry %d has %d versions", i+1, n)
 		}
 		if k.ExpiresAt < 0 {
 			return fmt.Errorf(
@@ -166,17 +244,17 @@ func (s *Store) restore(data []byte, mode checkpointRestoreMode) error {
 		e := &entry{key: k.Key, expiresAt: k.ExpiresAt}
 		first := max(0, len(k.Versions)-s.cfg.MaxVersions)
 		var prev uint64
-		for i, v := range k.Versions {
+		for versionIndex, v := range k.Versions {
 			if v.Rev <= prev || v.Rev > c.Seq || len(v.Data) > c.Config.MaxValueBytes {
-				return fmt.Errorf("store: checkpoint entry has an invalid version")
+				return fmt.Errorf("store: checkpoint entry %d has an invalid version", i+1)
 			}
 			prev = v.Rev
-			if i < first {
+			if versionIndex < first {
 				trimmedBytes += int64(versionOverhead + len(v.Data))
 				continue
 			}
 			if len(v.Data) > s.cfg.MaxValueBytes {
-				return fmt.Errorf("store: checkpoint key %q exceeds the receiver's value limit", k.Key)
+				return fmt.Errorf("store: checkpoint entry %d exceeds the receiver's value limit", i+1)
 			}
 			e.versions = append(e.versions, Version{Rev: v.Rev, Data: v.Data})
 		}
@@ -188,7 +266,7 @@ func (s *Store) restore(data []byte, mode checkpointRestoreMode) error {
 	sourceBytes := used + trimmedBytes
 	if mode != restoreLocalReplica &&
 		sourceBytes > c.Config.MaxBytes &&
-		!(len(entries) == 1 && len(c.Keys[0].Versions) == 1) {
+		!(target == nil && len(entries) == 1 && len(c.Keys[0].Versions) == 1) {
 		return fmt.Errorf("store: checkpoint uses %d bytes, over the %d limit", sourceBytes, c.Config.MaxBytes)
 	}
 

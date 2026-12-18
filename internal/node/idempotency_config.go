@@ -13,17 +13,13 @@ import (
 // IdempotencyConfig opts this binary into idempotency_v1. A Raft Group
 // enables it only after confirming matching settings on every member.
 type IdempotencyConfig struct {
-	Enabled        bool
-	PartitionCount uint32 // zero selects the standalone profile (one Partition)
-	MaxBytes       int64  // zero selects 8 MiB
+	Enabled  bool
+	MaxBytes int64 // zero selects 8 MiB
 }
 
-func (c IdempotencyConfig) policy(shard uint32, wire int64, sc store.Config, rc replication.Config) (string, IdempotencyConfig, error) {
+func (c IdempotencyConfig) policy(wire int64, sc store.Config, rc replication.Config) (string, int64, error) {
 	if !c.Enabled {
-		return "", IdempotencyConfig{}, nil
-	}
-	if c.PartitionCount == 0 {
-		c.PartitionCount = 1
+		return "", 0, nil
 	}
 	if c.MaxBytes == 0 {
 		c.MaxBytes = 8 << 20
@@ -31,32 +27,39 @@ func (c IdempotencyConfig) policy(shard uint32, wire int64, sc store.Config, rc 
 	if wire == 0 {
 		wire = shardraft.DefaultMaxWireBytes
 	}
-	if shard >= c.PartitionCount || c.MaxBytes < 1 || c.MaxBytes > 64<<20 {
-		return "", c, fmt.Errorf("idempotency: invalid Partition or registry limit")
+	if c.MaxBytes < 1 || c.MaxBytes > 64<<20 {
+		return "", 0, fmt.Errorf("idempotency: invalid registry limit")
 	}
 	// A JSON key byte can expand sixfold; Store's existing per-key/version
 	// charges cover the fixed JSON fields. Reserve for membership history,
 	// transport and envelope before assigning the registry its own budget.
 	reserved := (8 << 20) + c.MaxBytes
 	if wire <= reserved {
-		return "", c, fmt.Errorf("idempotency: registry budget exceeds Raft snapshot limit")
+		return "", 0, fmt.Errorf("idempotency: registry budget exceeds Raft snapshot limit")
 	}
 	remaining := wire - reserved
 	if sc.MaxBytes > remaining/6 {
-		return "", c, fmt.Errorf("idempotency: Store and registry budgets exceed Raft snapshot limit")
+		return "", 0, fmt.Errorf("idempotency: Store and registry budgets exceed Raft snapshot limit")
 	}
 	remaining -= 6 * sc.MaxBytes
 	if len(rc.TargetRegions) != 0 && rc.OutboxBytesLimit > remaining {
-		return "", c, fmt.Errorf("idempotency: outbox budget exceeds Raft snapshot limit")
+		return "", 0, fmt.Errorf("idempotency: outbox budget exceeds Raft snapshot limit")
+	}
+	// Keep the v1 fingerprint used by existing groups and snapshots. The
+	// legacy field retains its original default. Routing uses the CP view.
+	type v1Settings struct {
+		Enabled        bool
+		PartitionCount uint32
+		MaxBytes       int64
 	}
 	settings, err := json.Marshal(struct {
-		Idempotency IdempotencyConfig
+		Idempotency v1Settings
 		Store       store.Config
 		Replication replication.Config
 		Wire        int64
-	}{c, sc, rc, wire})
+	}{v1Settings{Enabled: c.Enabled, PartitionCount: 1, MaxBytes: c.MaxBytes}, sc, rc, wire})
 	if err != nil {
-		return "", c, err
+		return "", 0, err
 	}
-	return fmt.Sprintf("idempotency_v1/write-fields:%x", sha256.Sum256(settings)), c, nil
+	return fmt.Sprintf("idempotency_v1/write-fields:%x", sha256.Sum256(settings)), c.MaxBytes, nil
 }

@@ -2,6 +2,8 @@ package gateway_test
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -10,6 +12,7 @@ import (
 	"github.com/OraCache/oracache/internal/cpconfig"
 	"github.com/OraCache/oracache/internal/cpconfig/cpconfigtest"
 	"github.com/OraCache/oracache/internal/gateway"
+	"github.com/OraCache/oracache/internal/warmup"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -23,6 +26,7 @@ type fakeNode struct {
 	calls int
 	err   error
 	rev   uint64
+	data  []byte
 }
 
 func (f *fakeNode) Put(context.Context, *pb.PutRequest, ...grpc.CallOption) (*pb.PutResponse, error) {
@@ -42,7 +46,7 @@ func (f *fakeNode) Get(ctx context.Context, r *pb.GetRequest, o ...grpc.CallOpti
 	if f.err != nil {
 		return nil, f.err
 	}
-	return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_HIT, Rev: f.rev}, nil
+	return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_HIT, Rev: f.rev, LatestRev: f.rev, Data: f.data}, nil
 }
 
 func (f *fakeNode) BatchGet(ctx context.Context, r *pb.BatchGetRequest, opts ...grpc.CallOption) (*pb.BatchGetResponse, error) {
@@ -68,7 +72,7 @@ func TestForwarderHonorsLocalOnlyWhenReplicaReadsArePaused(t *testing.T) {
 	if err := router.ApplyView(view); err != nil {
 		t.Fatal(err)
 	}
-	masterNode, localNode := &fakeNode{rev: 2}, &fakeNode{rev: 2}
+	masterNode, localNode := &fakeNode{rev: 2, data: []byte("a")}, &fakeNode{rev: 2, data: []byte("a")}
 	connections := map[string]*fakeNode{
 		view.Nodes[0].Address: masterNode,
 		view.Nodes[2].Address: localNode,
@@ -87,11 +91,24 @@ func TestForwarderHonorsLocalOnlyWhenReplicaReadsArePaused(t *testing.T) {
 	if _, err := f.BatchGet(t.Context(), batch); status.Code(err) != codes.Unavailable {
 		t.Fatalf("mixed BatchGet must stay local: %v", err)
 	}
+	verify := func(ctx context.Context) error {
+		const dump = `{"key":"local","data":"YQ=="}` + "\n"
+		return warmup.VerifyBatch(ctx, strings.NewReader(dump), warmupVerificationClient{f}, warmup.BatchOptions{Partitions: 1, Rows: 1})
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Millisecond)
+	defer cancel()
+	if err := verify(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("warmup verification while local reads are paused: %v, want deadline exceeded", err)
+	}
 	if dials != 0 {
 		t.Fatalf("local-only requests dialed a node %d times", dials)
 	}
 	if out, err := f.Get(t.Context(), ordinaryGet); err != nil || out.GetServedBy().GetRegion() != "eu" {
 		t.Fatalf("ordinary Get should fall back to master: %v, %v", out, err)
+	}
+	if out, err := f.BatchGet(t.Context(), &pb.BatchGetRequest{Items: []*pb.GetRequest{ordinaryGet}}); err != nil ||
+		len(out.GetItems()) != 1 || masterNode.calls != 2 || localNode.calls != 0 {
+		t.Fatalf("ordinary BatchGet should fall back to master: %v, %v", out, err)
 	}
 	local.ReplicationReadPaused, local.Readable = false, true
 	if err := router.ApplyView(view); err != nil {
@@ -100,6 +117,16 @@ func TestForwarderHonorsLocalOnlyWhenReplicaReadsArePaused(t *testing.T) {
 	if out, err := f.BatchGet(t.Context(), batch); err != nil || len(out.GetItems()) != 2 || localNode.calls != 2 {
 		t.Fatalf("local-only batch after resume: %v, %v", out, err)
 	}
+	if err := verify(t.Context()); err != nil {
+		t.Fatalf("warmup verification after local reads resume: %v", err)
+	}
+}
+
+type warmupVerificationClient struct{ forwarder *gateway.Forwarder }
+
+func (c warmupVerificationClient) BatchGet(ctx context.Context, req *pb.BatchGetRequest, _ ...grpc.CallOption) (*pb.BatchGetResponse, error) {
+	return c.forwarder.BatchGet(ctx, req)
+
 }
 
 func notLeader(t *testing.T, leaderAddr string) error {

@@ -2,6 +2,9 @@ package node
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
 	"testing"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
@@ -9,11 +12,37 @@ import (
 	spb "github.com/OraCache/oracache/gen/shardraft/v1"
 	"github.com/OraCache/oracache/internal/replication"
 	"github.com/OraCache/oracache/internal/store"
+	"github.com/OraCache/oracache/shardraft"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestIdempotencyPolicyMatchesExistingSinglePartitionGroups(t *testing.T) {
+	s, err := store.New(store.Config{MaxBytes: 16 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := s.Config()
+	legacy, err := json.Marshal(struct {
+		Idempotency json.RawMessage
+		Store       store.Config
+		Replication replication.Config
+		Wire        int64
+	}{
+		json.RawMessage(`{"Enabled":true,"PartitionCount":1,"MaxBytes":8388608}`),
+		cfg, replication.Config{}, shardraft.DefaultMaxWireBytes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("idempotency_v1/write-fields:%x", sha256.Sum256(legacy))
+	got, budget, err := (IdempotencyConfig{Enabled: true}).policy(0, cfg, replication.Config{})
+	if err != nil || budget != 8<<20 || got != want {
+		t.Fatalf("policy = %s, budget = %d, error = %v, want %s and 8 MiB", got, budget, err, want)
+	}
+}
 
 func TestIdempotentPutReplaysAfterCheckpoint(t *testing.T) {
 	newMachine := func() *StateMachine {

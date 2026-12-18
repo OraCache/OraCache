@@ -17,7 +17,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,13 +32,12 @@ import (
 	"github.com/OraCache/oracache/internal/replication"
 	"github.com/OraCache/oracache/internal/store"
 	"github.com/OraCache/oracache/internal/ttl"
+	"github.com/OraCache/oracache/internal/warmup"
 	"github.com/OraCache/oracache/shardraft"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.etcd.io/raft/v3"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/status"
 )
 
 const DefaultTTL = 5 * time.Minute
@@ -76,37 +75,45 @@ type Config struct {
 	Store       store.Config
 	Replication replication.Config
 	Idempotency IdempotencyConfig
-	TTL         time.Duration
+	// An operator-pinned Store checkpoint for the sole voter of a new group.
+	BootstrapSnapshot       string
+	BootstrapSnapshotSHA256 string
+	// A local manifest and the pinned generation for partitioned bootstrap.
+	BootstrapManifest   string
+	BootstrapGeneration string
+	TTL                 time.Duration
 
 	// Zero values select shardraft defaults.
-	TickInterval     time.Duration
-	ElectionTicks    int
-	RequestTimeout   time.Duration
-	SnapshotEntries  uint64
-	MaxRaftWireBytes int64
+	TickInterval        time.Duration
+	ElectionTicks       int
+	RequestTimeout      time.Duration
+	SnapshotEntries     uint64
+	MaxRaftWireBytes    int64
+	SnapshotSendTimeout time.Duration
 
 	Logger *slog.Logger
 }
 
 // Node is one storage-node module. Create with New, run with Run.
 type Node struct {
-	cfg        Config
-	log        *slog.Logger
-	store      *store.Store
-	machine    *StateMachine
-	inst       *shardraft.Instance
-	grpcLis    net.Listener
-	raftLis    net.Listener
-	httpSrv    *http.Server
-	grpcSrv    *grpc.Server
-	agent      *cpagent.Agent
-	cpConn     *grpc.ClientConn
-	httpCli    *http.Client
-	once       sync.Once
-	senders    []*replication.Sender
-	ttlBatcher *ttl.Batcher
-	ttlExpirer *ttl.Expirer
-	reads      *ttl.Buffer
+	cfg                     Config
+	log                     *slog.Logger
+	store                   *store.Store
+	machine                 *StateMachine
+	inst                    *shardraft.Instance
+	grpcLis                 net.Listener
+	raftLis                 net.Listener
+	httpSrv                 *http.Server
+	grpcSrv                 *grpc.Server
+	agent                   *cpagent.Agent
+	cpConn                  *grpc.ClientConn
+	httpCli                 *http.Client
+	once                    sync.Once
+	senders                 []*replication.Sender
+	ttlBatcher              *ttl.Batcher
+	ttlExpirer              *ttl.Expirer
+	reads                   *ttl.Buffer
+	bootstrapPartitionCount uint32
 }
 
 // New validates the configuration, binds the listeners and builds the store and
@@ -123,6 +130,22 @@ func New(cfg Config) (*Node, error) {
 	}
 	if len(cfg.Replication.TargetRegions) != 0 && cfg.CPAddr == "" {
 		return nil, errors.New("node: outgoing replication requires Control Plane discovery")
+	}
+	bootstrap := cfg.BootstrapManifest != "" || cfg.BootstrapSnapshot != ""
+	if bootstrap && (cfg.Join || len(cfg.Peers) != 1) {
+		return nil, errors.New("node: bootstrap snapshot requires a new single-voter group")
+	}
+	if (cfg.BootstrapSnapshot == "") != (cfg.BootstrapSnapshotSHA256 == "") {
+		return nil, errors.New("node: bootstrap snapshot and SHA-256 must be set together")
+	}
+	if (cfg.BootstrapManifest == "") != (cfg.BootstrapGeneration == "") || (cfg.BootstrapManifest != "" && cfg.BootstrapSnapshot != "") {
+		return nil, errors.New("node: provide a manifest with its generation, or a standalone snapshot with its SHA-256")
+	}
+	if strings.HasPrefix(cfg.GroupID, warmup.GroupIDPrefix) && !cfg.Join && cfg.BootstrapManifest == "" {
+		return nil, errors.New("node: a warmup Raft group requires the manifest on its first voter")
+	}
+	if err := validateWarmupReplicationSource(cfg); err != nil {
+		return nil, err
 	}
 	if limit := shardraft.CheckpointByteLimit(cfg.MaxRaftWireBytes); len(cfg.Replication.TargetRegions) != 0 && limit > 0 {
 		// Leave room for the Store and metadata, including on shards with a
@@ -175,12 +198,16 @@ func New(cfg Config) (*Node, error) {
 	if n.store, err = store.New(cfg.Store); err != nil {
 		return nil, err
 	}
-	policy, idem, err := cfg.Idempotency.policy(cfg.ShardID, cfg.MaxRaftWireBytes, n.store.Config(), cfg.Replication)
+	policy, registryBytes, err := cfg.Idempotency.policy(cfg.MaxRaftWireBytes, n.store.Config(), cfg.Replication)
 	if err != nil {
 		return nil, err
 	}
-	n.cfg.Idempotency = idem
-	n.httpCli = &http.Client{Timeout: 2 * time.Second}
+	if bootstrap {
+		if err := n.restoreBootstrap(); err != nil {
+			return nil, fmt.Errorf("node: restore bootstrap snapshot: %w", err)
+		}
+	}
+	n.httpCli = &http.Client{Timeout: max(2*time.Second, cfg.SnapshotSendTimeout)}
 	transport, err := shardraft.NewHTTPTransport(addrs, n.httpCli)
 	if err != nil {
 		return nil, err
@@ -208,10 +235,12 @@ func New(cfg Config) (*Node, error) {
 		PeerID: cfg.PeerID, Peers: raftPeers, Join: cfg.Join, ReadMode: cfg.ReadMode,
 		TickInterval: cfg.TickInterval, ElectionTicks: cfg.ElectionTicks,
 		RequestTimeout: cfg.RequestTimeout, SnapshotEntries: cfg.SnapshotEntries, MaxWireBytes: cfg.MaxRaftWireBytes,
-		IdempotencyPolicy: policy, IdempotencyBytes: idem.MaxBytes, PartitionCount: idem.PartitionCount,
-		Observer: raftMetrics,
-		Logger:   &raft.DefaultLogger{Logger: log.New(io.Discard, "", 0)},
-		TTL:      cfg.TTL,
+		IdempotencyPolicy: policy, IdempotencyBytes: registryBytes,
+		SnapshotOnBootstrap: bootstrap,
+		SnapshotSendTimeout: cfg.SnapshotSendTimeout,
+		Observer:            raftMetrics,
+		Logger:              &raft.DefaultLogger{Logger: log.New(io.Discard, "", 0)},
+		TTL:                 cfg.TTL,
 	}, sm, transport)
 	if err != nil {
 		return nil, err
@@ -291,11 +320,9 @@ func New(cfg Config) (*Node, error) {
 		_ = json.NewEncoder(w).Encode(n.inst.Status())
 	})
 	n.httpSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	interceptors := []grpc.UnaryServerInterceptor{cpmetrics.CacheRPCInterceptor(metrics.Prometheus()), n.identifyProtectedResult}
-	if n.agent != nil {
-		interceptors = append(interceptors, n.requireMasterForWrites)
-	}
-	n.grpcSrv = grpc.NewServer(grpc.MaxRecvMsgSize(16<<20), grpc.ChainUnaryInterceptor(interceptors...))
+	n.grpcSrv = grpc.NewServer(grpc.MaxRecvMsgSize(16<<20), grpc.ChainUnaryInterceptor(
+		cpmetrics.CacheRPCInterceptor(metrics.Prometheus()), n.requireCacheRoute, n.identifyProtectedResult,
+	))
 	pb.RegisterCacheGatewayServer(n.grpcSrv, shardraft.GatewayServer(n.inst))
 	membershipv1.RegisterMembershipAdminServer(n.grpcSrv, &membershipServer{n: n})
 	spb.RegisterReadBatchServiceServer(n.grpcSrv, ttlReceiver)
@@ -318,6 +345,12 @@ func New(cfg Config) (*Node, error) {
 		}
 		n.senders = append(n.senders, sender)
 	}
+	if bootstrap {
+		if err := n.claimBootstrap(); err != nil {
+			n.shutdown()
+			return nil, fmt.Errorf("node: claim cold bootstrap: %w", err)
+		}
+	}
 	return n, nil
 }
 
@@ -339,56 +372,22 @@ func (n *Node) Status() shardraft.Status { return n.inst.Status() }
 // mutate it, because only Raft apply may change replicated state.
 func (n *Node) Store() *store.Store { return n.store }
 
-// Read the last accepted topology from memory. Raft still decides whether
-// this node may propose and commit a write.
-func (n *Node) requireMasterForWrites(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-	switch info.FullMethod {
-	case pb.CacheGateway_Put_FullMethodName, pb.CacheGateway_BatchPut_FullMethodName, pb.CacheGateway_Delete_FullMethodName:
-		config := n.agent.Config()
-		if config == nil {
-			return nil, status.Error(codes.Unavailable, "storage node has not received its Control Plane configuration")
-		}
-		if shardraft.HasIdempotencyKey(req) {
-			if count := n.cfg.Idempotency.PartitionCount; count != 0 && count != config.PartitionCount {
-				return nil, status.Error(codes.FailedPrecondition, "idempotency_v1 Partition count differs from Control Plane configuration")
-			}
-		}
-		if config.MasterRegion() != n.cfg.Region {
-			return nil, status.Error(codes.FailedPrecondition, "client writes require the master region")
-		}
-		node, assigned := config.NodeByID(n.cfg.NodeID)
-		assignment, placed := config.Assignment(n.cfg.Region, n.cfg.ShardID)
-		if assigned && (node.Region != n.cfg.Region || node.State == cpconfig.NodeStateDraining) {
-			return nil, status.Error(codes.FailedPrecondition, "storage node has no active placement for this partition")
-		}
-		member := false
-		if n.inst != nil {
-			for _, peer := range n.inst.Membership().Members {
-				if peer.ID == n.cfg.PeerID && peer.NodeID == n.cfg.NodeID && peer.Voter {
-					member = true
-					break
-				}
-			}
-		} else {
-			member = assigned && placed && slices.Contains(assignment.ReplicaNodeIDs, n.cfg.NodeID)
-		}
-		if !member {
-			return nil, status.Error(codes.FailedPrecondition, "storage node has no active placement for this partition")
-		}
-	}
-	return handler(ctx, req)
-}
-
 // PartitionStatuses implements cpagent.StatusProvider with the actual status.
 func (n *Node) PartitionStatuses(context.Context) ([]*controlplanev1.PartitionStatus, error) {
 	s, m := n.inst.HeartbeatState()
+	ready := s.Ready && s.Running
+	if n.agent != nil {
+		config := n.agent.Config()
+		ready = ready && config != nil && (n.bootstrapPartitionCount == 0 || n.bootstrapPartitionCount == config.PartitionCount) &&
+			n.warmupReplicationReady(config)
+	}
 	ps := &controlplanev1.PartitionStatus{
 		PartitionId:  s.ShardID,
 		Role:         protoRole(s.Role),
 		Term:         s.Term,
 		CommitIndex:  s.CommitIndex,
 		AppliedIndex: s.AppliedIndex,
-		Ready:        s.Ready && s.Running && (n.agent == nil || n.agent.Config() != nil),
+		Ready:        ready,
 	}
 	if s.LeaderID != 0 {
 		for _, member := range m.Members {
