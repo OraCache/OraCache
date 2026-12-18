@@ -549,7 +549,8 @@ func (n *Node) shutdown() {
 	})
 }
 
-// Use the last known placement from the Control Plane.
+// Use the last observed voters, falling back to bootstrap addresses until
+// the destination has reported its Raft membership.
 func (n *Node) replicationAddresses(target string) []string {
 	return n.replicationTargets(target, n.cfg.ShardID)
 }
@@ -566,6 +567,9 @@ func (n *Node) replicationTargets(target string, shard uint32) []string {
 	a, ok := c.Assignment(target, shard)
 	if !ok {
 		return nil
+	}
+	if voters := n.agent.ReplicationTargets(a.GroupID); voters != nil {
+		return voters.Addresses
 	}
 	var addresses []string
 	seen := make(map[string]bool)

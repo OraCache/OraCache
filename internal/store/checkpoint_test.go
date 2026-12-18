@@ -201,7 +201,9 @@ func TestFrozenCheckpointSurvivesMutationsAndRestore(t *testing.T) {
 	put(t, s, "key", "changed", nil)
 	s.Delete("key", 2)
 	s.Get("other", 0)
-	if err := s.ReplaceVersions("key", []Version{{Rev: 42, Data: []byte("replacement")}}); err != nil {
+	if err := s.ApplyReplicaBatch([]ReplicaChange{
+		{Key: "key", Version: Version{Rev: 42, Data: []byte("replacement")}, Retained: 1},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	s.Delete("other", 0)

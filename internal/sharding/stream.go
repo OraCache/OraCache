@@ -13,23 +13,22 @@ func (m *machine) destination(region string) bool {
 	return m.region == m.master && region != m.master && slices.Contains(m.regions, region)
 }
 
+// Include protobuf tags and length prefixes. Each event is immutable after
+// admission, so the encoded sizes of the repeated fields are additive.
+func pendingSize(events ...*spb.Event) int {
+	return proto.Size(&spb.Stream{Pending: events})
+}
+
 // Until the slowest region catches up, ACKs may grow every cursor without
 // freeing any events. Bound them by the new sequence, including varint growth.
-// Size the additional repeated field separately so admission never mutates s.
-func (m *machine) outboxSize(s *spb.Stream, next *spb.Event) int {
-	seq := s.Sequence
-	size := len(s.ProtoReflect().GetUnknown())
-	if next != nil {
-		seq = next.Sequence
-		size += proto.Size(&spb.Stream{Pending: []*spb.Event{next}})
-	}
+func (m *machine) streamHeaderSize(s *spb.Stream, seq uint64) int {
 	cursors := make(map[string]uint64, len(m.regions))
 	for _, region := range m.regions {
 		if region != m.master {
 			cursors[region] = seq
 		}
 	}
-	return size + proto.Size(&spb.Stream{Sequence: seq, Acknowledged: cursors, Pending: s.Pending})
+	return len(s.ProtoReflect().GetUnknown()) + proto.Size(&spb.Stream{Sequence: seq, Acknowledged: cursors})
 }
 
 // Scan in round-robin order. A switching bucket must not stall other streams.
@@ -87,6 +86,7 @@ func (m *machine) ack(b *bucket, a *spb.Ack) error {
 		}
 	}
 	for len(s.Pending) > 0 && s.Pending[0].Sequence <= through {
+		b.pendingBytes -= pendingSize(s.Pending[0])
 		s.Pending[0] = nil
 		s.Pending = s.Pending[1:]
 	}
@@ -96,30 +96,59 @@ func (m *machine) ack(b *bucket, a *spb.Ack) error {
 // A single write may evict keys in different buckets. Reserve every affected
 // stream before mutating the shared LRU, including space for delayed ACKs.
 func (m *machine) admit(events []*spb.Event) error {
-	if m.limit > 0 && len(m.regions) > 1 && m.pendingCount != nil && m.pendingCount.Load()+int64(len(events)) > int64(m.limit) {
-		return status.Error(codes.ResourceExhausted, "replication outbox is full")
+	required := len(events)
+	if m.ready {
+		required += len(m.staging.stream.Pending)
 	}
-	projected := make(map[uint32]*spb.Stream)
+	full := false
+	if m.limit > 0 && len(m.regions) > 1 && m.pendingCount != nil {
+		if len(events) > m.limit {
+			return status.Error(codes.ResourceExhausted, "event batch exceeds replication outbox limit")
+		}
+		full = m.pendingCount.Load()+int64(required) > int64(m.limit)
+	}
+	// A single import can evict many keys in the same bucket. Project just
+	// the new events without mutating counters until admission succeeds.
+	type projection struct {
+		sequence uint64
+		bytes    int
+	}
+	projected := make(map[uint32]projection)
 	for _, e := range events {
 		id := bucketID(e.Key)
 		b, err := m.lookup(id, m.local(e.Key))
 		if err != nil {
 			return err
 		}
-		stream := projected[id]
-		if stream == nil {
-			stream = &spb.Stream{Sequence: b.stream.Sequence, Pending: b.stream.Pending[:len(b.stream.Pending):len(b.stream.Pending)]}
+		p, ok := projected[id]
+		if !ok {
+			p.sequence = b.stream.Sequence
 		}
-		e.Sequence = stream.Sequence + 1
+		p.sequence++
+		e.Sequence = p.sequence
 		e.StreamId = m.streamID(id)
-		if e.Sequence == 0 || len(m.regions) > 1 && m.outboxSize(stream, e) > outboxBytes {
-			return status.Error(codes.ResourceExhausted, "bucket outbox full or sequence exhausted")
+		if e.Sequence == 0 {
+			return status.Error(codes.ResourceExhausted, "bucket sequence exhausted")
 		}
-		if len(events) > 1 {
-			stream.Sequence = e.Sequence
-			stream.Pending = append(stream.Pending, e)
-			projected[id] = stream
+		if len(m.regions) > 1 {
+			p.bytes += pendingSize(e)
 		}
+		projected[id] = p
+	}
+	if len(m.regions) > 1 {
+		for id, p := range projected {
+			b := m.slots[id].live
+			size := p.bytes + m.streamHeaderSize(b.stream, p.sequence)
+			if size > outboxBytes {
+				return status.Error(codes.ResourceExhausted, "event batch exceeds bucket outbox limit")
+			}
+			if size+b.pendingBytes > outboxBytes {
+				full = true
+			}
+		}
+	}
+	if full {
+		return waitForOutbox
 	}
 	return nil
 }

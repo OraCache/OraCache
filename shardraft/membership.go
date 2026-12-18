@@ -3,6 +3,7 @@ package shardraft
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -85,6 +86,8 @@ func (n *Instance) Replace(ctx context.Context, operationID string, oldPeerID, l
 	return n.ChangeMembership(ctx, MembershipChange{OperationID: operationID, Action: "replace", PeerID: learnerID, RemoveID: oldPeerID})
 }
 
+var errCheckLearner = errors.New("learner compatibility check required")
+
 // ChangeMembership requires a leader and quorum. A timeout does not roll back
 // a proposal. Only one learner and one configuration transition are allowed at
 // a time. Removing the current leader is deliberately excluded from this MVP.
@@ -97,7 +100,25 @@ func (n *Instance) ChangeMembership(ctx context.Context, change MembershipChange
 	if !n.Status().Running {
 		return nil, unavailable("instance is not running")
 	}
-	r := request{ctx: ctx, change: &change, capability: n.membershipCapability(ctx, change), reply: make(chan result, 1)}
+	// First resolve retries and validate the proposed peer after ReadIndex.
+	// Only a genuinely new learner needs a network probe. Recheck leadership,
+	// membership and operation ID after the probe, before proposing anything.
+	out, err := n.changeMembership(ctx, change, false)
+	if err != errCheckLearner {
+		return out, err
+	}
+	checker, ok := n.transport.(LearnerChecker)
+	if !ok {
+		return nil, status.Error(codes.FailedPrecondition, "transport cannot verify learner configuration")
+	}
+	if err := checker.CheckLearner(ctx, n.wireGroup, change.Peer); err != nil {
+		return nil, err
+	}
+	return n.changeMembership(ctx, change, true)
+}
+
+func (n *Instance) changeMembership(ctx context.Context, change MembershipChange, checked bool) (*MembershipResult, error) {
+	r := request{ctx: ctx, change: &change, capability: n.membershipCapability(ctx, change), reply: make(chan result, 1), learnerChecked: checked}
 	select {
 	case n.requests <- r:
 	case <-ctx.Done():
@@ -260,6 +281,10 @@ func (n *Instance) proposeMembership(id requestID, p *pendingRequest) {
 	cc, err := n.configurationChange(c)
 	if err != nil {
 		fail(err)
+		return
+	}
+	if c.Action == "add-learner" && n.wireGroup != n.cfg.GroupID && !p.learnerChecked {
+		fail(errCheckLearner)
 		return
 	}
 	cc.Context, _ = json.Marshal(c)

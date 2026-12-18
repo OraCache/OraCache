@@ -125,11 +125,11 @@ func (s *MemoryStore) Config(ctx context.Context) (Snapshot, error) {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	var config *cpconfig.Config
-	if s.snapshot.Config != nil {
-		config = s.snapshot.Config.Clone()
+	out := Snapshot{Revision: s.snapshot.Revision, Config: s.snapshot.Config.Clone()}
+	for _, m := range s.memberships {
+		out.AppliedMemberships = append(out.AppliedMemberships, m.Clone())
 	}
-	return Snapshot{Revision: s.snapshot.Revision, Config: config}, nil
+	return out, nil
 }
 
 // ApplyConfig реализует Store.
@@ -350,10 +350,8 @@ func acceptedMemberships(config *cpconfig.Config, current map[groupKey]cpconfig.
 			}
 		}
 
-		copyOf := *m
+		copyOf := m.Clone()
 		copyOf.Term = p.Term
-		copyOf.Members = append([]cpconfig.GroupMember(nil), m.Members...)
-		copyOf.RemovedIDs = append([]uint64(nil), m.RemovedIDs...)
 		updates[key] = copyOf
 	}
 	return updates, nil

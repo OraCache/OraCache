@@ -46,15 +46,19 @@ func TestApplyReplicaBatchUsesFinalFootprint(t *testing.T) {
 	}
 }
 
-func TestReplaceVersionsPreservesRevisionsAndRejectsInvalidState(t *testing.T) {
+func TestApplyReplicaBatchPreservesRevisions(t *testing.T) {
 	s, err := New(Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ReplaceVersions("k", []Version{{Rev: 12, Data: []byte("one")}, {Rev: 40, Data: []byte("two")}}); err != nil {
+	batch := []ReplicaChange{
+		{Key: "k", Version: Version{Rev: 12, Data: []byte("one")}, Retained: 1},
+		{Key: "k", Version: Version{Rev: 40, Data: []byte("two")}, Retained: 2},
+	}
+	if err := s.ApplyReplicaBatch(batch); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ReplaceVersions("k", []Version{{Rev: 5}, {Rev: 4}}); err == nil {
+	if err := s.ApplyReplicaBatch(batch[:1]); err == nil {
 		t.Fatal("accepted unordered versions")
 	}
 	if got := s.Peek("k", 12); got.LatestRev != 40 || string(got.Version.Data) != "one" {
@@ -65,7 +69,7 @@ func TestReplaceVersionsPreservesRevisionsAndRejectsInvalidState(t *testing.T) {
 	if string(s.Peek("k", 12).Version.Data) != "one" {
 		t.Fatal("shared bytes")
 	}
-	if err := s.ReplaceVersions("k", nil); err != nil {
+	if err := s.ApplyReplicaBatch([]ReplicaChange{{Key: "k", Delete: true}}); err != nil {
 		t.Fatal(err)
 	}
 	if s.Peek("k", 0).Status != GetMiss {

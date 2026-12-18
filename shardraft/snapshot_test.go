@@ -15,11 +15,52 @@ import (
 
 type snapshotTestMachine struct {
 	StateMachine
-	encode func(context.Context, io.Writer) error
+	transfer uint64
+	encode   func(context.Context, io.Writer) error
 }
+
+func (m snapshotTestMachine) TransferID() uint64 { return m.transfer }
 
 func (m snapshotTestMachine) CaptureCheckpoint() func(context.Context, io.Writer) error {
 	return m.encode
+}
+
+func TestOversizedTransferDefersCompaction(t *testing.T) {
+	m := &snapshotTestMachine{transfer: 7, encode: func(_ context.Context, w io.Writer) error {
+		_, err := w.Write(make([]byte, 4096))
+		return err
+	}}
+	n := Instance{storage: raft.NewMemoryStorage(), cache: m, workerCtx: t.Context(),
+		conf: raftpb.ConfState{Voters: []uint64{1}}, applied: 1,
+		cfg: Config{SnapshotEntries: 1, MaxWireBytes: wireOverhead + 1024}}
+	if err := n.storage.Append([]raftpb.Entry{{Index: 1, Term: 1}, {Index: 2, Term: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	capture := func() {
+		t.Helper()
+		if err := n.maybeCheckpoint(); err != nil || n.checkpointDone == nil {
+			t.Fatalf("checkpoint did not start: %v", err)
+		}
+		result := <-n.checkpointDone
+		n.checkpointDone = nil
+		if err := n.finishCheckpoint(result); err != nil {
+			t.Fatal(err)
+		}
+	}
+	capture()
+	if first, _ := n.storage.FirstIndex(); first != 1 || n.snapshotIndex != 0 {
+		t.Fatal("compacted without a usable snapshot")
+	}
+	if err := n.maybeCheckpoint(); err != nil || n.checkpointDone != nil {
+		t.Fatalf("retried the same oversized transfer: %v", err)
+	}
+	m.transfer = 0
+	m.encode = func(context.Context, io.Writer) error { return nil }
+	n.applied = 2
+	capture()
+	if first, _ := n.storage.FirstIndex(); first != 3 || n.snapshotIndex != 2 {
+		t.Fatal("compaction did not resume after transfer")
+	}
 }
 
 func TestRegisterCapturedIndexAndCompactOnlyAfterSuccess(t *testing.T) {

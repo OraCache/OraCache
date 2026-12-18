@@ -120,9 +120,9 @@ func notLeaderHint(err error) (addr string, term uint64, ok bool) {
 }
 
 // forward runs call against the partition's group until it succeeds, fails with
-// a non-retryable error or the bounds are exhausted. call receives the node
-// address that served it.
-func (f *Forwarder) forward(ctx context.Context, partition uint32, write, localOnly bool, operation string, call func(context.Context, pb.CacheGatewayClient, string) error) error {
+// a non-retryable error or the bounds are exhausted. Keep the node identity
+// from this attempt even if a cutover retires its route during the RPC.
+func (f *Forwarder) forward(ctx context.Context, partition uint32, write, localOnly bool, operation string, call func(context.Context, pb.CacheGatewayClient, Leader) error) error {
 	route, token, err := f.Router.forwardingRoute(partition, write)
 	if err != nil {
 		return status.Error(codes.Unavailable, err.Error())
@@ -179,7 +179,8 @@ func (f *Forwarder) forward(ctx context.Context, partition uint32, write, localO
 		if err != nil || current.region != key.region {
 			break
 		}
-		if !current.contains(addr) {
+		node, ok := current.replica(addr)
+		if !ok {
 			continue
 		}
 		cl, derr := f.client(addr)
@@ -190,7 +191,7 @@ func (f *Forwarder) forward(ctx context.Context, partition uint32, write, localO
 		if f.Metrics != nil {
 			f.Metrics.forwards.WithLabelValues(operation, reason).Inc()
 		}
-		err = call(actx, cl, addr)
+		err = call(actx, cl, node)
 		cancel()
 		if err == nil {
 			f.mu.Lock()
@@ -253,9 +254,9 @@ func (f *Forwarder) forward(ctx context.Context, partition uint32, write, localO
 	return status.Error(codes.Unavailable, fmt.Sprintf("no serving leader for partition %d: %v", partition, lastErr))
 }
 
-// Only explicit ownership rejections are safe to replay. Keep the original
-// deadline across all map refreshes, Raft elections and cutover waits.
-func (f *Forwarder) forwardKey(parent context.Context, key string, write, localOnly bool, op string, call func(context.Context, pb.CacheGatewayClient, string, uint32) error) error {
+// Retry a single write only when we know it was not applied, including
+// route rejections at Raft apply. Keep the original deadline across retries.
+func (f *Forwarder) forwardKey(parent context.Context, key string, write, localOnly bool, op string, call func(context.Context, pb.CacheGatewayClient, Leader) error) error {
 	ctx, cancel := context.WithTimeout(parent, orDefault(f.Timeout, 10*time.Second))
 	defer cancel()
 	queued := false
@@ -272,10 +273,26 @@ func (f *Forwarder) forwardKey(parent context.Context, key string, write, localO
 			}
 			attempt = metadata.AppendToOutgoingContext(ctx, "oracache-route-bin", string(encoded))
 		}
-		err = f.forward(attempt, p, write, localOnly, op, func(ctx context.Context, c pb.CacheGatewayClient, addr string) error {
-			return call(ctx, c, addr, p)
+		safeToReroute := true
+		err = f.forward(attempt, p, write, localOnly, op, func(ctx context.Context, c pb.CacheGatewayClient, node Leader) error {
+			callErr := call(ctx, c, node)
+			if write && callErr != nil {
+				_, _, safeToReroute = notLeaderHint(callErr)
+			}
+			return callErr
 		})
-		if r == nil || status.Code(err) != codes.FailedPrecondition {
+		if err == nil || r == nil {
+			return err
+		}
+		// The poller may retire p between owner() and address lookup, or
+		// after NOT_LEADER. A transport failure on a write is ambiguous even
+		// if the map has advanced, so never replay it here.
+		if safeToReroute && status.Code(err) == codes.Unavailable && ctx.Err() == nil {
+			if _, next, err := f.Router.owner(key, write); err == nil && next.GetEpoch() > r.Epoch {
+				continue
+			}
+		}
+		if status.Code(err) != codes.FailedPrecondition {
 			return err
 		}
 		switch status.Convert(err).Message() {
@@ -301,23 +318,15 @@ func (f *Forwarder) forwardKey(parent context.Context, key string, write, localO
 	}
 }
 
-func (f *Forwarder) served(addr string, write bool, p uint32) *pb.ServedBy {
-	by := &pb.ServedBy{}
-	if route, _, err := f.Router.forwardingRoute(p, write); err == nil {
-		for _, r := range route.replicas {
-			if r.Address == addr {
-				by.Region, by.Instance = r.Region, r.NodeID
-			}
-		}
-	}
-	return by
+func (node Leader) servedBy() *pb.ServedBy {
+	return &pb.ServedBy{Region: node.Region, Instance: node.NodeID}
 }
 
 func (f *Forwarder) Get(ctx context.Context, r *pb.GetRequest) (*pb.GetResponse, error) {
 	var out *pb.GetResponse
-	err := f.forwardKey(ctx, r.GetKey(), false, r.GetHints().GetLocalOnly(), "get", func(ctx context.Context, c pb.CacheGatewayClient, addr string, p uint32) (err error) {
+	err := f.forwardKey(ctx, r.GetKey(), false, r.GetHints().GetLocalOnly(), "get", func(ctx context.Context, c pb.CacheGatewayClient, node Leader) (err error) {
 		if out, err = c.Get(ctx, r); err == nil && out.ServedBy == nil {
-			out.ServedBy = f.served(addr, false, p)
+			out.ServedBy = node.servedBy()
 		}
 		return err
 	})
@@ -326,9 +335,9 @@ func (f *Forwarder) Get(ctx context.Context, r *pb.GetRequest) (*pb.GetResponse,
 
 func (f *Forwarder) Put(ctx context.Context, r *pb.PutRequest) (*pb.PutResponse, error) {
 	var out *pb.PutResponse
-	err := f.forwardKey(ctx, r.GetKey(), true, false, "put", func(ctx context.Context, c pb.CacheGatewayClient, addr string, p uint32) (err error) {
+	err := f.forwardKey(ctx, r.GetKey(), true, false, "put", func(ctx context.Context, c pb.CacheGatewayClient, node Leader) (err error) {
 		if out, err = c.Put(ctx, r); err == nil && out.ServedBy == nil {
-			out.ServedBy = f.served(addr, true, p)
+			out.ServedBy = node.servedBy()
 		}
 		return err
 	})
@@ -337,9 +346,9 @@ func (f *Forwarder) Put(ctx context.Context, r *pb.PutRequest) (*pb.PutResponse,
 
 func (f *Forwarder) Delete(ctx context.Context, r *pb.DeleteRequest) (*pb.DeleteResponse, error) {
 	var out *pb.DeleteResponse
-	err := f.forwardKey(ctx, r.GetKey(), true, false, "delete", func(ctx context.Context, c pb.CacheGatewayClient, addr string, p uint32) (err error) {
+	err := f.forwardKey(ctx, r.GetKey(), true, false, "delete", func(ctx context.Context, c pb.CacheGatewayClient, node Leader) (err error) {
 		if out, err = c.Delete(ctx, r); err == nil && out.ServedBy == nil {
-			out.ServedBy = f.served(addr, true, p)
+			out.ServedBy = node.servedBy()
 		}
 		return err
 	})
@@ -366,6 +375,9 @@ func (f *Forwarder) batchPartition(keys []string, write bool) (uint32, error) {
 }
 
 func (f *Forwarder) BatchGet(ctx context.Context, r *pb.BatchGetRequest) (*pb.BatchGetResponse, error) {
+	if len(r.GetItems()) == 0 {
+		return &pb.BatchGetResponse{}, nil
+	}
 	keys := make([]string, len(r.GetItems()))
 	localOnly := false
 	for i, it := range r.GetItems() {
@@ -377,7 +389,7 @@ func (f *Forwarder) BatchGet(ctx context.Context, r *pb.BatchGetRequest) (*pb.Ba
 		return nil, err
 	}
 	var out *pb.BatchGetResponse
-	err = f.forward(ctx, p, false, localOnly, "batch_get", func(ctx context.Context, c pb.CacheGatewayClient, _ string) (err error) {
+	err = f.forward(ctx, p, false, localOnly, "batch_get", func(ctx context.Context, c pb.CacheGatewayClient, _ Leader) (err error) {
 		out, err = c.BatchGet(ctx, r)
 		return err
 	})
@@ -385,6 +397,9 @@ func (f *Forwarder) BatchGet(ctx context.Context, r *pb.BatchGetRequest) (*pb.Ba
 }
 
 func (f *Forwarder) BatchPut(ctx context.Context, r *pb.BatchPutRequest) (*pb.BatchPutResponse, error) {
+	if len(r.GetItems()) == 0 {
+		return &pb.BatchPutResponse{}, nil
+	}
 	keys := make([]string, len(r.GetItems()))
 	for i, it := range r.GetItems() {
 		keys[i] = it.GetKey()
@@ -394,10 +409,10 @@ func (f *Forwarder) BatchPut(ctx context.Context, r *pb.BatchPutRequest) (*pb.Ba
 		return nil, err
 	}
 	var out *pb.BatchPutResponse
-	err = f.forward(ctx, p, true, false, "batch_put", func(ctx context.Context, c pb.CacheGatewayClient, addr string) (err error) {
+	err = f.forward(ctx, p, true, false, "batch_put", func(ctx context.Context, c pb.CacheGatewayClient, node Leader) (err error) {
 		out, err = c.BatchPut(ctx, r)
 		if err == nil && r.GetIdempotencyKey() != "" {
-			by := f.served(addr, true, p)
+			by := node.servedBy()
 			for _, item := range out.Items {
 				if item.ServedBy == nil {
 					item.ServedBy = by

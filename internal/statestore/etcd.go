@@ -65,11 +65,16 @@ func etcdContext(ctx context.Context) (context.Context, context.CancelFunc) {
 func (s *EtcdStore) Config(ctx context.Context) (Snapshot, error) {
 	ctx, cancel := etcdContext(ctx)
 	defer cancel()
-	response, err := s.client.Get(ctx, s.configKey())
+	// Storage nodes need the bootstrap catalog and the latest applied voters
+	// at the same etcd revision, even if the catalog revision has not changed.
+	state, err := s.readState(ctx, false)
 	if err != nil {
-		return Snapshot{}, fmt.Errorf("read etcd config: %w", err)
+		return Snapshot{}, err
 	}
-	return decodeEtcdConfig(response.Kvs)
+	for _, m := range state.memberships {
+		state.snapshot.AppliedMemberships = append(state.snapshot.AppliedMemberships, m)
+	}
+	return state.snapshot, nil
 }
 
 // BootstrapConfig publishes config only when the namespace has no snapshot.

@@ -126,6 +126,14 @@ message GetConfigResponse {
   ClusterConfig config = 2;
   // Independent of the bootstrap revision, including during online moves.
   sharding.v1.Topology topology = 3;
+  // Storage Node receives current voters even at the same catalog revision.
+  // Keyed by the destination Raft group ID. Absent until CP learns its membership.
+  map<string, ReplicationTargets> replication_targets = 4;
+}
+
+message ReplicationTargets {
+  // The reporting leader is first. Delivery still requires a Raft commit.
+  repeated string addresses = 1;
 }
 
 message ClusterConfig {

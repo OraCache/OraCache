@@ -1,0 +1,225 @@
+package sharding
+
+import (
+	"bytes"
+	"math"
+	"reflect"
+	"testing"
+
+	pb "github.com/OraCache/oracache/gen/gateway/v1"
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
+	"github.com/OraCache/oracache/internal/store"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+func streamPair(t *testing.T, cfg store.Config, limit int) (*machine, *machine) {
+	t.Helper()
+	newGroup := func(region, target, source string) *machine {
+		data, err := store.New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return NewMachine(data, &spb.Group{
+			GroupId: region + "0", ShardId: "0", Region: region, MasterRegion: "a",
+			TargetRegion: target, SourceGroupId: source,
+		}, limit, nil)
+	}
+	return newGroup("a", "b", ""), newGroup("b", "", "a0")
+}
+
+func putEvent(t *testing.T, src *machine, key string, data []byte) uint64 {
+	t.Helper()
+	r, err := src.Put(t.Context(), &pb.PutRequest{Key: key, Data: data})
+	if err != nil || r.GetStatus() != pb.PutStatus_PUT_STATUS_OK {
+		t.Fatal(r, err)
+	}
+	return r.Rev
+}
+
+func acknowledge(t *testing.T, src *machine, key string, first, last uint64) {
+	t.Helper()
+	ack := &spb.Ack{Bucket: bucketID(key), Region: "b", FirstSequence: first, Sequence: last}
+	apply(t, src, &spb.Command{Route: src.local(key), Request: &spb.Command_Ack{Ack: ack}})
+}
+
+func TestOutboxCapacityAndOnlySuccessfulChanges(t *testing.T) {
+	src, _ := streamPair(t, store.Config{MaxBytes: 420, MaxValueBytes: 256, MaxVersions: 1}, 3)
+	ctx := t.Context()
+	resp, err := src.Put(ctx, &pb.PutRequest{Key: "a", ExpectedRev: proto.Uint64(99)})
+	if err != nil || resp.GetStatus() != pb.PutStatus_PUT_STATUS_CONFLICT {
+		t.Fatal(resp, err)
+	}
+	if _, err := src.Delete(ctx, &pb.DeleteRequest{Key: "a"}); err != nil || src.pendingCount.Load() != 0 {
+		t.Fatal("no-op changed outbox", err)
+	}
+	for _, k := range []string{"a", "b", "c"} {
+		putEvent(t, src, k, make([]byte, 10))
+	}
+	if _, err := src.Delete(ctx, &pb.DeleteRequest{Key: "a"}); status.Code(err) != codes.ResourceExhausted {
+		t.Fatal("delete with full outbox", err)
+	}
+	acknowledge(t, src, "a", 1, 1)
+	acknowledge(t, src, "b", 1, 1)
+
+	// A Put that evicts two keys needs three free slots, including the Put itself.
+	before, err := src.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := make([]byte, 200)
+	if _, err := src.Put(ctx, &pb.PutRequest{Key: "d", Data: d}); status.Code(err) != codes.ResourceExhausted {
+		t.Fatal("partial admission of evictions", err)
+	}
+	after, err := src.Checkpoint()
+	if err != nil || !bytes.Equal(before, after) || src.pendingCount.Load() != 1 {
+		t.Fatal("failed admission changed state", err)
+	}
+	acknowledge(t, src, "c", 1, 1)
+	if rev := putEvent(t, src, "d", d); rev != 4 {
+		t.Fatalf("revision %d after retry", rev)
+	}
+	src = roundTrip(t, src)
+	if src.pendingCount.Load() != 3 || src.data.Stats().Keys != 2 {
+		t.Fatal("expected one Put and two evictions")
+	}
+	for _, k := range []string{"a", "b", "d"} {
+		events := src.slots[bucketID(k)].live.stream.Pending
+		if len(events) != 1 || events[0].Key != k || events[0].Delete != (k != "d") {
+			t.Fatalf("events for %q: %v", k, events)
+		}
+	}
+}
+
+func TestStreamCheckpointFreezesPendingEvents(t *testing.T) {
+	src, _ := streamPair(t, store.Config{}, 10)
+	putEvent(t, src, "k", []byte("one"))
+	putEvent(t, src, "k", []byte("two"))
+	b := src.slots[bucketID("k")].live
+	if err := src.ack(b, &spb.Ack{Region: "b", Sequence: 2}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatal("ACK skipped a sequence", err)
+	}
+	acknowledge(t, src, "k", 1, 1)
+	encode := src.CaptureCheckpoint()
+	acknowledge(t, src, "k", 2, 2)
+	if _, err := src.Delete(t.Context(), &pb.DeleteRequest{Key: "k"}); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := encode(t.Context(), &buf); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.Restore(buf.Bytes()[:buf.Len()-1]); err == nil || src.data.Stats().Keys != 0 ||
+		src.slots[bucketID("k")].live.stream.Sequence != 3 || src.pendingCount.Load() != 1 {
+		t.Fatal("corrupt checkpoint changed state", err)
+	}
+	if err := src.Restore(buf.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	b = src.slots[bucketID("k")].live
+	events := b.stream.Pending
+	if src.pendingCount.Load() != 1 || len(events) != 1 || events[0].Sequence != 2 ||
+		string(events[0].Data) != "two" || src.data.Peek("k", 0).LatestRev != 2 {
+		t.Fatal("store and outbox did not restore to the same point")
+	}
+	acknowledge(t, src, "k", 2, 2)
+	acknowledge(t, src, "k", 2, 2)
+	if b.pendingBytes != 0 || src.pendingCount.Load() != 0 {
+		t.Fatal("duplicate ACK changed capacity")
+	}
+	b.stream.Sequence, b.stream.Acknowledged["b"] = math.MaxUint64, math.MaxUint64
+	if _, err := src.Put(t.Context(), &pb.PutRequest{Key: "k"}); status.Code(err) != codes.ResourceExhausted || src.data.Revision() != 2 {
+		t.Fatal("stream sequence overflow changed state", err)
+	}
+}
+
+func TestDelayedEvictionCannotEraseRecreatedKey(t *testing.T) {
+	src, dst := streamPair(t, store.Config{MaxBytes: 128, MaxValueBytes: 16}, 10)
+	k := keyIn(0)
+	read := func() *spb.Command {
+		t.Helper()
+		r, err := src.pending(&spb.Pending{Region: "b"})
+		if err != nil || r.Pending == nil {
+			t.Fatal("missing event batch", err)
+		}
+		return &spb.Command{Route: dst.local(k), Request: &spb.Command_Replicate{Replicate: r.Pending}}
+	}
+	putEvent(t, src, k, []byte("old"))
+	apply(t, dst, read())
+	acknowledge(t, src, k, 1, 1)
+	putEvent(t, src, keyIn(1), []byte("other"))
+	delayed := read()
+	if events := delayed.GetReplicate().Events; len(events) != 1 || !events[0].Delete || events[0].Key != k {
+		t.Fatal("expected an eviction", events)
+	}
+	putEvent(t, src, k, []byte("new"))
+	apply(t, dst, read())
+	dst = roundTrip(t, dst)
+	apply(t, dst, delayed)
+	if got := dst.data.Peek(k, 0); got.LatestRev != 3 || string(got.Version.Data) != "new" || dst.pendingCount.Load() != 0 {
+		t.Fatal("late eviction changed recreated key", got)
+	}
+}
+
+func TestReplicationDropsEvictedVersions(t *testing.T) {
+	for _, tc := range []struct {
+		cfg  store.Config
+		kept int
+	}{
+		{store.Config{MaxVersions: 2}, 2},
+		{store.Config{MaxBytes: 160, MaxValueBytes: 64}, 1},
+	} {
+		src, dst := streamPair(t, tc.cfg, 10)
+		for range 3 {
+			putEvent(t, src, "k", make([]byte, 32))
+		}
+		r, err := src.pending(&spb.Pending{Region: "b"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		apply(t, dst, &spb.Command{Route: dst.local("k"), Request: &spb.Command_Replicate{Replicate: r.Pending}})
+		if got := dst.data.Versions("k"); len(got) != tc.kept || !reflect.DeepEqual(got, src.data.Versions("k")) {
+			t.Fatalf("expected %d retained versions, got %v", tc.kept, got)
+		}
+	}
+}
+
+func TestPendingBatchFreesSpaceAcrossKeys(t *testing.T) {
+	// With space for two keys, the final Put in bucket 2 takes the space
+	// needed by the first pending Put in bucket 0. Its eviction is behind it.
+	src, dst := streamPair(t, store.Config{MaxBytes: 20000}, 0)
+	add := func(key string) { putEvent(t, src, key, make([]byte, 9000)) }
+	q := &spb.Pending{Region: "b"}
+	deliver := func(wantID uint32, size int) {
+		t.Helper()
+		p, err := src.pending(q)
+		if err != nil || len(p.Pending.GetEvents()) != size {
+			t.Fatalf("want %d events, got %d: %v", size, len(p.GetPending().GetEvents()), err)
+		}
+		events := p.Pending.Events
+		first, last := events[0], events[len(events)-1]
+		if id := bucketID(first.Key); id != wantID {
+			t.Fatalf("unexpected bucket %d, want %d", id, wantID)
+		}
+		apply(t, dst, &spb.Command{Route: dst.local(first.Key), Request: &spb.Command_Replicate{Replicate: p.Pending}})
+		ack := &spb.Ack{Bucket: wantID, Region: "b", FirstSequence: first.Sequence, Sequence: last.Sequence}
+		apply(t, src, &spb.Command{Route: p.Source, Request: &spb.Command_Ack{Ack: ack}})
+		q.StartBucket = (wantID + 1) % count
+	}
+	add("1329")
+	deliver(1, 1)
+	add("1187")
+	deliver(0, 1)
+	add("1204")
+	add("1450")
+	deliver(1, 1)
+	deliver(2, 1)
+	deliver(0, 2)
+	if p, err := src.pending(q); err != nil || p.Pending != nil {
+		t.Fatal("outbox not drained", err)
+	}
+	if dst.data.Stats().Keys != 2 || dst.data.Peek("1204", 0).LatestRev != 3 || dst.data.Peek("1450", 0).LatestRev != 4 {
+		t.Fatal("replica diverged")
+	}
+}

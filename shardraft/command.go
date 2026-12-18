@@ -371,7 +371,7 @@ func (n *Instance) execute(message proto.Message) (response proto.Message, err e
 		for _, item := range r.Items {
 			response, err := n.cache.Put(ctx, item)
 			if err != nil {
-				return nil, err
+				return nil, batchPutError(out.Items, err)
 			}
 			if response == nil {
 				return nil, fmt.Errorf("cache returned a nil Put response")

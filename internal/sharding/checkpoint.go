@@ -29,20 +29,21 @@ func (m *machine) restoreImage(id uint32, img *spb.Image) (*bucket, error) {
 	if s == nil {
 		return nil, fmt.Errorf("invalid bucket image")
 	}
-	if err := m.validateStream(id, s); err != nil {
+	b := &bucket{stream: s}
+	if err := m.restoreStream(id, b); err != nil {
 		return nil, err
 	}
-	b := m.emptyBucket()
 	b.data, _ = store.New(m.data.Config())
 	if err := b.data.Restore(img.Store); err != nil {
 		return nil, err
 	}
-	b.stream = s
 	return b, nil
 }
 
-func (m *machine) validateStream(id uint32, s *spb.Stream) error {
-	if m.region == m.master && m.outboxSize(s, nil) > outboxBytes {
+func (m *machine) restoreStream(id uint32, b *bucket) error {
+	s := b.stream
+	b.pendingBytes = pendingSize(s.Pending...)
+	if m.region == m.master && b.pendingBytes+m.streamHeaderSize(s, s.Sequence) > outboxBytes {
 		return fmt.Errorf("bucket outbox exceeds limit")
 	}
 	through := s.Sequence
@@ -67,6 +68,9 @@ func (m *machine) validateStream(id uint32, s *spb.Stream) error {
 
 	return nil
 }
+
+// TransferID is zero once temporary transfer state has been released.
+func (m *machine) TransferID() uint64 { return m.transfer.GetId() }
 
 // Capture the shared LRU once. Encoding the potentially large Store runs
 // outside the Raft owner loop on the same immutable snapshot as the metadata.
@@ -95,8 +99,8 @@ func (m *machine) Checkpoint() ([]byte, error) {
 
 func (m *machine) metadata() ([]byte, error) {
 	p := &spb.Checkpoint{
-		GroupId: m.group, Region: m.region, MasterRegion: m.master, Regions: m.regions,
-		Revision: m.revision, Buckets: make(map[uint32]*spb.BucketState),
+		GroupId: m.group, Region: m.region, MasterRegion: m.master, Regions: m.regions, SourceGroupId: m.sourceGroupID,
+		Revision: m.revision, Buckets: make(map[uint32]*spb.BucketState), OutboxLimit: int64(m.limit),
 		Transfer: m.transfer, Export: m.export, Applied: m.applied, Ready: m.ready,
 	}
 	for i, s := range m.slots {
@@ -129,8 +133,17 @@ func (m *machine) Restore(data []byte) error {
 	if p.GroupId != m.group || p.Region != m.region || p.MasterRegion != m.master || !slices.Equal(p.Regions, m.regions) {
 		return fmt.Errorf("different checkpoint topology")
 	}
-	next := machine{data: m.data, pendingCount: m.pendingCount, limit: m.limit, group: m.group, region: m.region, shard: m.shard, master: m.master, regions: m.regions,
-		revision: p.Revision, transfer: p.Transfer, export: p.Export, applied: p.Applied, ready: p.Ready}
+	if p.SourceGroupId != m.sourceGroupID {
+		return fmt.Errorf("checkpoint replication source %q differs from local source %q", p.SourceGroupId, m.sourceGroupID)
+	}
+	if p.OutboxLimit != int64(m.limit) {
+		return fmt.Errorf("checkpoint outbox limit %d differs from local limit %d", p.OutboxLimit, m.limit)
+	}
+	next := machine{
+		data: m.data, pendingCount: m.pendingCount, limit: m.limit, group: m.group, region: m.region,
+		shard: m.shard, master: m.master, regions: m.regions, sourceGroupID: m.sourceGroupID,
+		revision: p.Revision, transfer: p.Transfer, export: p.Export, applied: p.Applied, ready: p.Ready,
+	}
 	pending := 0
 	for id, state := range p.Buckets {
 		if id >= count || state == nil {
@@ -142,10 +155,10 @@ func (m *machine) Restore(data []byte) error {
 			if s.epoch == 0 || state.Image.Stream == nil {
 				return fmt.Errorf("invalid live bucket")
 			}
-			if err := m.validateStream(id, state.Image.Stream); err != nil {
+			s.live = &bucket{data: next.data, stream: state.Image.Stream}
+			if err := m.restoreStream(id, s.live); err != nil {
 				return err
 			}
-			s.live = &bucket{data: next.data, stream: state.Image.Stream}
 			pending += len(s.live.stream.Pending)
 		}
 	}
@@ -165,9 +178,12 @@ func (m *machine) Restore(data []byte) error {
 			return err
 		}
 		next.staging = b
-	} else if !m.owns(t.From) || p.Export.GetSnapshot() == nil || next.slots[t.Bucket].live == nil ||
-		next.slots[t.Bucket].epoch != t.From.Epoch || p.Ready || p.Applied != 0 {
-		return fmt.Errorf("invalid export")
+	} else {
+		next.changeBytes = changesSize(p.Export.GetChanges()...)
+		if !m.owns(t.From) || p.Export == nil || p.Export.Snapshot != nil || next.changeBytes > journalBytes ||
+			next.slots[t.Bucket].live == nil || next.slots[t.Bucket].epoch != t.From.Epoch || p.Ready || p.Applied != 0 {
+			return fmt.Errorf("invalid export")
+		}
 	}
 	if err := next.data.Restore(data[end:]); err != nil {
 		return err
@@ -176,7 +192,7 @@ func (m *machine) Restore(data []byte) error {
 		if next.staging == nil {
 			return fmt.Errorf("missing reserved bucket")
 		}
-		if err := next.data.ReserveImport(next.staging.data); err != nil {
+		if err := next.data.ReserveImport(next.staging.data, next.region == next.master); err != nil {
 			return err
 		}
 	}

@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
+	"github.com/OraCache/oracache/internal/sharding"
 	"io"
 	"log/slog"
 	"net/http"
@@ -134,6 +136,11 @@ func TestHTTPMembershipReplacesLostStore(t *testing.T) {
 	if code, body := post(add, "wrong-group"); code != http.StatusBadRequest {
 		t.Fatalf("cross-group change: %d %s", code, body)
 	}
+	invalid := add
+	invalid.Peer.Address = "bad%"
+	if code, body := post(invalid, configs[0].GroupID); code != http.StatusBadRequest {
+		t.Fatalf("invalid learner gRPC address: %d %s", code, body)
+	}
 	if code, body := post(add, configs[0].GroupID); code != http.StatusOK {
 		t.Fatalf("add: %d %s", code, body)
 	}
@@ -183,12 +190,112 @@ func TestHTTPMembershipReplacesLostStore(t *testing.T) {
 	}
 }
 
+func TestHTTPRaftConfigurationChecks(t *testing.T) {
+	checkHTTPRaftConfiguration(t, func(configs []node.Config) {
+		// Explicit defaults and omitted settings are equivalent.
+		configs[1].Replication.OutboxLimit = 10000
+		configs[1].Store.MaxBytes = store.DefaultMaxBytes
+		configs[2].Replication.OutboxLimit = 1
+		configs[3].Store.MaxVersions = 1
+	})
+}
+
+func TestHTTPRaftRejectsWrongSourceGroup(t *testing.T) {
+	checkHTTPRaftConfiguration(t, func(configs []node.Config) {
+		for i := range configs {
+			configs[i].Replication = replication.Config{SourceRegion: "master", SourceGroupID: "master-0"}
+		}
+		configs[2].Replication.SourceGroupID = "previous-master-0"
+		configs[3].Replication.SourceGroupID = "previous-master-0"
+	})
+}
+
+// The third voter and first learner are incompatible. The remaining peers
+// must elect a leader and accept the second learner with the same operation ID.
+func checkHTTPRaftConfiguration(t *testing.T, configure func([]node.Config)) {
+	t.Helper()
+	ctx := t.Context()
+	var peers []node.Peer
+	var configs []node.Config
+	for i := 1; i <= 5; i++ {
+		g, r := storageListen(t), storageListen(t)
+		p := node.Peer{ID: uint64(i), NodeID: fmt.Sprintf("peer-%d", i), ClientAddr: g.Addr().String(), RaftURL: "http://" + r.Addr().String() + "/raft"}
+		peers = append(peers, p)
+		configs = append(configs, node.Config{
+			NodeID: p.NodeID, PeerID: p.ID, Region: "a", GroupID: "config-check", BucketRouting: true,
+			GRPCListener: g, RaftListener: r, Join: i > 3, TickInterval: 10 * time.Millisecond,
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+	}
+	configure(configs)
+	var nodes []*node.Node
+	for i, cfg := range configs {
+		cfg.Peers = peers[:3]
+		if cfg.Join {
+			cfg.Peers = append(peers[:3:3], peers[i])
+		}
+		n, err := node.New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodes = append(nodes, n)
+		done := make(chan error, 1)
+		go func() { done <- n.Run(ctx) }()
+		t.Cleanup(func() {
+			n.Close()
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	var leader *node.Node
+	eventually(t, "compatible quorum and joining processes", func() bool {
+		for _, n := range nodes {
+			if !n.Status().Running {
+				return false
+			}
+		}
+		for _, n := range nodes[:2] {
+			if s := n.Status(); s.Ready && s.Role == "StateLeader" {
+				leader = n
+			}
+		}
+		return leader != nil
+	})
+	add := func(i int) (*shardraft.MembershipResult, error) {
+		p := peers[i]
+		return leader.AddLearner(ctx, "join", shardraft.Peer{ID: p.ID, NodeID: p.NodeID, Address: p.ClientAddr, RaftAddress: p.RaftURL})
+	}
+	index := leader.Membership().Index
+	if _, err := add(3); status.Code(err) != codes.FailedPrecondition || leader.Membership().Index != index {
+		t.Fatalf("incompatible learner: %v, membership %+v", err, leader.Membership())
+	}
+	joined, err := add(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "compatible learner caught up", func() bool {
+		return nodes[4].Status().IsLearner && nodes[4].Status().AppliedIndex >= joined.ChangeIndex
+	})
+	if s := nodes[2].Status(); s.Ready || s.LeaderID != 0 || s.AppliedIndex >= joined.ChangeIndex {
+		t.Fatalf("incompatible voter participated in Raft: %+v", s)
+	}
+	nodes[4].Close()
+	if retry, err := add(4); err != nil || retry.ChangeIndex != joined.ChangeIndex {
+		t.Fatalf("retry contacted a stopped learner: %v, %v", retry, err)
+	}
+}
+
 func TestRaftStoreRejectsOversizedKey(t *testing.T) {
 	backend, err := store.New(store.Config{MaxBytes: 16 << 10})
 	if err != nil {
 		t.Fatal(err)
 	}
-	fsm := node.NewStateMachine(backend, &replication.State{})
+	fsm := sharding.NewMachine(backend, &spb.Group{GroupId: "r/s0/test", Region: "r", MasterRegion: "r", ShardId: "0"}, 0, nil)
+	empty, err := fsm.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Escaped JSON keys can expand 6x. Reject the Store's oversized-single-key
 	// exception at the Raft boundary before it can become untransferable state.
 	got, err := fsm.Put(t.Context(), &pb.PutRequest{Key: strings.Repeat("\x00", 16<<10)})
@@ -200,7 +307,7 @@ func TestRaftStoreRejectsOversizedKey(t *testing.T) {
 		t.Fatalf("bounded key: %v %v", got, err)
 	}
 	data, err := fsm.Checkpoint()
-	if err != nil || int64(len(data)) > 6*backend.Config().MaxBytes {
+	if err != nil || int64(len(data)-len(empty)) > 6*backend.Config().MaxBytes {
 		t.Fatalf("checkpoint expansion: %d %v", len(data), err)
 	}
 }

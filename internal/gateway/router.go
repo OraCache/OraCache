@@ -9,6 +9,7 @@ package gateway
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -156,8 +157,32 @@ func (r *Router) applyView(cfg *cpconfig.Config, top *spb.Topology) error {
 		keepLeaderObservations(old.write, next.write)
 	}
 	next.topology = top
+	next.dropRetiredRoutes()
 	r.cur.Store(next)
 	return nil
+}
+
+// Keep prepared groups visible and keep the donor until the last region
+// switches. The static catalog and Raft administration remain intact.
+func (s *snapshot) dropRetiredRoutes() {
+	if len(s.topology.GetLastOperationByShard()) == 0 {
+		return
+	}
+	retired := maps.Clone(s.topology.LastOperationByShard)
+	for _, owner := range s.topology.Target {
+		delete(retired, owner)
+	}
+	for _, region := range s.topology.Current {
+		for _, route := range region.Buckets {
+			delete(retired, route.ShardId)
+		}
+	}
+	for id := range s.partitionCount {
+		if _, ok := retired[strconv.FormatUint(uint64(id), 10)]; ok {
+			delete(s.local, id)
+			delete(s.write, id)
+		}
+	}
 }
 
 func buildSnapshot(localRegion string, cfg *cpconfig.Config) (*snapshot, error) {

@@ -30,6 +30,7 @@ import (
 	"github.com/OraCache/oracache/internal/cpconfig/cpconfigtest"
 	"github.com/OraCache/oracache/internal/cpmetrics"
 	"github.com/OraCache/oracache/internal/gateway"
+	"github.com/OraCache/oracache/internal/partition"
 	"github.com/OraCache/oracache/internal/statestore"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -78,6 +79,33 @@ func TestEtcdControlPlane(t *testing.T) {
 		options.prefix = "/membership"
 		options.nodeTTL = 30 * time.Second
 		testEtcdHeartbeatMembership(t, options)
+	})
+	t.Run("bucket_storage_uses_applied_voters_at_known_revision", func(t *testing.T) {
+		options.prefix = "/buckets"
+		store, _, _ := openTestStore(t, options)
+		cfg := cpconfigtest.ConfigWithCount(1, 1)
+		cfg.BucketCount = partition.DefaultCount
+		cfg.Partitions[0].GroupID, cfg.Partitions[1].GroupID = "eu-0", "us-0"
+		publishConfig(t, store, cfg)
+		client, _, _ := startTestCP(t, store)
+		// The leader replaced us-2 with a voter outside the bootstrap catalog.
+		m := &cpconfig.GroupMembership{GroupID: "us-0", Region: "us", Index: 20, ReporterID: 1, Members: []cpconfig.GroupMember{
+			{PeerID: 1, NodeID: "us-1", Address: "10.0.1.1:7000", RaftAddress: "r1", Voter: true},
+			{PeerID: 3, NodeID: "us-3", Address: "10.0.1.3:7000", RaftAddress: "r3", Voter: true},
+		}}
+		if _, err := store.UpsertHeartbeat(t.Context(), statestore.Heartbeat{
+			NodeID: "us-1", Region: "us", ReceivedAt: time.Now(),
+			Partitions: []statestore.PartitionStatus{{Role: statestore.RaftRoleLeader, Ready: true, Membership: m}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.GetConfig(t.Context(), &controlplanev1.GetConfigRequest{
+			NodeId: "eu-1", Kind: controlplanev1.AgentKind_AGENT_KIND_STORAGE_NODE, KnownRevision: cfg.Revision,
+		})
+		if err != nil || resp.Topology == nil || resp.Config != nil ||
+			!slices.Equal(resp.ReplicationTargets["us-0"].GetAddresses(), []string{"10.0.1.1:7000", "10.0.1.3:7000"}) {
+			t.Fatalf("replication targets after voter replacement: %v, %v", resp.GetReplicationTargets(), err)
+		}
 	})
 	t.Run("live_view_uses_highest_observed_raft_term", func(t *testing.T) {
 		options.prefix = "/raft-term"
@@ -520,9 +548,17 @@ func docker(t *testing.T, args ...string) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	output, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
+	// On the first run Docker prints image pull progress to stderr. Keep it
+	// out of container IDs, volume names and published port addresses.
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	output, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("docker %s: %v\n%s", args[0], err, output)
+		t.Fatalf("docker %s: %v\n%s%s", args[0], err, output, stderr.Bytes())
+	}
+	if args[0] == "logs" {
+		output = append(output, stderr.Bytes()...)
 	}
 	return strings.TrimSpace(string(output))
 }

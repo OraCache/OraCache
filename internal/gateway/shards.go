@@ -16,6 +16,9 @@ type ShardAdmin struct {
 func (a *ShardAdmin) AddShard(ctx context.Context, r *spb.AddShardRequest) (*spb.Operation, error) {
 	return a.Client.AddShard(ctx, r)
 }
+func (a *ShardAdmin) RemoveShard(ctx context.Context, r *spb.RemoveShardRequest) (*spb.Operation, error) {
+	return a.Client.RemoveShard(ctx, r)
+}
 func (a *ShardAdmin) GetOperation(ctx context.Context, r *spb.GetOperationRequest) (*spb.Operation, error) {
 	return a.Client.GetOperation(ctx, r)
 }

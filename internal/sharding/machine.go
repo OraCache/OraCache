@@ -30,18 +30,10 @@ var (
 
 func bucketID(key string) uint32 { return partition.Of(key, count) }
 
-// The local caller can also identify the attempt that rejected the request.
-type switchingError struct {
-	transferID uint64
-}
-
-func (*switchingError) GRPCStatus() *status.Status { return status.Convert(switching) }
-func (*switchingError) Error() string              { return switching.Error() }
-func (*switchingError) Unwrap() error              { return switching }
-
 type bucket struct {
-	data   *store.Store
-	stream *spb.Stream
+	data         *store.Store
+	stream       *spb.Stream
+	pendingBytes int // encoded Stream.pending fields, rebuilt on restore
 }
 
 // A slot retains the last transfer fence even after its data is cleaned up.
@@ -58,27 +50,48 @@ type machine struct {
 	pendingCount                 *atomic.Int64
 	limit                        int
 	group, shard, region, master string
+	sourceGroupID                string
 	regions                      []string
 	revision                     uint64
 	slots                        [count]slot
 	transfer                     *spb.Transfer
 	export                       *spb.Journal
+	changeBytes                  int // encoded Journal.changes fields
 	staging                      *bucket
 	applied                      uint64
 	ready                        bool
 }
 
+// StoreConfig reports effective limits, including defaults resolved by Store.
+func StoreConfig(c store.Config) *spb.StoreConfig {
+	return &spb.StoreConfig{MaxBytes: c.MaxBytes, MaxVersions: int64(c.MaxVersions), MaxValueBytes: int64(c.MaxValueBytes)}
+}
+
+// Peers must apply the same limits and accept the same replication source
+// after an election, including while a bucket transfer waits for evictions.
+func (m *machine) RaftConfig() string {
+	c := m.data.Config()
+	return fmt.Sprintf("sharding/v1 %q %q %q %q %q %d %d %d %d",
+		m.shard, m.region, m.master, m.regions, m.sourceGroupID, c.MaxBytes, c.MaxVersions, c.MaxValueBytes, m.limit)
+}
+
 // NewMachine binds the bucket protocol to the storage node's existing Store.
 // All live buckets share the node's memory budget, LRU and revision sequence.
 func NewMachine(data *store.Store, identity *spb.Group, limit int, pending *atomic.Int64) *machine {
-	m := &machine{data: data, group: identity.GroupId, shard: identity.ShardId, region: identity.Region, master: identity.MasterRegion, limit: limit, pendingCount: pending}
+	if pending == nil {
+		pending = new(atomic.Int64)
+	}
+	m := &machine{
+		data: data, group: identity.GroupId, shard: identity.ShardId, region: identity.Region,
+		master: identity.MasterRegion, sourceGroupID: identity.SourceGroupId, limit: limit, pendingCount: pending,
+	}
 	m.regions = []string{m.master}
 	if identity.TargetRegion != "" {
 		m.regions = append(m.regions, identity.TargetRegion)
 	} else if m.master != m.region {
 		m.regions = append(m.regions, m.region)
 	}
-	if m.shard == "0" {
+	if m.shard == initialShard {
 		for id := range count {
 			m.slots[id] = slot{live: m.emptyBucket(), epoch: 1}
 		}
@@ -115,7 +128,7 @@ func (m *machine) lookup(id uint32, r *spb.Route) (*bucket, error) {
 	// fields must never let a request bypass the sealed source.
 	if t := m.transfer; t != nil && t.Bucket == id {
 		if (m.export.GetSealed() && r.Epoch == s.epoch) || (m.staging != nil && r.Epoch == t.To.Epoch) {
-			return nil, &switchingError{transferID: t.Id}
+			return nil, switching
 		}
 	}
 	if s.live == nil || r.Epoch != s.epoch {
@@ -238,19 +251,15 @@ func (m *machine) ApplyBucket(c *spb.Command) (*spb.Result, error) {
 			return out, nil
 		}
 		e.Data, e.Rev = put.Data, m.revision+1
-		res, err := b.data.PutPlanned(key, put.Data, put.ExpectedRev, m.revision, func(keys []string, retained int) error {
+		res, err := b.data.PutPlanned(key, put.Data, put.ExpectedRev, m.revision, func(keys []string, retained int, onImport []string) error {
 			e.Retained = uint32(retained)
 			// Evictions precede the Put, including when both belong to the same bucket.
 			if len(keys) > 1 {
-				events = make([]*spb.Event, len(keys))
-				for i, victim := range keys[:len(keys)-1] {
-					events[i] = &spb.Event{Key: victim, Delete: true}
-				}
-				events[len(keys)-1] = e
+				events = append(appendEvictions(nil, keys[:len(keys)-1]), e)
 			}
-			return m.admit(events)
+			return m.admit(appendEvictions(events, onImport))
 		})
-		if errors.Is(err, store.ErrRevisionsExhausted) || errors.Is(err, store.ErrNoSpace) {
+		if errors.Is(err, store.ErrRevisionsExhausted) {
 			return nil, status.Error(codes.ResourceExhausted, err.Error())
 		}
 		if err != nil {
@@ -269,15 +278,30 @@ func (m *machine) ApplyBucket(c *spb.Command) (*spb.Result, error) {
 	} else {
 		e.Delete, e.Rev = true, c.GetDelete().Rev
 		out.Delete = &pb.DeleteResponse{Status: pb.DeleteStatus_DELETE_STATUS_NOT_FOUND}
-		if b.data.Peek(key, e.Rev).Status != store.GetHit {
-			return out, nil
-		}
-		if err := m.admit(events); err != nil {
+		deleted, err := b.data.DeletePlanned(key, e.Rev, func(onImport []string) error {
+			return m.admit(appendEvictions(events, onImport))
+		})
+		if err != nil {
 			return nil, err
 		}
-		b.data.Delete(key, e.Rev)
+		if !deleted {
+			return out, nil
+		}
 		out.Delete.Status = pb.DeleteStatus_DELETE_STATUS_DELETED
 	}
+	// onImport is admission-only until ACTIVATE. DISCARD needs no rollback.
+	m.publish(events)
+	return out, nil
+}
+
+func appendEvictions(events []*spb.Event, keys []string) []*spb.Event {
+	for _, key := range keys {
+		events = append(events, &spb.Event{Key: key, Delete: true})
+	}
+	return events
+}
+
+func (m *machine) publish(events []*spb.Event) {
 	for _, change := range events {
 		bucket := bucketID(change.Key)
 		m.advance(m.slots[bucket].live, change)
@@ -286,13 +310,13 @@ func (m *machine) ApplyBucket(c *spb.Command) (*spb.Result, error) {
 		}
 		m.recordEvents(bucket, change)
 	}
-	return out, nil
 }
 
 func (m *machine) advance(b *bucket, e *spb.Event) {
 	b.stream.Sequence = e.Sequence
 	if m.region == m.master && len(m.regions) > 1 {
 		b.stream.Pending = append(b.stream.Pending, e)
+		b.pendingBytes += pendingSize(e)
 	}
 }
 

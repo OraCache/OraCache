@@ -8,6 +8,7 @@ import "cache/gateway.proto";
 // Public administration of a preconfigured multi-region cluster.
 service ShardAdmin {
   rpc AddShard(AddShardRequest) returns (Operation);
+  rpc RemoveShard(RemoveShardRequest) returns (Operation);
   rpc GetOperation(GetOperationRequest) returns (Operation);
   rpc GetConfig(GetConfigRequest) returns (Topology);
 }
@@ -26,6 +27,7 @@ message Group {
   string master_region = 4;
   string target_region = 5;
   string source_group_id = 6;
+  StoreConfig store = 7;
 }
 
 message AddShardRequest {
@@ -41,6 +43,7 @@ message Operation {
   string shard_id = 2;
   string status = 3;
   map<string, RegionProgress> regions = 4;
+  string action = 5; // ADD or REMOVE
 }
 
 message RegionProgress {
@@ -65,6 +68,8 @@ message Topology {
   string master_region = 2;
   repeated string target = 3;
   map<string, RegionMap> current = 4;
+  // Retained after removal so an operator can find a lost response and IDs stay reserved.
+  map<string, string> last_operation_by_shard = 5;
 }
 
 // Internal Raft API. A query always passes a ReadIndex barrier.
@@ -193,9 +198,21 @@ message Checkpoint {
   Image staging = 9;
   uint64 applied = 10;
   bool ready = 11;
+  int64 outbox_limit = 12;
+  string source_group_id = 13;
 }
 
 // Contiguous effects from one bucket, applied atomically against the Store budget.
 message EventBatch {
   repeated Event events = 1;
+}
+
+message RemoveShardRequest { string shard_id = 1; }
+
+// Effective limits after applying defaults. All participating groups must
+// agree before the controller publishes a new placement.
+message StoreConfig {
+  int64 max_bytes = 1;
+  int64 max_versions = 2;
+  int64 max_value_bytes = 3;
 }

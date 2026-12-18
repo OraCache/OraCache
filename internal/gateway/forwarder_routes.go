@@ -42,5 +42,14 @@ func (r *Router) forwardingRoute(partition uint32, write bool) (partitionRoute, 
 }
 
 func (route partitionRoute) contains(address string) bool {
-	return slices.ContainsFunc(route.replicas, func(replica Leader) bool { return replica.Address == address })
+	_, ok := route.replica(address)
+	return ok
+}
+
+func (route partitionRoute) replica(address string) (Leader, bool) {
+	i := slices.IndexFunc(route.replicas, func(r Leader) bool { return r.Address == address })
+	if i < 0 {
+		return Leader{}, false
+	}
+	return route.replicas[i], true
 }

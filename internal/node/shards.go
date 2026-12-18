@@ -8,6 +8,7 @@ import (
 	rpb "github.com/OraCache/oracache/gen/replication/v1"
 	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/internal/partition"
+	"github.com/OraCache/oracache/internal/sharding"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -27,6 +28,7 @@ func (n *Node) identity() *spb.Group {
 	return &spb.Group{
 		GroupId: cfg.GroupID, ShardId: strconv.FormatUint(uint64(cfg.ShardID), 10), Region: cfg.Region, MasterRegion: master,
 		SourceGroupId: cfg.Replication.SourceGroupID, TargetRegion: target,
+		Store: sharding.StoreConfig(n.store.Config()),
 	}
 }
 
@@ -156,7 +158,7 @@ type bucketReceiver struct {
 func (n *bucketReceiver) Replicate(ctx context.Context, r *rpb.ReplicateRequest) (*rpb.ReplicateResponse, error) {
 	src := n.cfg.Replication
 	events := r.Batch.GetEvents()
-	if r.SourceRegion != src.SourceRegion || r.TargetRegion != n.cfg.Region || r.StreamId == "" || len(events) == 0 || r.Entry != nil {
+	if r.Entry != nil || r.Generation != 0 || r.SourceRegion != src.SourceRegion || r.TargetRegion != n.cfg.Region || r.StreamId == "" || len(events) == 0 {
 		return nil, status.Error(codes.FailedPrecondition, "invalid replication source or event")
 	}
 	// The sender may already own the bucket in a different logical shard.
