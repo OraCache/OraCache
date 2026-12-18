@@ -15,7 +15,8 @@ func TestShardIDFlag(t *testing.T) {
 	}{
 		{name: "default"},
 		{name: "second partition", args: []string{"--shard-id=1"}, want: 1},
-		{name: "max", args: []string{"--shard-id=4294967295"}, want: 4294967295},
+		{name: "max partition", args: []string{"--shard-id=127"}, want: 127},
+		{name: "outside partition range", args: []string{"--shard-id=128"}, invalid: true},
 		{name: "overflow", args: []string{"--shard-id=4294967296"}, invalid: true},
 		{name: "negative", args: []string{"--shard-id=-1"}, invalid: true},
 	} {

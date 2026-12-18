@@ -13,6 +13,7 @@ $(GOTESTSUM):
 
 build:
 	go build -o bin/oracache ./cmd/oracache
+	go build -o bin/oracache-warmup ./cmd/oracache-warmup
 	go build -o bin/gateway ./cmd/gateway
 	go build -o bin/storage-node ./cmd/storage-node
 	go build -o bin/cp-api ./cmd/cp-api
@@ -41,7 +42,7 @@ $(eval $(call unit-test,protobuf,gen))
 $(eval $(call unit-test,cli,cmd/oracache))
 
 vet:
-	@set -e; for module in . gen cmd/oracache; do \
+	@set -e; for module in . cmd/oracache; do \
 		(cd $$module && GOWORK=off go vet ./...); \
 	done
 

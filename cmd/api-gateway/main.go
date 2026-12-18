@@ -30,19 +30,22 @@ import (
 	membershipv1 "github.com/OraCache/oracache/gen/membership/v1"
 	"github.com/OraCache/oracache/internal/cpmetrics"
 	"github.com/OraCache/oracache/internal/gateway"
+	"github.com/OraCache/oracache/internal/warmup"
 )
 
 const defaultStatusListen = "127.0.0.1:9466"
 
 func main() {
 	var (
-		region       = flag.String("region", "", "local region of this gateway")
-		nodeID       = flag.String("node-id", "", "gateway identifier reported to Control Plane")
-		cpAddr       = flag.String("cp-addr", "127.0.0.1:50052", "Control Plane API address")
-		pollInterval = flag.Duration("poll-interval", gateway.DefaultPollInterval, "config pull interval")
-		rpcTimeout   = flag.Duration("rpc-timeout", gateway.DefaultRPCTimeout, "single CP RPC timeout")
-		listen       = flag.String("listen", "", "client gRPC address (empty serves diagnostics only)")
-		statusListen = flag.String("status-listen", defaultStatusListen, `HTTP address for /routes, /healthz and /metrics ("none" disables)`)
+		region         = flag.String("region", "", "local region of this gateway")
+		nodeID         = flag.String("node-id", "", "gateway identifier reported to Control Plane")
+		cpAddr         = flag.String("cp-addr", "127.0.0.1:50052", "Control Plane API address")
+		pollInterval   = flag.Duration("poll-interval", gateway.DefaultPollInterval, "config pull interval")
+		rpcTimeout     = flag.Duration("rpc-timeout", gateway.DefaultRPCTimeout, "single CP RPC timeout")
+		listen         = flag.String("listen", "", "client gRPC address (empty serves diagnostics only)")
+		statusListen   = flag.String("status-listen", defaultStatusListen, `HTTP address for /routes, /healthz and /metrics ("none" disables)`)
+		warmupManifest = flag.String("warmup-manifest", "", "local snapshot manifest to require before opening client gRPC")
+		warmupReplicas = flag.Int("warmup-replicas", defaultWarmupReplicas, "ready voters required per group when a warmup manifest is set")
 	)
 	flag.Parse()
 	if *region == "" || *nodeID == "" {
@@ -51,6 +54,19 @@ func main() {
 	}
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	var manifest warmup.Manifest
+	if *warmupManifest != "" {
+		if *warmupReplicas <= 0 {
+			fmt.Fprintln(os.Stderr, "-warmup-replicas must be positive")
+			os.Exit(2)
+		}
+		var err error
+		manifest, err = warmup.ReadManifest(*warmupManifest)
+		if err != nil {
+			logger.Error("load warmup manifest", "error", err)
+			os.Exit(2)
+		}
+	}
 
 	router, err := gateway.NewRouter(*region)
 	if err != nil {
@@ -92,8 +108,15 @@ func main() {
 
 	var serveErr <-chan error
 	if *listen != "" {
-		listener, err := net.Listen("tcp", *listen)
+		if manifest.Generation != "" {
+			logger.Info("waiting for cold warmup before opening client gRPC",
+				"generation", manifest.Generation, "partitions", manifest.PartitionCount, "ready_voters_per_group", *warmupReplicas)
+		}
+		listener, err := openClientListener(ctx, *listen, poller, manifest, *warmupReplicas)
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			logger.Error("client gRPC listen", "address", *listen, "error", err)
 			os.Exit(1)
 		}

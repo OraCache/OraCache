@@ -4,7 +4,6 @@ go 1.27.3
 
 require (
 	github.com/OraCache/oracache v0.0.0
-	github.com/OraCache/oracache/gen v0.0.0
 	github.com/alecthomas/kong v1.6.1
 	google.golang.org/grpc v1.64.1
 	google.golang.org/protobuf v1.36.8
@@ -18,5 +17,3 @@ require (
 )
 
 replace github.com/OraCache/oracache => ../..
-
-replace github.com/OraCache/oracache/gen => ../../gen

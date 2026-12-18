@@ -14,6 +14,8 @@ import (
 const MaxPayload = 10 * 1024
 const MaxBatch = 1000
 
+var errIdempotencyUnsupported = status.Error(codes.Unimplemented, "idempotent writes require the Raft data plane")
+
 type entry struct {
 	sequence uint64
 	versions map[uint64][]byte
@@ -93,6 +95,9 @@ func (s *Server) Put(_ context.Context, r *pb.PutRequest) (*pb.PutResponse, erro
 	if err := validKey(r.GetKey()); err != nil {
 		return nil, err
 	}
+	if r.IdempotencyKey != nil {
+		return nil, errIdempotencyUnsupported
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.put(r)
@@ -100,6 +105,9 @@ func (s *Server) Put(_ context.Context, r *pb.PutRequest) (*pb.PutResponse, erro
 func (s *Server) Delete(_ context.Context, r *pb.DeleteRequest) (*pb.DeleteResponse, error) {
 	if err := validKey(r.GetKey()); err != nil {
 		return nil, err
+	}
+	if r.IdempotencyKey != nil {
+		return nil, errIdempotencyUnsupported
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -140,9 +148,15 @@ func (s *Server) BatchPut(_ context.Context, r *pb.BatchPutRequest) (*pb.BatchPu
 	if r == nil || len(r.Items) > MaxBatch {
 		return nil, status.Error(codes.InvalidArgument, "batch must contain at most 1000 items")
 	}
+	if r.IdempotencyKey != nil {
+		return nil, errIdempotencyUnsupported
+	}
 	for _, item := range r.Items {
 		if err := validKey(item.GetKey()); err != nil {
 			return nil, err
+		}
+		if item.IdempotencyKey != nil {
+			return nil, status.Error(codes.InvalidArgument, "idempotency_key belongs on the batch request")
 		}
 	}
 	s.mu.Lock()

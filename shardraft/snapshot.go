@@ -16,11 +16,13 @@ import (
 // The cache checkpoint stays opaque. A length-prefixed metadata envelope avoids
 // base64-encoding the cache a second time and retains peer URLs after compaction.
 type snapshotMetadata struct {
-	Version    int
-	Index      uint64
-	Peers      map[uint64]Peer
-	Removed    map[uint64]bool
-	Operations map[string]membershipRecord
+	Version           int
+	Index             uint64
+	Peers             map[uint64]Peer
+	Removed           map[uint64]bool
+	Operations        map[string]membershipRecord
+	IdempotencyPolicy string `json:",omitempty"`
+	IdempotencyClock  uint64 `json:",omitempty"`
 }
 
 type checkpointResult struct {
@@ -63,6 +65,10 @@ func (w *snapshotBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func (n *Instance) awaitingBootstrapCheckpoint() bool {
+	return n.cfg.SnapshotOnBootstrap && n.snapshotIndex == 0
+}
+
 // CheckpointByteLimit returns the space available for a checkpoint in a Raft
 // message. A zero transport limit selects DefaultMaxWireBytes.
 func CheckpointByteLimit(maxWireBytes int64) int64 {
@@ -77,7 +83,8 @@ func CheckpointByteLimit(maxWireBytes int64) int64 {
 
 func (n *Instance) maybeCheckpoint() error {
 	// A new learner rejects a snapshot from before its membership change.
-	due := n.applied-n.snapshotIndex >= n.cfg.SnapshotEntries || (n.snapshotIndex > 0 && n.configIndex > n.snapshotIndex)
+	bootstrap := n.awaitingBootstrapCheckpoint() && n.configIndex > 0
+	due := bootstrap || n.applied-n.snapshotIndex >= n.cfg.SnapshotEntries || (n.snapshotIndex > 0 && n.configIndex > n.snapshotIndex)
 	if !due || n.checkpointDone != nil {
 		return nil
 	}
@@ -91,6 +98,12 @@ func (n *Instance) maybeCheckpoint() error {
 	result.conf.Learners = slices.Clone(n.conf.Learners)
 	result.conf.LearnersNext = slices.Clone(n.conf.LearnersNext)
 	meta := snapshotMetadata{Version: 1, Index: n.configIndex, Peers: maps.Clone(n.peers), Removed: maps.Clone(n.removed), Operations: maps.Clone(n.operations)}
+
+	if n.idempotencyEnabled {
+		meta.Version = 2
+		meta.IdempotencyPolicy = n.cfg.IdempotencyPolicy
+		meta.IdempotencyClock = n.idempotencyClock
+	}
 
 	var encode func(context.Context, io.Writer) error
 	if machine, ok := n.cache.(checkpointCapturer); ok {
@@ -168,8 +181,11 @@ func (n *Instance) restoreSnapshot(data []byte) error {
 	if err := json.Unmarshal(data[4:4+size], &meta); err != nil {
 		return err
 	}
-	if meta.Version != 1 || meta.Peers == nil || meta.Removed == nil || meta.Operations == nil {
+	if (meta.Version != 1 && meta.Version != 2) || meta.Peers == nil || meta.Removed == nil || meta.Operations == nil {
 		return fmt.Errorf("invalid snapshot metadata")
+	}
+	if meta.Version == 2 && (meta.IdempotencyPolicy == "" || meta.IdempotencyPolicy != n.cfg.IdempotencyPolicy) {
+		return fmt.Errorf("snapshot requires matching idempotency_v1 settings")
 	}
 	if err := n.cache.Restore(data[4+size:]); err != nil {
 		return err
@@ -183,5 +199,6 @@ func (n *Instance) restoreSnapshot(data []byte) error {
 		}
 	}
 	n.removed, n.operations, n.configIndex = meta.Removed, meta.Operations, meta.Index
+	n.idempotencyEnabled, n.idempotencyClock, n.enableIndex = meta.Version == 2, meta.IdempotencyClock, 0
 	return nil
 }
