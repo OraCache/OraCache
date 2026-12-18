@@ -59,6 +59,7 @@ func TestGateway(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	holdComposeSession(t, t.Context())
 	// Register before Up so partial startup failures are cleaned up as well.
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)

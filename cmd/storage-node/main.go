@@ -38,11 +38,25 @@ func (p *peerFlags) Set(v string) error {
 	return nil
 }
 
+func registerShardID(fs *flag.FlagSet, id *uint32) {
+	fs.Func("shard-id", "partition index (default 0); set the matching -group-id on every member", func(value string) error {
+		n, err := strconv.ParseUint(value, 10, 32)
+		if err != nil {
+			return fmt.Errorf("invalid shard ID: %w", err)
+		}
+		if n >= uint64(partition.DefaultCount) {
+			return fmt.Errorf("shard ID must be in [0,%d)", partition.DefaultCount)
+		}
+		*id = uint32(n)
+		return nil
+	})
+}
+
 func main() {
 	var peers peerFlags
 	var cfg node.Config
+	registerShardID(flag.CommandLine, &cfg.ShardID)
 	var readMode string
-	shardID := flag.Uint("shard-id", 0, "partition ID served by this process")
 	flag.StringVar(&cfg.NodeID, "node-id", "", "Control Plane node ID, e.g. node-1")
 	flag.StringVar(&cfg.Region, "region", "region-a", "region ID")
 	flag.StringVar(&cfg.GroupID, "group-id", "region-a/shard-0/poc-1", "Raft group incarnation ID; identical on all members")
@@ -83,11 +97,6 @@ func main() {
 		fmt.Fprintln(os.Stderr, "unexpected positional arguments")
 		os.Exit(2)
 	}
-	if *shardID >= uint(partition.DefaultCount) {
-		fmt.Fprintf(os.Stderr, "-shard-id must be in [0,%d)\n", partition.DefaultCount)
-		os.Exit(2)
-	}
-	cfg.ShardID = uint32(*shardID)
 	cfg.Peers = peers
 	switch readMode {
 	case "linearizable":
