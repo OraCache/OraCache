@@ -112,6 +112,12 @@ type GroupMembership struct {
 	Confirmed   bool          `json:"confirmed,omitempty"`
 }
 
+func (m GroupMembership) Clone() GroupMembership {
+	m.Members = append([]GroupMember(nil), m.Members...)
+	m.RemovedIDs = append([]uint64(nil), m.RemovedIDs...)
+	return m
+}
+
 type GroupMember struct {
 	PeerID        uint64 `json:"peer_id"`
 	NodeID        string `json:"node_id"`
@@ -419,9 +425,7 @@ func (c *Config) Clone() *Config {
 	out.Nodes = append([]Node(nil), c.Nodes...)
 	out.Memberships = make([]GroupMembership, len(c.Memberships))
 	for i := range c.Memberships {
-		out.Memberships[i] = c.Memberships[i]
-		out.Memberships[i].Members = append([]GroupMember(nil), c.Memberships[i].Members...)
-		out.Memberships[i].RemovedIDs = append([]uint64(nil), c.Memberships[i].RemovedIDs...)
+		out.Memberships[i] = c.Memberships[i].Clone()
 	}
 	out.Partitions = make([]PartitionAssignment, len(c.Partitions))
 	for i := range c.Partitions {

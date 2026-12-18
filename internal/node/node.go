@@ -117,15 +117,11 @@ func New(cfg Config) (*Node, error) {
 	if cfg.Replication.TargetRegion != "" && cfg.CPAddr == "" {
 		return nil, errors.New("node: outgoing replication requires Control Plane discovery")
 	}
-	replState, err := replication.NewState(replication.StateOptions{
-		Region: cfg.Region, ShardID: cfg.ShardID, GroupID: cfg.GroupID,
-		Config: cfg.Replication,
-	})
+	rc, err := cfg.Replication.Normalize(cfg.Region)
 	if err != nil {
 		return nil, err
 	}
-	cfg.Replication = replState.Config()
-	rc := &cfg.Replication
+	cfg.Replication = rc
 
 	n := &Node{cfg: cfg, log: cfg.Logger.With("node", cfg.NodeID)}
 
@@ -225,7 +221,7 @@ func New(cfg Config) (*Node, error) {
 		replicationv1.RegisterReplicationServiceServer(n.grpcSrv, &replication.Receiver{Destination: n})
 	}
 	if rc.TargetRegion != "" {
-		n.sender = replication.NewBucketSender(&bucketSource{Node: n}, n.log)
+		n.sender = replication.NewSender(&bucketSource{Node: n}, n.log)
 	}
 	return n, nil
 }
@@ -411,11 +407,7 @@ func (n *Node) shutdown() {
 	})
 }
 
-// replicationAddresses uses the existing CP agent's last-known-good GetConfig
-// snapshot. STORAGE_NODE views contain placement, not fresh leader observations:
-// try the configured leader first, then the remaining replicas of this shard.
-// This tolerates elections without changing the config revision or CP API.
-func (n *Node) replicationAddresses() []string { return n.replicationTargets(n.cfg.ShardID) }
+// Bootstrap addresses are only a fallback until CP observes the group.
 func (n *Node) replicationTargets(shard uint32) []string {
 	c := n.agent.Config()
 	if c == nil || c.MasterRegion() != n.cfg.Region {
@@ -429,6 +421,9 @@ func (n *Node) replicationTargets(shard uint32) []string {
 	a, ok := c.Assignment(target, shard)
 	if !ok {
 		return nil
+	}
+	if voters := n.agent.ReplicationTargets(a.GroupID); voters != nil {
+		return voters.Addresses
 	}
 	var addresses []string
 	seen := make(map[string]bool)

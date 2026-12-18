@@ -95,7 +95,7 @@ type Options struct {
 
 // Agent — встроенный CP Agent. Его нельзя копировать после первого использования.
 type Agent struct {
-	topology atomic.Pointer[spb.Topology]
+	routes   atomic.Pointer[controlplanev1.GetConfigResponse]
 	nodeID   string
 	region   string
 	instance string
@@ -329,47 +329,47 @@ func (a *Agent) pullConfig(ctx context.Context) error {
 	if resp.GetRevision() < known {
 		return fmt.Errorf("get config: revision went backwards from %d to %d", known, resp.GetRevision())
 	}
-	top := resp.GetTopology()
-	if resp.GetRevision() == known {
-		if top != nil && top.Revision > a.topology.Load().GetRevision() {
-			if err := a.Config().ValidateTopology(top); err != nil {
-				return err
-			}
-			a.topology.Store(top)
+	next := a.Config()
+	if resp.Revision > known {
+		if resp.Config == nil {
+			return errors.New("get config: new revision without config body")
 		}
-		return nil
+		if resp.Config.Revision != resp.Revision {
+			return fmt.Errorf("get config: config revision %d does not match response revision %d",
+				resp.Config.Revision, resp.Revision)
+		}
+		next, err = cpconfig.FromProto(resp.Config)
+		if err != nil {
+			return fmt.Errorf("get config: invalid config: %w", err)
+		}
 	}
-	if resp.GetConfig() == nil {
-		return errors.New("get config: new revision without config body")
-	}
-	if resp.GetConfig().GetRevision() != resp.GetRevision() {
-		return fmt.Errorf("get config: config revision %d does not match response revision %d",
-			resp.GetConfig().GetRevision(), resp.GetRevision())
-	}
-	next, err := cpconfig.FromProto(resp.GetConfig())
-	if err != nil {
-		return fmt.Errorf("get config: invalid config: %w", err)
+	top := resp.Topology
+	if prev := a.Topology(); top.GetRevision() < prev.GetRevision() {
+		top = prev
 	}
 	if err := next.ValidateTopology(top); err != nil {
 		return err
 	}
-	if err := a.holder.Apply(next); err != nil {
-		return fmt.Errorf("get config: apply config: %w", err)
+	if resp.Revision > known {
+		if err := a.holder.Apply(next); err != nil {
+			return fmt.Errorf("get config: apply config: %w", err)
+		}
+		a.log.Info("cp config applied", "node_id", a.nodeID, "region", a.region, "config_revision", next.Revision)
 	}
-	if top != nil {
-		a.topology.Store(top)
-	}
-	a.log.Info("cp config applied",
-		"node_id", a.nodeID,
-		"region", a.region,
-		"config_revision", next.Revision,
-	)
+	// A membership change need not change either the catalog or bucket map.
+	a.routes.Store(&controlplanev1.GetConfigResponse{Topology: top, ReplicationTargets: resp.ReplicationTargets})
 	return nil
 }
 
 // Topology is the immutable bucket map from the last successful config pull.
-func (a *Agent) Topology() *spb.Topology { return a.topology.Load() }
-func (a *Agent) Refresh()                { a.triggerPull() }
+func (a *Agent) Topology() *spb.Topology { return a.routes.Load().GetTopology() }
+
+// ReplicationTargets returns nil until the destination reports its membership.
+func (a *Agent) ReplicationTargets(group string) *controlplanev1.ReplicationTargets {
+	return a.routes.Load().GetReplicationTargets()[group]
+}
+
+func (a *Agent) Refresh() { a.triggerPull() }
 
 func (a *Agent) triggerPull() {
 	select {

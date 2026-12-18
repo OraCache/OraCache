@@ -57,7 +57,7 @@ docker compose -p oracache-demo-05 -f compose.replication.yaml unpause b-1 b-2 b
 env ORACACHE_ENDPOINT=127.0.0.1:39080 ./bin/oracache get demo:freshness
 ```
 
-Повторите GET до `HIT` с `rev=2` и `data=YWZ0ZXI=`. Время сходимости зависит от доступности кворума, связи и очереди. `rev` измеряет порядок изменений в кеше. Для свежести относительно БД нужна версия источника. [ReadIndex](../shardraft.md#чтения-и-ошибки-маршрутизации) · [Очередь репликации](../../internal/replication/state.go)
+Повторите GET до `HIT` с `rev=2` и `data=YWZ0ZXI=`. Время сходимости зависит от доступности кворума, связи и очереди. `rev` измеряет порядок изменений в кеше. Для свежести относительно БД нужна версия источника. [ReadIndex](../shardraft.md#чтения-и-ошибки-маршрутизации) · [Очередь репликации](../../internal/sharding/stream.go)
 
 ## 6. Остановите стенд
 
@@ -70,8 +70,8 @@ docker compose -p oracache-demo-05 -f compose.replication.yaml down --volumes
 ## Ограничение очереди без Docker
 
 ```bash
-env GOWORK=off go test -count=1 -v ./internal/node \
-  -run '^(TestOutboxCapacityAndOnlySuccessfulChanges|TestReceiverDeduplicationDeletionAndCheckpoint)$'
+env GOWORK=off go test -count=1 -v ./internal/sharding \
+  -run '^(TestOutboxCapacityAndOnlySuccessfulChanges|TestDelayedEvictionCannotEraseRecreatedKey)$'
 ```
 
-Тесты проверяют `ResourceExhausted` при заполнении очереди и обработку повторной доставки. [Тесты](../../internal/node/replication_state_test.go)
+Тесты проверяют `ResourceExhausted` при заполнении очереди и обработку повторной доставки. [Тесты](../../internal/sharding/stream_test.go)

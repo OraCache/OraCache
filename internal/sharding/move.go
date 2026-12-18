@@ -52,6 +52,11 @@ func (c *Cluster) copy(a *attempt) error {
 	if _, err := c.command(c.ctx, a, spb.Control_IMPORT, snapshot.Journal, 0); err != nil {
 		return err
 	}
+	// Wait outside the cutover deadline and re-read the tail afterwards.
+	// The source still accepts writes and replication during this wait.
+	if err := c.waitForMaster(a); err != nil {
+		return err
+	}
 	c.phase(a, "CATCHING_UP")
 	src := c.groups[a.transfer.From.GroupId]
 	for {
@@ -105,12 +110,18 @@ func transient(err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return true
 	}
-	switch status.Code(err) {
+	code := status.Code(err)
+	switch code {
 	case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled, codes.Aborted:
 		return true
-	case codes.FailedPrecondition:
+	case codes.FailedPrecondition, codes.ResourceExhausted:
 		for _, d := range status.Convert(err).Details() {
-			if info, ok := d.(*errdetails.ErrorInfo); ok && info.Domain == "oracache.shardraft" && info.Reason == "NOT_LEADER" {
+			info, ok := d.(*errdetails.ErrorInfo)
+			if !ok || info.Domain != "oracache.shardraft" {
+				continue
+			}
+			if code == codes.FailedPrecondition && info.Reason == "NOT_LEADER" ||
+				code == codes.ResourceExhausted && info.Reason == "RAFT_BUSY" {
 				return true
 			}
 		}
@@ -149,7 +160,8 @@ func (c *Cluster) move(a *attempt) error {
 	if c.ctx.Err() != nil {
 		return c.ctx.Err()
 	}
-	retry := err == nil || sameStatus(err, expired) || sameStatus(err, behind) || transient(err)
+	retry := err == nil || sameStatus(err, expired) || sameStatus(err, behind) ||
+		sameStatus(err, waitForEvictions) || sameStatus(err, waitForOutbox) || transient(err)
 	if !c.decide(a, err == nil) {
 		// Only the CP can issue these commands. Their transfer fences also
 		// reject late SEAL/IMPORT proposals after a client-side timeout.
@@ -157,7 +169,6 @@ func (c *Cluster) move(a *attempt) error {
 		if err := c.finalize(a, spb.Control_RESUME); err != nil {
 			return err
 		}
-		close(a.serving)
 		c.phase(a, "DISCARDING")
 		if discardErr := c.finalize(a, spb.Control_DISCARD); discardErr != nil {
 			return discardErr
@@ -167,13 +178,15 @@ func (c *Cluster) move(a *attempt) error {
 		if !retry {
 			return err
 		}
+		if err != nil {
+			a.retryReason = status.Convert(err).Message()
+		}
 		return nil
 	}
 	c.phase(a, "ACTIVATING")
 	if err := c.finalize(a, spb.Control_ACTIVATE); err != nil {
 		return err
 	}
-	close(a.serving)
 	c.phase(a, "CLEANUP")
 	return c.finalize(a, spb.Control_CLEANUP)
 }

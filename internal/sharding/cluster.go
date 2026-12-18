@@ -13,19 +13,21 @@ import (
 )
 
 const (
+	initialShard   = "0"
 	gatewayTimeout = 5 * time.Second
 	resumeReserve  = 250 * time.Millisecond
 )
 
 // Config describes prepared groups, keyed first by logical shard, then by
-// region. The initial shard owns all buckets at bootstrap.
+// region. Shard 0 owns all buckets at bootstrap, as in NewMachine.
 type Config struct {
-	Master, Initial string
-	Groups          map[string]map[string]string
-	CutoverTimeout  time.Duration
+	Master         string
+	Groups         map[string]map[string]string
+	CutoverTimeout time.Duration
 }
 
 type Group interface {
+	Inspect(context.Context) (*spb.Group, error)
 	ReadBucket(context.Context, *spb.Query) (*spb.Result, error)
 	ApplyBucket(context.Context, *spb.Command) (*spb.Result, error)
 }
@@ -43,16 +45,16 @@ type Cluster struct {
 	groups   map[string]Group
 	topology atomic.Pointer[spb.Topology] // published snapshots are immutable
 
-	mu         sync.Mutex
-	operations map[string]*spb.Operation
-	active     *spb.Operation
-	attempts   map[string]*attempt
-	nextID     uint64
+	mu             sync.Mutex
+	operations     map[string]*spb.Operation
+	active         *spb.Operation
+	masterProgress chan struct{} // closed on each completed master move or a terminal failure
+	nextID         uint64
 }
 
 func (cfg Config) validate() error {
-	initial := cfg.Groups[cfg.Initial]
-	if cfg.Initial == "" || cfg.Master == "" || initial[cfg.Master] == "" {
+	initial := cfg.Groups[initialShard]
+	if cfg.Master == "" || initial[cfg.Master] == "" {
 		return fmt.Errorf("invalid initial shard or master region")
 	}
 	// Leave room for the Raft RESUME and the subsequent client retry.
@@ -87,9 +89,9 @@ func NewController(parent context.Context, cfg Config, groups map[string]Group) 
 		cfg.Groups[id] = maps.Clone(groups)
 	}
 	ctx, stop := context.WithCancelCause(parent)
-	c := &Cluster{ctx: ctx, stop: stop, cfg: cfg, regions: slices.Sorted(maps.Keys(cfg.Groups[cfg.Initial])),
+	c := &Cluster{ctx: ctx, stop: stop, cfg: cfg, regions: slices.Sorted(maps.Keys(cfg.Groups[initialShard])),
 		groups:     maps.Clone(groups),
-		operations: make(map[string]*spb.Operation), attempts: make(map[string]*attempt)}
+		operations: make(map[string]*spb.Operation)}
 	top := &spb.Topology{Revision: 1, MasterRegion: cfg.Master, Current: make(map[string]*spb.RegionMap)}
 	for _, regions := range cfg.Groups {
 		for _, group := range regions {
@@ -99,15 +101,15 @@ func NewController(parent context.Context, cfg Config, groups map[string]Group) 
 			}
 		}
 	}
-	for region, group := range cfg.Groups[cfg.Initial] {
+	for region, group := range cfg.Groups[initialShard] {
 		local := &spb.RegionMap{}
 		for range count {
-			local.Buckets = append(local.Buckets, &spb.Route{ShardId: cfg.Initial, GroupId: group, Epoch: 1})
+			local.Buckets = append(local.Buckets, &spb.Route{ShardId: initialShard, GroupId: group, Epoch: 1})
 		}
 		top.Current[region] = local
 	}
 	for range count {
-		top.Target = append(top.Target, cfg.Initial)
+		top.Target = append(top.Target, initialShard)
 	}
 	c.topology.Store(top)
 	return c, nil

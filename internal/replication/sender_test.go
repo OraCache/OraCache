@@ -10,6 +10,7 @@ import (
 	"time"
 
 	pb "github.com/OraCache/oracache/gen/replication/v1"
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/shardraft"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -18,6 +19,7 @@ import (
 )
 
 type testSource struct {
+	address  string
 	mu       sync.Mutex
 	queue    []uint64
 	value    string
@@ -25,15 +27,13 @@ type testSource struct {
 }
 
 func TestSenderUpdatesCPRoutesAndReleasesOldConnections(t *testing.T) {
-	routes := []string{"cp-old:1234"}
-	sender, err := NewSender(&testSource{}, "a", "b", "stream", 0, func() []string { return routes }, slog.Default())
-	if err != nil {
+	sender := NewSender(&testSource{}, slog.Default())
+	defer sender.Close()
+	if _, err := sender.clientsFor("b1", []string{"cp-old:1234"}); err != nil {
 		t.Fatal(err)
 	}
-	defer sender.Close()
 	old := sender.clients["cp-old:1234"].conn
-	routes = []string{"cp-first:1234", "cp-second:1234", "cp-first:1234"}
-	clients, err := sender.resolveClients()
+	clients, err := sender.clientsFor("b1", []string{"cp-first:1234", "cp-second:1234", "cp-first:1234"})
 	if err != nil || len(clients) != 2 || len(sender.clients) != 2 {
 		t.Fatal(clients, err)
 	}
@@ -41,23 +41,24 @@ func TestSenderUpdatesCPRoutesAndReleasesOldConnections(t *testing.T) {
 		t.Fatal("obsolete CP connection was not closed")
 	}
 	first := sender.clients["cp-first:1234"].conn
-	routes = []string{"cp-second:1234", "cp-first:1234"}
-	if _, err := sender.resolveClients(); err != nil {
+	if _, err := sender.clientsFor("b1", []string{"cp-second:1234", "cp-first:1234"}); err != nil {
 		t.Fatal(err)
 	}
 	if sender.clients["cp-first:1234"].conn != first {
 		t.Fatal("unchanged address must reuse connection")
 	}
-	routes = nil
-	clients, err = sender.resolveClients()
-	if err != nil || len(clients) != 0 || len(sender.clients) != 0 {
+	if _, err := sender.clientsFor("b2", []string{"other:1234"}); err != nil {
+		t.Fatal(err)
+	}
+	clients, err = sender.clientsFor("b1", nil)
+	if err != nil || len(clients) != 0 || len(sender.clients) != 1 || sender.clients["other:1234"] == nil {
 		t.Fatal("missing CP route must pause delivery", clients, err)
 	}
 	if first.GetState() != connectivity.Shutdown {
 		t.Fatal("removed CP connection was not closed")
 	}
 	sender.Close()
-	if _, err := sender.resolveClients(); status.Code(err) != codes.Unavailable {
+	if _, err := sender.clientsFor("b1", nil); status.Code(err) != codes.Unavailable {
 		t.Fatal("closed sender reopened connections", err)
 	}
 }
@@ -65,16 +66,21 @@ func TestSenderUpdatesCPRoutesAndReleasesOldConnections(t *testing.T) {
 func (*testSource) Status() shardraft.Status {
 	return shardraft.Status{Running: true, Ready: true, Role: "StateLeader"}
 }
-func (s *testSource) ReadOutbox(context.Context) (*pb.ReadOutboxResponse, error) {
+func (*testSource) Refresh() {}
+
+func (s *testSource) Next(context.Context) (*pb.ReplicateRequest, []string, func(context.Context) error, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := &pb.ReadOutboxResponse{}
-	if len(s.queue) != 0 {
-		out.Entry = &pb.Entry{Id: s.queue[0], Key: "k", Versions: []*pb.Version{{Rev: 9, Data: []byte(s.value)}}}
+	if len(s.queue) == 0 {
+		return nil, nil, nil, nil
 	}
-	return out, nil
+	id := s.queue[0]
+	req := &pb.ReplicateRequest{Destination: &spb.Route{GroupId: "b1"},
+		Batch: &spb.EventBatch{Events: []*spb.Event{{Sequence: id, Key: "k", Data: []byte(s.value)}}}}
+	return req, []string{s.address}, func(context.Context) error { return s.ack(id) }, nil
 }
-func (s *testSource) AckOutbox(_ context.Context, id uint64) error {
+
+func (s *testSource) ack(id uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.queue) == 0 || s.queue[0] != id {
@@ -100,14 +106,15 @@ type lossyReceiver struct {
 func (r *lossyReceiver) Replicate(_ context.Context, req *pb.ReplicateRequest) (*pb.ReplicateResponse, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	id := req.Entry.Id
+	event := req.Batch.Events[0]
+	id := event.Sequence
 	r.calls = append(r.calls, id)
 	if id > r.applied+1 {
 		return nil, status.Error(codes.FailedPrecondition, "gap")
 	}
 	if id == r.applied+1 {
 		r.applied = id
-		r.value = string(req.Entry.Versions[0].Data)
+		r.value = string(event.Data)
 		if id == 1 {
 			// Concurrent Put while the old key snapshot is being delivered.
 			r.source.mu.Lock()
@@ -118,6 +125,21 @@ func (r *lossyReceiver) Replicate(_ context.Context, req *pb.ReplicateRequest) (
 		}
 	}
 	return &pb.ReplicateResponse{AppliedId: r.applied}, nil
+}
+
+func TestSenderSkipsMalformedVoterAddress(t *testing.T) {
+	sender := NewSender(&testSource{}, slog.Default())
+	defer sender.Close()
+	for _, addresses := range [][]string{{"leader:1234", "bad%"}, {"bad%", "leader:1234"}} {
+		clients, err := sender.clientsFor("b1", addresses)
+		if err != nil || len(clients) != 1 || clients[0] != sender.clients["leader:1234"].client {
+			t.Fatalf("lost healthy voter for %v: %v, %v", addresses, clients, err)
+		}
+	}
+	clients, err := sender.clientsFor("b1", []string{"bad%"})
+	if err != nil || len(clients) != 0 {
+		t.Fatalf("unexpected clients for invalid route: %v, %v", clients, err)
+	}
 }
 
 func TestSenderLostDeliveryAndAckResponsesDoNotLoseConcurrentPut(t *testing.T) {
@@ -131,10 +153,8 @@ func TestSenderLostDeliveryAndAckResponsesDoNotLoseConcurrentPut(t *testing.T) {
 	pb.RegisterReplicationServiceServer(server, receiver)
 	go func() { _ = server.Serve(listener) }()
 	defer server.Stop()
-	sender, err := NewSender(source, "a", "b", "a/0/1", 0, func() []string { return []string{listener.Addr().String()} }, slog.Default())
-	if err != nil {
-		t.Fatal(err)
-	}
+	source.address = listener.Addr().String()
+	sender := NewSender(source, slog.Default())
 	defer sender.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

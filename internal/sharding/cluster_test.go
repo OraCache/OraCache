@@ -11,7 +11,9 @@ import (
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	spb "github.com/OraCache/oracache/gen/sharding/v1"
+	"github.com/OraCache/oracache/internal/store"
 	"github.com/OraCache/oracache/shardraft"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -55,14 +57,48 @@ func TestPlanPreservesMaximumOwners(t *testing.T) {
 }
 
 func testConfig() Config {
-	return Config{Master: "a", Initial: "1", Groups: map[string]map[string]string{
-		"1": {"a": "a1", "b": "b1"}, "2": {"a": "a2", "b": "b2"}, "3": {"a": "a3", "b": "b3"},
+	return Config{Master: "a", Groups: map[string]map[string]string{
+		"0": {"a": "a0", "b": "b0"}, "2": {"a": "a2", "b": "b2"}, "3": {"a": "a3", "b": "b3"},
 	}}
 }
 
-func testCluster(t *testing.T, cfg Config) *localCluster {
+func TestPlanRemovalOnlyMovesDepartingBuckets(t *testing.T) {
+	current := make([]string, count)
+	for i := range current {
+		current[i] = "1"
+	}
+	for n := 2; n <= int(count); n++ {
+		var err error
+		current, err = plan(current, fmt.Sprint(n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		next, err := planRemoval(current, "1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		again, _ := planRemoval(current, "1")
+		if !slices.Equal(again, next) {
+			t.Fatal("unstable removal plan")
+		}
+		sizes := map[string]int{}
+		for i, owner := range next {
+			if owner == "1" || current[i] != "1" && current[i] != owner {
+				t.Fatalf("bucket %d moved from %s to %s", i, current[i], owner)
+			}
+			sizes[owner]++
+		}
+		for _, size := range sizes {
+			if size < int(count)/(n-1) || size > (int(count)+n-2)/(n-1) {
+				t.Fatalf("unbalanced %v", sizes)
+			}
+		}
+	}
+}
+
+func testCluster(t *testing.T, cfg Config) *Cluster {
 	t.Helper()
-	c, err := Start(t.Context(), cfg)
+	c, err := startLocal(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +126,7 @@ func eventually(t *testing.T, check func() bool) {
 	}
 }
 
-func addShard(t *testing.T, c *localCluster, id string) string {
+func addShard(t *testing.T, c *Cluster, id string) string {
 	t.Helper()
 	op, err := c.AddShard(t.Context(), &spb.AddShardRequest{ShardId: id, RaftGroupIdsByRegion: c.cfg.Groups[id]})
 	if err != nil || op.Status != "RUNNING" {
@@ -99,7 +135,7 @@ func addShard(t *testing.T, c *localCluster, id string) string {
 	return op.Id
 }
 
-func progress(t *testing.T, c *localCluster, id string) *spb.Operation {
+func progress(t *testing.T, c *Cluster, id string) *spb.Operation {
 	t.Helper()
 	op, err := c.GetOperation(t.Context(), &spb.GetOperationRequest{OperationId: id})
 	if err != nil || op.Status == "BLOCKED" {
@@ -108,7 +144,7 @@ func progress(t *testing.T, c *localCluster, id string) *spb.Operation {
 	return op
 }
 
-func put(t *testing.T, g *Gateway, key, value string, expected *uint64) uint64 {
+func put(t *testing.T, g localClient, key, value string, expected *uint64) uint64 {
 	t.Helper()
 	out, err := g.Put(t.Context(), &pb.PutRequest{Key: key, Data: []byte(value), ExpectedRev: expected})
 	if err != nil || out.Status != pb.PutStatus_PUT_STATUS_OK {
@@ -143,13 +179,231 @@ func (g *heldImport) ApplyBucket(ctx context.Context, cmd *spb.Command) (*spb.Re
 	return out, err
 }
 
+type heldReplication struct {
+	Group
+	release chan struct{}
+}
+
+func (g heldReplication) ApplyBucket(ctx context.Context, cmd *spb.Command) (*spb.Result, error) {
+	if cmd.GetReplicate() != nil {
+		select {
+		case <-g.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return g.Group.ApplyBucket(ctx, cmd)
+}
+
+func TestRemoveShardKeepsSecondaryOpenForPendingPut(t *testing.T) {
+	ctx := t.Context()
+	c, err := startWithLimits(ctx, testConfig(), store.Config{MaxBytes: 12 << 10}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	// Both values fit separately. If B moves x first, it cannot accept y,
+	// and A has no outbox slot to evict y until that Put is acknowledged.
+	release := make(chan struct{})
+	deliver := make(chan struct{})
+	c.groups["a0"] = &heldImport{Group: c.groups["a0"], bucket: 0, release: release}
+	c.groups["b0"] = heldReplication{Group: c.groups["b0"], release: deliver}
+	add := addShard(t, c, "2")
+	eventually(t, func() bool { return progress(t, c, add).Status == "DONE" })
+	x, y := keyIn(0), keyIn(90)
+	value := string(make([]byte, 8192))
+	rev := put(t, c.client("a"), x, value, nil)
+	eventually(t, func() bool {
+		got, err := c.client("b").Get(ctx, &pb.GetRequest{Key: x})
+		return err == nil && got.Rev == rev && got.ServedBy.Instance == "b2"
+	})
+	op, err := c.RemoveShard(ctx, &spb.RemoveShardRequest{ShardId: "2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, func() bool {
+		p := progress(t, c, op.Id).Regions["b"]
+		if p.Completed > 0 {
+			t.Fatal("secondary switched before the master")
+		}
+		return p.Phase == "WAITING_MASTER"
+	})
+	put(t, c.client("a"), y, value, nil)
+	close(release)
+	// Force the master to retry with its outbox full. The secondary must
+	// still have room for y when replication resumes.
+	eventually(t, func() bool {
+		p := progress(t, c, op.Id).Regions
+		return p["a"].Retries > 0 && p["b"].Phase == "WAITING_MASTER"
+	})
+	close(deliver)
+	eventually(t, func() bool { return progress(t, c, op.Id).Status == "DONE" })
+	for _, region := range []string{"a", "b"} {
+		g := c.client(region)
+		if got, err := g.Get(ctx, &pb.GetRequest{Key: x}); err != nil || len(got.Data) != 8192 || got.ServedBy.Instance != region+"0" {
+			t.Fatalf("moved value in %s: %v %v", region, got, err)
+		}
+		if got, err := g.Get(ctx, &pb.GetRequest{Key: y}); err != nil || got.Status != pb.GetStatus_GET_STATUS_MISS {
+			t.Fatalf("eviction in %s: %v %v", region, got, err)
+		}
+	}
+}
+
+type heldInspect struct {
+	Group
+	started chan struct{}
+	release chan struct{}
+}
+
+func (g heldInspect) Inspect(ctx context.Context) (*spb.Group, error) {
+	close(g.started)
+	select {
+	case <-g.release:
+		return g.Group.Inspect(ctx)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestPlanCannotPublishAfterMapChangedDuringInspect(t *testing.T) {
+	c := testCluster(t, testConfig())
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	hold := heldInspect{c.groups["a3"], make(chan struct{}), make(chan struct{})}
+	c.groups["a3"] = hold
+	result := make(chan error, 1)
+	go func() {
+		_, err := c.AddShard(ctx, &spb.AddShardRequest{ShardId: "3", RaftGroupIdsByRegion: c.cfg.Groups["3"]})
+		result <- err
+	}()
+	select {
+	case <-hold.started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// Another plan can finish while the first caller is waiting on a group.
+	// Checking only c.active would then overwrite the new placement.
+	id := addShard(t, c, "2")
+	eventually(t, func() bool { return progress(t, c, id).Status == "DONE" })
+	before := c.topology.Load()
+	close(hold.release)
+	if err := <-result; status.Code(err) != codes.FailedPrecondition || c.topology.Load() != before {
+		t.Fatalf("stale plan after Inspect: %v", err)
+	}
+}
+
+func TestPlanRequiresCompatibleStoreLimits(t *testing.T) {
+	ctx := t.Context()
+	c, err := startWithLimits(ctx, testConfig(), store.Config{MaxBytes: 24 << 10}, 10000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	// Report a smaller secondary, then simulate an incompatible leader
+	// discovered after a successful add. A refusal must not reserve a plan.
+	b0 := c.groups["b0"].(*localGroup).info
+	b2 := c.groups["b2"].(*localGroup).info
+	add := &spb.AddShardRequest{ShardId: "2", RaftGroupIdsByRegion: c.cfg.Groups["2"]}
+	for _, cfg := range []*spb.StoreConfig{
+		nil,
+		{MaxBytes: 12 << 10, MaxVersions: b0.Store.MaxVersions, MaxValueBytes: b0.Store.MaxValueBytes},
+		{MaxBytes: b0.Store.MaxBytes, MaxVersions: 1, MaxValueBytes: b0.Store.MaxValueBytes},
+		{MaxBytes: b0.Store.MaxBytes, MaxVersions: b0.Store.MaxVersions, MaxValueBytes: 1024},
+	} {
+		b2.Store = cfg
+		if _, err := c.AddShard(ctx, add); status.Code(err) != codes.FailedPrecondition || c.topology.Load().Revision != 1 {
+			t.Fatalf("add with incompatible store %v: %v", cfg, err)
+		}
+	}
+	b2.Store = proto.Clone(b0.Store).(*spb.StoreConfig)
+	id := addShard(t, c, "2")
+	eventually(t, func() bool { return progress(t, c, id).Status == "DONE" })
+	before := c.topology.Load()
+	b0.Store.MaxBytes, b2.Store.MaxBytes = 12<<10, 12<<10
+	remove := &spb.RemoveShardRequest{ShardId: "2"}
+	if _, err := c.RemoveShard(ctx, remove); status.Code(err) != codes.FailedPrecondition || c.topology.Load() != before {
+		t.Fatalf("remove with smaller secondary: %v", err)
+	}
+	b0.Store.MaxBytes, b2.Store.MaxBytes = 24<<10, 24<<10
+	op, err := c.RemoveShard(ctx, remove)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, func() bool { return progress(t, c, op.Id).Status == "DONE" })
+}
+
+func TestRemoveShardOnline(t *testing.T) {
+	ctx := t.Context()
+	cfg := testConfig()
+	c := testCluster(t, cfg)
+	release := make(chan struct{})
+	c.groups["b0"] = &heldImport{Group: c.groups["b0"], bucket: 0, release: release}
+	reject := func(id string, want codes.Code) {
+		t.Helper()
+		if _, err := c.RemoveShard(ctx, &spb.RemoveShardRequest{ShardId: id}); status.Code(err) != want {
+			t.Fatalf("remove %q: got %v, want %v", id, err, want)
+		}
+	}
+	reject("", codes.InvalidArgument)
+	reject("0", codes.FailedPrecondition)
+	reject("2", codes.NotFound)
+	reject("unknown", codes.NotFound)
+	initial := c.topology.Load().Current["a"].Buckets[0]
+	id := addShard(t, c, "2")
+	eventually(t, func() bool { return progress(t, c, id).Status == "DONE" })
+	old := c.topology.Load().Current["a"].Buckets[0]
+	a, b := c.client("a"), c.client("b")
+	key := keyIn(0)
+	first := put(t, a, key, "one", nil)
+	op, err := c.RemoveShard(ctx, &spb.RemoveShardRequest{ShardId: "2"})
+	if err != nil || op.Action != "REMOVE" || op.Regions["a"].Total != count/2 {
+		t.Fatalf("remove: %v %v", op, err)
+	}
+	eventually(t, func() bool {
+		p := progress(t, c, op.Id).Regions
+		return p["a"].Phase == "DONE" && p["b"].Phase == "COPYING"
+	})
+	reject("2", codes.FailedPrecondition)
+	reject("0", codes.FailedPrecondition)
+	assertReserved := func() {
+		t.Helper()
+		if _, err := c.AddShard(ctx, &spb.AddShardRequest{ShardId: "2", RaftGroupIdsByRegion: cfg.Groups["2"]}); status.Code(err) != codes.AlreadyExists {
+			t.Fatalf("shard ID reused: %v", err)
+		}
+	}
+	assertReserved()
+	second := put(t, b, key, "two", &first)
+	eventually(t, func() bool {
+		got, err := b.Get(ctx, &pb.GetRequest{Key: key})
+		return err == nil && got.Rev == second && got.ServedBy.Instance == "b2"
+	})
+	close(release)
+	eventually(t, func() bool { return progress(t, c, op.Id).Status == "DONE" })
+	reject("2", codes.NotFound)
+	reject("0", codes.FailedPrecondition)
+	assertReserved()
+	top, _ := c.GetConfig(ctx, &spb.GetConfigRequest{})
+	if top.LastOperationByShard["2"] != op.Id || top.Current["a"].Buckets[0].Epoch != initial.Epoch+2 {
+		t.Fatal("lost removal operation or route epoch")
+	}
+	for _, route := range []*spb.Route{initial, old} {
+		if _, err := c.groups[route.GroupId].ApplyBucket(ctx, write(route, []byte("stale"))); !errors.Is(err, stale) {
+			t.Fatalf("stale route %v: %v", route, err)
+		}
+	}
+	got, err := b.Get(ctx, &pb.GetRequest{Key: key, Rev: first})
+	if err != nil || got.LatestRev != second || got.ServedBy.Instance != "b0" || string(got.Data) != "one" {
+		t.Fatalf("history after removal: %v %v", got, err)
+	}
+}
+
 func TestAddShardOnline(t *testing.T) {
 	cfg := testConfig()
 	c := testCluster(t, cfg)
 	release := make(chan struct{})
 	c.groups["b2"] = &heldImport{Group: c.groups["b2"], bucket: 55, release: release}
 	ctx := t.Context()
-	a, b := c.Gateway("a"), c.Gateway("b")
+	a, b := c.client("a"), c.client("b")
 	key, other := keyIn(55), keyIn(90)
 	initial := put(t, a, key, "one", nil)
 	put(t, b, other, "delete me", nil)
@@ -169,7 +423,7 @@ func TestAddShardOnline(t *testing.T) {
 		p := progress(t, c, id).Regions
 		return p["a"].Phase == "DONE" && p["b"].Bucket == 55 && p["b"].Phase == "COPYING"
 	})
-	if c.topology.Load().Current["b"].Buckets[55].ShardId != "1" {
+	if c.topology.Load().Current["b"].Buckets[55].ShardId != "0" {
 		t.Fatal("expected a mixed map")
 	}
 	second := put(t, a, key, "two", &initial)
@@ -179,7 +433,7 @@ func TestAddShardOnline(t *testing.T) {
 	}
 	eventually(t, func() bool {
 		got, err := b.Get(ctx, &pb.GetRequest{Key: key})
-		return err == nil && got.Rev == second && got.ServedBy.Instance == "b1" && string(got.Data) == "two"
+		return err == nil && got.Rev == second && got.ServedBy.Instance == "b0" && string(got.Data) == "two"
 	})
 	close(release)
 	eventually(t, func() bool { return progress(t, c, id).Status == "DONE" })
@@ -203,7 +457,7 @@ func TestAddShardOnline(t *testing.T) {
 			}
 		}
 	}
-	for _, g := range []*Gateway{a, b} {
+	for _, g := range []localClient{a, b} {
 		got, err := g.Get(ctx, &pb.GetRequest{Key: key, Rev: initial})
 		if err != nil || got.Rev != initial || got.LatestRev != second || string(got.Data) != "one" {
 			t.Fatalf("history: %v %v", got, err)
@@ -224,16 +478,16 @@ func TestCutoverTimeoutResumesWriter(t *testing.T) {
 	old := c.topology.Load().Current["a"].Buckets[0]
 	id := addShard(t, c, "2")
 	eventually(t, func() bool {
-		_, err := c.groups["a1"].ReadBucket(ctx, &spb.Query{Route: old, Request: &spb.Query_Get{Get: &pb.GetRequest{Key: key}}})
+		_, err := c.groups["a0"].ReadBucket(ctx, &spb.Query{Route: old, Request: &spb.Query_Get{Get: &pb.GetRequest{Key: key}}})
 		return errors.Is(err, switching)
 	})
-	short, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
-	defer cancel()
-	if _, err := c.Gateway("a").Put(short, &pb.PutRequest{Key: key, Data: []byte("expired")}); status.Code(err) != codes.DeadlineExceeded {
-		t.Fatalf("expired write: %v", err)
-	}
-	r, err := c.Gateway("a").Put(ctx, &pb.PutRequest{Key: key, Data: []byte("held")})
-	if err != nil || r.Rev != 1 || r.ServedBy.Instance != "a1" || !proto.Equal(c.topology.Load().Current["a"].Buckets[0], old) {
+	var r *pb.PutResponse
+	var err error
+	eventually(t, func() bool {
+		r, err = c.client("a").Put(ctx, &pb.PutRequest{Key: key, Data: []byte("held")})
+		return !errors.Is(err, switching)
+	})
+	if err != nil || r.Rev != 1 || r.ServedBy.Instance != "a0" || !proto.Equal(c.topology.Load().Current["a"].Buckets[0], old) {
 		t.Fatalf("write after abort: %v %v", r, err)
 	}
 	eventually(t, func() bool { return progress(t, c, id).Status == "DONE" })
@@ -241,7 +495,7 @@ func TestCutoverTimeoutResumesWriter(t *testing.T) {
 		t.Fatal("expected one retry")
 	}
 	eventually(t, func() bool {
-		got, err := c.Gateway("b").Get(ctx, &pb.GetRequest{Key: key})
+		got, err := c.client("b").Get(ctx, &pb.GetRequest{Key: key})
 		return err == nil && got.Rev == r.Rev && string(got.Data) == "held" && got.ServedBy.Instance == "b2"
 	})
 }
@@ -260,50 +514,10 @@ func TestCutoverMustLeaveTimeToResume(t *testing.T) {
 	}
 }
 
-func TestDelayedSwitchResponseDoesNotWaitForNextAttempt(t *testing.T) {
-	c := testCluster(t, testConfig())
-	g := c.Gateway("a")
-	src := c.groups["a1"]
-	_, _, tr := testMachines()
-	control := func(step spb.Control_Step) {
-		t.Helper()
-		cmd := &spb.Control{Step: step, Transfer: tr}
-		if _, err := src.ApplyBucket(t.Context(), &spb.Command{Request: &spb.Command_Control{Control: cmd}}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	control(spb.Control_BEGIN)
-	control(spb.Control_SEAL)
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	calls := 0
-	res, err := g.call(ctx, keyIn(0), "a", func(ctx context.Context, n Group, r *spb.Route) (*spb.Result, error) {
-		calls++
-		out, err := n.ApplyBucket(ctx, write(r, []byte("held")))
-		if calls == 1 {
-			if !errors.Is(err, switching) {
-				t.Fatalf("expected a sealed source, got %v", err)
-			}
-			// Delay delivery of the rejection until the next COPY has begun.
-			// The second attempt's channel stays open throughout this test.
-			control(spb.Control_RESUME)
-			tr.Id++
-			control(spb.Control_BEGIN)
-			c.mu.Lock()
-			c.attempts["a"] = &attempt{region: "a", transfer: tr, serving: make(chan struct{})}
-			c.mu.Unlock()
-		}
-		return out, err
-	})
-	if err != nil || calls != 2 || res.Put.Rev != 1 || res.Put.ServedBy.Instance != "a1" {
-		t.Fatalf("retry on resumed source: calls=%d result=%v err=%v", calls, res, err)
-	}
-}
-
 func TestCatalogAndRequests(t *testing.T) {
 	cfg := testConfig()
-	cfg.Groups["2"]["a"] = "b1"
-	if _, err := Start(t.Context(), cfg); err == nil {
+	cfg.Groups["2"]["a"] = "b0"
+	if _, err := startLocal(t.Context(), cfg); err == nil {
 		t.Fatal("duplicate group accepted")
 	}
 	c := testCluster(t, testConfig())
@@ -316,38 +530,61 @@ func TestCatalogAndRequests(t *testing.T) {
 	if c.topology.Load().Revision != 1 {
 		t.Fatal("rejected plan published")
 	}
-	g := c.Gateway("a")
-	calls := 0
-	_, err := g.call(t.Context(), "key", "a", func(context.Context, Group, *spb.Route) (*spb.Result, error) {
-		calls++
-		return nil, status.Error(codes.Unavailable, "outcome unknown")
-	})
-	if calls != 1 || status.Code(err) != codes.Unavailable {
-		t.Fatal("retried uncertain outcome")
-	}
 }
 
-type fullDestination struct{ Group }
+type rejectFinalImport struct {
+	Group
+	bucket uint32
+	once   error
+}
 
-func (g fullDestination) ApplyBucket(ctx context.Context, c *spb.Command) (*spb.Result, error) {
-	if ctrl := c.GetControl(); ctrl.GetStep() == spb.Control_IMPORT && ctrl.GetJournal().GetSealed() {
-		return nil, status.Error(codes.ResourceExhausted, "destination full")
+func (g *rejectFinalImport) ApplyBucket(ctx context.Context, c *spb.Command) (*spb.Result, error) {
+	ctrl := c.GetControl()
+	if ctrl.GetStep() == spb.Control_IMPORT && ctrl.Journal.GetSealed() && ctrl.Transfer.Bucket == g.bucket && g.once != nil {
+		err := g.once
+		g.once = nil
+		return nil, err
 	}
 	return g.Group.ApplyBucket(ctx, c)
 }
 
+func TestRemoveShardRetriesRaftOverload(t *testing.T) {
+	c := testCluster(t, testConfig())
+	busy, err := status.New(codes.ResourceExhausted, "queue full").WithDetails(&errdetails.ErrorInfo{
+		Domain: "oracache.shardraft", Reason: "RAFT_BUSY",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Fail once after some buckets have already switched to the new owner.
+	c.groups["a0"] = &rejectFinalImport{Group: c.groups["a0"], bucket: 3, once: busy.Err()}
+	id := addShard(t, c, "2")
+	eventually(t, func() bool { return progress(t, c, id).Status == "DONE" })
+	op, err := c.RemoveShard(t.Context(), &spb.RemoveShardRequest{ShardId: "2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, func() bool { return progress(t, c, op.Id).Status == "DONE" })
+	if p := progress(t, c, op.Id).Regions["a"]; p.Retries == 0 || p.Completed != p.Total {
+		t.Fatalf("expected a retry and full completion: %v", p)
+	}
+}
+
 func TestRejectedFinalImportReopensSource(t *testing.T) {
 	c := testCluster(t, testConfig())
-	c.groups["a2"] = fullDestination{c.groups["a2"]}
+	c.groups["a2"] = &rejectFinalImport{Group: c.groups["a2"], once: status.Error(codes.ResourceExhausted, "destination full")}
 	key := keyIn(0)
-	before := put(t, c.Gateway("a"), key, "before", nil)
+	before := put(t, c.client("a"), key, "before", nil)
 	id := addShard(t, c, "2")
 	eventually(t, func() bool {
 		op, err := c.GetOperation(t.Context(), &spb.GetOperationRequest{OperationId: id})
-		return err == nil && op.Status == "BLOCKED" && op.Regions["a"].Reason != ""
+		return err == nil && op.Status == "BLOCKED" && op.Regions["a"].Reason != "" && op.Regions["b"].Reason != ""
 	})
-	r, err := c.Gateway("a").Put(t.Context(), &pb.PutRequest{Key: key, Data: []byte("continued"), ExpectedRev: &before})
-	if err != nil || r.GetRev() <= before || r.GetServedBy().GetInstance() != "a1" || c.topology.Load().Current["a"].Buckets[0].Epoch != 1 {
+	if c.topology.Load().Current["b"].Buckets[0].Epoch != 1 {
+		t.Fatal("secondary switched despite blocked master")
+	}
+	r, err := c.client("a").Put(t.Context(), &pb.PutRequest{Key: key, Data: []byte("continued"), ExpectedRev: &before})
+	if err != nil || r.GetRev() <= before || r.GetServedBy().GetInstance() != "a0" || c.topology.Load().Current["a"].Buckets[0].Epoch != 1 {
 		t.Fatalf("refusal left source sealed or changed ownership: %v %v", r, err)
 	}
 }
@@ -391,18 +628,18 @@ func (g *flakyFinalization) ApplyBucket(ctx context.Context, cmd *spb.Command) (
 
 func TestCutoverRetriesFinalizationWithSameDecision(t *testing.T) {
 	c := testCluster(t, testConfig())
-	for _, id := range []string{"a1", "a2"} {
+	for _, id := range []string{"a0", "a2"} {
 		c.groups[id] = &flakyFinalization{Group: c.groups[id], failed: make(map[spb.Control_Step]uint64)}
 	}
 	key := keyIn(0)
-	rev := put(t, c.Gateway("a"), key, "value", nil)
+	rev := put(t, c.client("a"), key, "value", nil)
 	id := addShard(t, c, "2")
 	eventually(t, func() bool { return progress(t, c, id).Status == "DONE" })
 	p := progress(t, c, id).Regions["a"]
 	if p.Retries != 5 || p.Reason != "" || p.Completed != p.Total {
 		t.Fatalf("unexpected progress after abort and commit retries: %v", p)
 	}
-	got, err := c.Gateway("a").Get(t.Context(), &pb.GetRequest{Key: key})
+	got, err := c.client("a").Get(t.Context(), &pb.GetRequest{Key: key})
 	if err != nil || got.Rev != rev || got.ServedBy.Instance != "a2" {
 		t.Fatalf("new owner unavailable: %v, %v", got, err)
 	}

@@ -8,6 +8,7 @@ import (
 	rpb "github.com/OraCache/oracache/gen/replication/v1"
 	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/internal/partition"
+	"github.com/OraCache/oracache/internal/sharding"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -20,7 +21,11 @@ func (n *Node) identity() *spb.Group {
 	if cfg.Replication.SourceRegion != "" {
 		master = cfg.Replication.SourceRegion
 	}
-	return &spb.Group{GroupId: cfg.GroupID, ShardId: strconv.FormatUint(uint64(cfg.ShardID), 10), Region: cfg.Region, MasterRegion: master, SourceGroupId: cfg.Replication.SourceGroupID, TargetRegion: cfg.Replication.TargetRegion}
+	return &spb.Group{
+		GroupId: cfg.GroupID, ShardId: strconv.FormatUint(uint64(cfg.ShardID), 10), Region: cfg.Region, MasterRegion: master,
+		SourceGroupId: cfg.Replication.SourceGroupID, TargetRegion: cfg.Replication.TargetRegion,
+		Store: sharding.StoreConfig(n.store.Config()),
+	}
 }
 
 // The public cache wire format stays unchanged. Gateway supplies the expected

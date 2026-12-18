@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -24,13 +25,16 @@ type snapshotMetadata struct {
 }
 
 type checkpointResult struct {
-	index   uint64
-	conf    raftpb.ConfState
-	start   time.Time
-	capture time.Duration
-	data    []byte
-	err     error
+	index      uint64
+	transferID uint64
+	conf       raftpb.ConfState
+	start      time.Time
+	capture    time.Duration
+	data       []byte
+	err        error
 }
+
+var errSnapshotTooLarge = errors.New("checkpoint exceeds transport limit")
 
 // snapshotBuffer accumulates the final wire envelope. Bound the allocation
 // before growing, including spare capacity, even for many small writes.
@@ -52,7 +56,7 @@ func (w *snapshotBuffer) Grow(n int) {
 
 func (w *snapshotBuffer) Write(p []byte) (int, error) {
 	if len(p) > w.limit-len(w.data) {
-		return 0, fmt.Errorf("checkpoint exceeds transport limit")
+		return 0, errSnapshotTooLarge
 	}
 	need := len(w.data) + len(p)
 	if need > cap(w.data) {
@@ -71,6 +75,15 @@ func (n *Instance) maybeCheckpoint() error {
 	}
 
 	result := checkpointResult{index: n.applied, conf: n.conf, start: time.Now()}
+	if sm, ok := n.cache.(interface{ TransferID() uint64 }); ok {
+		// Bind the decision to the captured index. The transfer may already
+		// have finished by the time the background encoder reports its result.
+		result.transferID = sm.TransferID()
+		if n.deferredFor != 0 && n.deferredFor == result.transferID {
+			return nil
+		}
+		n.deferredFor = 0
+	}
 	result.conf.Voters = slices.Clone(n.conf.Voters)
 	result.conf.VotersOutgoing = slices.Clone(n.conf.VotersOutgoing)
 	result.conf.Learners = slices.Clone(n.conf.Learners)
@@ -124,6 +137,12 @@ func encodeSnapshot(ctx context.Context, meta snapshotMetadata, encode func(cont
 func (n *Instance) finishCheckpoint(r checkpointResult) error {
 	// Installing a remote snapshot may have superseded this local view.
 	if r.index <= n.snapshotIndex {
+		return nil
+	}
+	if r.transferID != 0 && errors.Is(r.err, errSnapshotTooLarge) {
+		// Staging and the export journal are temporary. Retain the previous
+		// snapshot and its entire log suffix until this transfer ends.
+		n.deferredFor = r.transferID
 		return nil
 	}
 	if r.err != nil {

@@ -98,7 +98,7 @@ type Snapshot struct {
 	// have never reported to this store. It is only populated by LiveConfig.
 	MissingReplicaHeartbeats bool
 	// AppliedMemberships is the last accepted membership of each observed Raft
-	// group. LiveConfig populates it independently of any bootstrap membership.
+	// group, separate from the bootstrap assignments in both Config and LiveConfig.
 	AppliedMemberships []cpconfig.GroupMembership
 	// BootstrapDiscovery allows initial scrape targets for groups that have yet
 	// to report. A restarted store with unknown membership must wait for Raft.
@@ -138,9 +138,7 @@ func CloneHeartbeat(h Heartbeat) Heartbeat {
 	h.Partitions = append([]PartitionStatus(nil), h.Partitions...)
 	for i := range h.Partitions {
 		if m := h.Partitions[i].Membership; m != nil {
-			copyOf := *m
-			copyOf.Members = append([]cpconfig.GroupMember(nil), m.Members...)
-			copyOf.RemovedIDs = append([]uint64(nil), m.RemovedIDs...)
+			copyOf := m.Clone()
 			h.Partitions[i].Membership = &copyOf
 		}
 	}

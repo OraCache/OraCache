@@ -2,6 +2,7 @@ package sharding
 
 import (
 	spb "github.com/OraCache/oracache/gen/sharding/v1"
+	"github.com/OraCache/oracache/internal/store"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -15,9 +16,11 @@ const (
 )
 
 var (
-	expired = status.Error(codes.ResourceExhausted, "export journal exhausted")
-	behind  = status.Error(codes.FailedPrecondition, "tail above cutover budget")
-	fenced  = status.Error(codes.FailedPrecondition, "unexpected transfer or phase")
+	expired          = status.Error(codes.ResourceExhausted, "export journal exhausted")
+	behind           = status.Error(codes.FailedPrecondition, "tail above cutover budget")
+	fenced           = status.Error(codes.FailedPrecondition, "unexpected transfer or phase")
+	waitForEvictions = status.Error(codes.ResourceExhausted, "waiting for replicated evictions")
+	waitForOutbox    = status.Error(codes.ResourceExhausted, "waiting for replication outbox capacity")
 )
 
 func (m *machine) recordEvents(id uint32, events ...*spb.Event) {
@@ -26,22 +29,29 @@ func (m *machine) recordEvents(id uint32, events ...*spb.Event) {
 	}
 }
 
+func changesSize(changes ...*spb.Change) int {
+	return proto.Size(&spb.Journal{Changes: changes})
+}
+
 // Recording and changing the live bucket happen in one Raft apply. If the
 // budget runs out before sealing, only the attempt is lost. No write is lost.
 func (m *machine) record(id uint32, change *spb.Change) {
 	if m.export == nil || m.transfer.Bucket != id {
 		return
 	}
-	m.export.Changes = append(m.export.Changes, change)
-	if proto.Size(&spb.Journal{Changes: m.export.Changes}) > journalBytes {
+	m.changeBytes += changesSize(change)
+	if m.changeBytes > journalBytes {
 		m.finish(spb.Control_RESUME)
+		return
 	}
+	m.export.Changes = append(m.export.Changes, change)
 }
 
 func (m *machine) finish(step spb.Control_Step) {
 	s := &m.slots[m.transfer.Bucket]
 	s.last, s.step = m.transfer.Id, step
 	m.transfer, m.export, m.staging = nil, nil, nil
+	m.changeBytes = 0
 	m.applied, m.ready = 0, false
 }
 
@@ -107,7 +117,14 @@ func (m *machine) control(c *spb.Control) (*spb.Result, error) {
 }
 
 func (m *machine) source(c *spb.Control, s *slot) (*spb.Result, error) {
-	if c.Step == spb.Control_BEGIN && m.export == nil {
+	j := m.export
+	if c.Step == spb.Control_BEGIN {
+		if j.GetPosition() != 0 || j.GetSealed() {
+			return nil, fenced
+		}
+		// The image belongs only to the response. A retry can rebuild it from
+		// the live bucket until TRIM. Keep the original journal: replay and ACK
+		// skip sequences already included in the retried image.
 		part := &bucket{data: s.live.data.Subset(func(key string) bool { return bucketID(key) == c.Transfer.Bucket }), stream: s.live.stream}
 		img, err := part.image()
 		if err != nil {
@@ -116,9 +133,11 @@ func (m *machine) source(c *spb.Control, s *slot) (*spb.Result, error) {
 		if proto.Size(img) > imageBytes {
 			return nil, status.Error(codes.ResourceExhausted, "bucket image exceeds transfer limit")
 		}
-		m.transfer, m.export = c.Transfer, &spb.Journal{Snapshot: img}
+		if j == nil {
+			m.transfer, m.export = c.Transfer, &spb.Journal{}
+		}
+		return &spb.Result{Journal: &spb.Journal{Snapshot: img}}, nil
 	}
-	j := m.export
 	if j == nil && c.Step == spb.Control_RESUME {
 		// A lost BEGIN response leaves CP unsure whether export started.
 		// Fence a late BEGIN even when the source has nothing to resume.
@@ -129,17 +148,13 @@ func (m *machine) source(c *spb.Control, s *slot) (*spb.Result, error) {
 		return nil, fenced
 	}
 	switch c.Step {
-	case spb.Control_BEGIN:
-		if j.Position != 0 || j.Sealed {
-			return nil, fenced
-		}
-		return &spb.Result{Journal: &spb.Journal{Snapshot: proto.Clone(j.Snapshot).(*spb.Image)}}, nil
 	case spb.Control_TRIM:
 		if j.Sealed || c.Position > j.Position+uint64(len(j.Changes)) {
 			return nil, fenced
 		}
 		if c.Position > j.Position {
 			n := c.Position - j.Position
+			m.changeBytes -= changesSize(j.Changes[:n]...)
 			clear(j.Changes[:n])
 			j.Changes, j.Position = j.Changes[n:], c.Position
 		}
@@ -168,7 +183,7 @@ func (m *machine) source(c *spb.Control, s *slot) (*spb.Result, error) {
 func (m *machine) destinationStep(c *spb.Control, s *slot) (*spb.Result, error) {
 	switch c.Step {
 	case spb.Control_DISCARD:
-		_ = m.data.ReserveImport(nil)
+		_ = m.data.ReserveImport(nil, false)
 		// Fence in-flight imports even if the snapshot has not arrived yet.
 		s.last, s.step = c.Transfer.Id, c.Step
 		m.transfer, m.staging, m.applied, m.ready = nil, nil, 0, false
@@ -198,7 +213,14 @@ func (m *machine) destinationStep(c *spb.Control, s *slot) (*spb.Result, error) 
 		if !m.ready || m.staging == nil {
 			return nil, fenced
 		}
+		// Recompute after any intervening Put/Delete. Admission during the
+		// reservation has kept space for these events and the imported outbox.
+		evictions := m.importEvictions()
+		if err := m.admit(evictions); err != nil {
+			return nil, err
+		}
 		m.data.ActivateImport(m.staging.data)
+		m.publish(evictions)
 		m.staging.data = m.data
 		m.pendingDelta(len(m.staging.stream.Pending))
 		s.live, s.epoch = m.staging, c.Transfer.To.Epoch
@@ -238,10 +260,26 @@ func (m *machine) importTail(j *spb.Journal) error {
 		if m.applied != j.Position+uint64(len(j.Changes)) {
 			return fenced
 		}
-		if err := m.data.ReserveImport(m.staging.data); err != nil {
+		if err := m.data.ReserveImport(m.staging.data, m.region == m.master); err != nil {
+			if m.region != m.master && err == store.ErrNoSpace {
+				// The master's evictions may still be in transit.
+				return waitForEvictions
+			}
 			return status.Error(codes.ResourceExhausted, err.Error())
 		}
 		m.ready = true
+		if err := m.admit(m.importEvictions()); err != nil {
+			m.ready = false
+			_ = m.data.ReserveImport(nil, false)
+			return err
+		}
 	}
 	return nil
+}
+
+func (m *machine) importEvictions() []*spb.Event {
+	if !m.ready || m.region != m.master {
+		return nil
+	}
+	return appendEvictions(nil, m.data.ImportVictims())
 }

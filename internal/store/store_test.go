@@ -298,21 +298,21 @@ func TestPutAdmissionPreservesStateOnRejection(t *testing.T) {
 	}
 	refused := errors.New("outbox cannot hold the eviction and write")
 	calls := 0
-	admit := func(keys []string) error {
+	admit := func(keys []string, _ int, _ []string) error {
 		calls++
 		if !slices.Equal(keys, []string{"b", "a"}) {
 			t.Fatalf("affected keys = %v, want [b a]", keys)
 		}
 		return refused
 	}
-	if _, err := s.PutWithAdmission("a", data, nil, admit); !errors.Is(err, refused) {
+	if _, err := s.PutPlanned("a", data, nil, 0, admit); !errors.Is(err, refused) {
 		t.Fatalf("admission error = %v", err)
 	}
 	after, err := s.Checkpoint()
 	if err != nil || !bytes.Equal(before, after) || calls != 1 {
 		t.Fatalf("rejected write changed values, rev or LRU: calls=%d, err=%v", calls, err)
 	}
-	result, err := s.PutWithAdmission("a", data, nil, func(keys []string) error {
+	result, err := s.PutPlanned("a", data, nil, 0, func(keys []string, _ int, _ []string) error {
 		if !slices.Equal(keys, []string{"b", "a"}) {
 			t.Fatalf("retry planned different evictions: %v", keys)
 		}

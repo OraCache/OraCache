@@ -3,7 +3,6 @@ package cpapi
 import (
 	"context"
 	"fmt"
-	"maps"
 	"strconv"
 	"sync"
 	"time"
@@ -21,7 +20,6 @@ import (
 type shardAdmin struct {
 	spb.UnimplementedShardAdminServer
 	controller *sharding.Cluster
-	catalog    sharding.Config
 	groups     map[string]*remoteGroup
 }
 
@@ -33,17 +31,17 @@ func (s *Server) RegisterShards(server grpc.ServiceRegistrar) error {
 	cfg := snap.Config
 	a := &shardAdmin{groups: make(map[string]*remoteGroup)}
 	if cfg != nil {
-		a.catalog = sharding.Config{Master: cfg.MasterRegion(), Initial: "0", Groups: make(map[string]map[string]string)}
+		catalog := sharding.Config{Master: cfg.MasterRegion(), Groups: make(map[string]map[string]string)}
 		clients := map[string]sharding.Group{}
 		for _, p := range cfg.Partitions {
 			if p.GroupID == "" {
 				continue
 			}
 			id := strconv.FormatUint(uint64(p.PartitionID), 10)
-			if a.catalog.Groups[id] == nil {
-				a.catalog.Groups[id] = map[string]string{}
+			if catalog.Groups[id] == nil {
+				catalog.Groups[id] = map[string]string{}
 			}
-			a.catalog.Groups[id][p.Region] = p.GroupID
+			catalog.Groups[id][p.Region] = p.GroupID
 			g := &remoteGroup{api: s, id: p.GroupID, region: p.Region, partition: p.PartitionID}
 			a.groups[g.id], clients[g.id] = g, g
 		}
@@ -52,7 +50,7 @@ func (s *Server) RegisterShards(server grpc.ServiceRegistrar) error {
 			if len(clients) != len(cfg.Partitions) {
 				return fmt.Errorf("each assignment requires a distinct group_id")
 			}
-			a.controller, err = sharding.NewController(context.Background(), a.catalog, clients)
+			a.controller, err = sharding.NewController(context.Background(), catalog, clients)
 			if err != nil {
 				return err
 			}
@@ -88,53 +86,16 @@ func (a *shardAdmin) GetOperation(ctx context.Context, r *spb.GetOperationReques
 	return a.controller.GetOperation(ctx, r)
 }
 
-func (a *shardAdmin) AddShard(ctx context.Context, r *spb.AddShardRequest) (*spb.Operation, error) {
+func (a *shardAdmin) RemoveShard(ctx context.Context, r *spb.RemoveShardRequest) (*spb.Operation, error) {
 	if a.controller == nil {
 		return nil, noCatalog
 	}
-	top, _ := a.GetConfig(ctx, nil)
-	active := map[string]bool{}
-	for _, id := range top.Target {
-		active[id] = true
-	}
-	if active[r.GetShardId()] {
-		return nil, status.Error(codes.AlreadyExists, "shard already allocated")
-	}
-	if r.GetShardId() == "" || len(r.RaftGroupIdsByRegion) == 0 || !maps.Equal(a.catalog.Groups[r.ShardId], r.RaftGroupIdsByRegion) {
-		return nil, status.Error(codes.InvalidArgument, "expected prepared groups for every region")
-	}
-	// Verify storage identities and replication wiring before publishing a plan.
-	if len(a.catalog.Groups[r.ShardId]) > 2 {
-		return nil, status.Error(codes.FailedPrecondition, "storage replication supports at most one secondary region")
-	}
-	active[r.ShardId] = true
-	for id := range active {
-		regions := a.catalog.Groups[id]
-		for region, gid := range regions {
-			g := a.groups[gid]
-			check, cancel := context.WithTimeout(ctx, 3*time.Second)
-			client, err := g.client(check)
-			if err != nil {
-				cancel()
-				return nil, err
-			}
-			info, err := client.Inspect(check, &spb.GetConfigRequest{})
-			cancel()
-			if err != nil {
-				return nil, status.Errorf(codes.Unavailable, "inspect %s: %v", gid, err)
-			}
-			if info.ShardId != id || info.Region != region || info.GroupId != gid || info.MasterRegion != top.MasterRegion {
-				return nil, status.Errorf(codes.FailedPrecondition, "unexpected identity or master for %s", gid)
-			}
-			if region == top.MasterRegion {
-				if len(regions) == 1 && info.TargetRegion == "" || len(regions) == 2 && info.TargetRegion != region && regions[info.TargetRegion] != "" {
-					continue
-				}
-			} else if info.SourceGroupId == regions[top.MasterRegion] {
-				continue
-			}
-			return nil, status.Errorf(codes.FailedPrecondition, "inconsistent regional replication for %s", gid)
-		}
+	return a.controller.RemoveShard(ctx, r)
+}
+
+func (a *shardAdmin) AddShard(ctx context.Context, r *spb.AddShardRequest) (*spb.Operation, error) {
+	if a.controller == nil {
+		return nil, noCatalog
 	}
 	return a.controller.AddShard(ctx, r)
 }
@@ -179,6 +140,20 @@ func (g *remoteGroup) client(ctx context.Context) (spb.BucketTransferClient, err
 		g.conn = conn
 	}
 	return spb.NewBucketTransferClient(g.conn), nil
+}
+
+func (g *remoteGroup) Inspect(parent context.Context) (*spb.Group, error) {
+	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
+	defer cancel()
+	client, err := g.client(ctx)
+	if err != nil {
+		return nil, err
+	}
+	info, err := client.Inspect(ctx, &spb.GetConfigRequest{})
+	if err != nil {
+		return nil, status.Errorf(codes.Unavailable, "inspect %s: %v", g.id, err)
+	}
+	return info, nil
 }
 
 func (g *remoteGroup) ReadBucket(parent context.Context, q *spb.Query) (*spb.Result, error) {

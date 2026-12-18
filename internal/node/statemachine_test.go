@@ -11,8 +11,8 @@ import (
 	"time"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
-	"github.com/OraCache/oracache/internal/node"
-	"github.com/OraCache/oracache/internal/replication"
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
+	"github.com/OraCache/oracache/internal/sharding"
 	"github.com/OraCache/oracache/internal/store"
 	"github.com/OraCache/oracache/shardraft"
 	"go.etcd.io/raft/v3"
@@ -37,13 +37,23 @@ func smallStoreConfig() store.Config {
 	return store.Config{MaxVersions: 2, MaxValueBytes: 100, MaxBytes: 2 * (64 + 3 + 2*(32+100))}
 }
 
-func newSM(t *testing.T) (*node.StateMachine, *store.Store) {
+type testMachine interface {
+	shardraft.ConfiguredStateMachine
+	CaptureCheckpoint() func(context.Context, io.Writer) error
+}
+
+func newSM(t *testing.T) (testMachine, *store.Store) {
 	t.Helper()
 	s, err := store.New(smallStoreConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
-	return node.NewStateMachine(s, &replication.State{}), s
+	return newTestMachine(s), s
+}
+
+func newTestMachine(s *store.Store) testMachine {
+	identity := &spb.Group{GroupId: "r/s0/test", Region: "r", MasterRegion: "r", ShardId: "0"}
+	return sharding.NewMachine(s, identity, 0, nil)
 }
 
 func TestStateMachineMapsStoreResults(t *testing.T) {
@@ -97,7 +107,7 @@ func TestStateMachineMapsStoreResults(t *testing.T) {
 func TestReadsDoNotChangeEvictionOrder(t *testing.T) {
 	ctx := context.Background()
 	val := bytes.Repeat([]byte("x"), 100)
-	apply := func(sm *node.StateMachine, reads bool) {
+	apply := func(sm testMachine, reads bool) {
 		for _, k := range []string{"a", "b", "c", "d"} {
 			if _, err := sm.Put(ctx, &pb.PutRequest{Key: k, Data: val}); err != nil {
 				t.Fatal(err)
@@ -144,17 +154,17 @@ type memCluster struct {
 
 func newMemCluster(t *testing.T) *memCluster {
 	t.Helper()
-	return newMemClusterWith(t, func(_ int, sm *node.StateMachine) shardraft.StateMachine { return sm })
+	return newMemClusterWith(t, func(_ int, sm testMachine) shardraft.StateMachine { return sm })
 }
 
-func newMemClusterWith(t *testing.T, wrap func(int, *node.StateMachine) shardraft.StateMachine) *memCluster {
+func newMemClusterWith(t *testing.T, wrap func(int, testMachine) shardraft.StateMachine) *memCluster {
 	t.Helper()
 	c := &memCluster{network: shardraft.NewMemoryNetwork()}
 	peers := []shardraft.Peer{{ID: 1}, {ID: 2}, {ID: 3}}
 	for i := range peers {
 		sm, s := newSM(t)
 		inst, err := shardraft.NewInstance(shardraft.Config{
-			RegionID: "r", ShardID: 1, GroupID: "r/s1/test", PeerID: peers[i].ID, Peers: peers,
+			RegionID: "r", ShardID: 0, GroupID: "r/s0/test", PeerID: peers[i].ID, Peers: peers,
 			TickInterval: 10 * time.Millisecond, ElectionTicks: 15, HeartbeatTicks: 1,
 			RequestTimeout: 3 * time.Second, SendTimeout: 100 * time.Millisecond, SnapshotEntries: 8,
 			Logger: &raft.DefaultLogger{Logger: log.New(io.Discard, "", 0)},

@@ -10,14 +10,13 @@ import (
 	"time"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
-	"github.com/OraCache/oracache/internal/node"
 	"github.com/OraCache/oracache/shardraft"
 )
 
 // Hold only the first encoder on an armed replica. The raft loop, real store
 // capture, quorum reads and the remaining replicas operate normally.
 type pausedCheckpoint struct {
-	*node.StateMachine
+	testMachine
 	armed                      atomic.Bool
 	started, release, finished chan struct{}
 	count                      atomic.Int32
@@ -25,7 +24,7 @@ type pausedCheckpoint struct {
 
 func (m *pausedCheckpoint) CaptureCheckpoint() func(context.Context, io.Writer) error {
 	m.count.Add(1)
-	encode := m.StateMachine.CaptureCheckpoint()
+	encode := m.testMachine.CaptureCheckpoint()
 	if !m.armed.CompareAndSwap(true, false) {
 		return encode
 	}
@@ -45,8 +44,8 @@ func TestCheckpointDuringRaftTraffic(t *testing.T) {
 	for _, test := range []string{"catch-up", "leader-change", "stop"} {
 		t.Run(test, func(t *testing.T) {
 			var machines [3]*pausedCheckpoint
-			c := newMemClusterWith(t, func(i int, sm *node.StateMachine) shardraft.StateMachine {
-				m := &pausedCheckpoint{StateMachine: sm, started: make(chan struct{}), release: make(chan struct{}), finished: make(chan struct{})}
+			c := newMemClusterWith(t, func(i int, sm testMachine) shardraft.StateMachine {
+				m := &pausedCheckpoint{testMachine: sm, started: make(chan struct{}), release: make(chan struct{}), finished: make(chan struct{})}
 				machines[i] = m
 				return m
 			})

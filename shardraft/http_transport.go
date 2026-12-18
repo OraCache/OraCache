@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"sync"
 
 	"google.golang.org/grpc/codes"
@@ -93,12 +94,43 @@ func (t *HTTPTransport) Send(ctx context.Context, group string, to uint64, data 
 	return nil
 }
 
+// Use the same endpoint and group token as log replication. A proxy or an
+// older node returning a generic 2xx must not count as a successful probe.
+func (t *HTTPTransport) CheckLearner(ctx context.Context, group string, peer Peer) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, peer.RaftAddress, nil)
+	if err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	resp, err := t.client.Do(req)
+	if err != nil {
+		return status.Errorf(codes.Unavailable, "probe learner %d: %v", peer.ID, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent || resp.Header.Get("X-Oracache-Raft-Peer") != strconv.FormatUint(peer.ID, 10) {
+		return status.Errorf(codes.FailedPrecondition, "peer %d must be running in join mode", peer.ID)
+	}
+	if resp.Header.Get("X-Oracache-Raft-Group") != group {
+		return status.Errorf(codes.FailedPrecondition, "peer %d has a different group or incompatible FSM configuration", peer.ID)
+	}
+	return nil
+}
+
 // RaftHandler is mounted by the host at the exact URLs passed to HTTPTransport.
 // It does not create or own a listener. Incoming payloads are size-limited.
 func (n *Instance) RaftHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead && n.cfg.Join && n.Status().Running {
+			w.Header().Set("X-Oracache-Raft-Group", n.wireGroup)
+			w.Header().Set("X-Oracache-Raft-Peer", strconv.FormatUint(n.cfg.PeerID, 10))
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if r.Header.Get("X-Oracache-Raft-Group") != n.wireGroup {
+			http.Error(w, "wrong Raft group or incompatible FSM configuration", http.StatusBadRequest)
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, n.cfg.MaxWireBytes)

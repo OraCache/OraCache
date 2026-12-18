@@ -320,6 +320,9 @@ func (s *Server) GetConfig(ctx context.Context, req *controlplanev1.GetConfigReq
 		return nil, status.Error(codes.Internal, "config snapshot is inconsistent")
 	}
 	response := &controlplanev1.GetConfigResponse{Revision: snapshot.Revision}
+	if !gateway {
+		response.ReplicationTargets = replicationTargets(snapshot)
+	}
 	if s.shards != nil && s.shards.controller != nil {
 		response.Topology, _ = s.shards.controller.GetConfig(ctx, nil)
 	}
@@ -338,6 +341,42 @@ func (s *Server) GetConfig(ctx context.Context, req *controlplanev1.GetConfigReq
 		"revision", response.Revision,
 	)
 	return response, nil
+}
+
+// The applied voter set survives an election. Use the reporting leader as
+// a hint and keep other voters reachable while CP is unavailable.
+func replicationTargets(snapshot statestore.Snapshot) map[string]*controlplanev1.ReplicationTargets {
+	cfg := snapshot.Config
+	master := cfg.MasterRegion()
+	targets := make(map[string]*controlplanev1.ReplicationTargets)
+	for _, m := range snapshot.AppliedMemberships {
+		if m.Region == master {
+			continue
+		}
+		a, ok := cfg.Assignment(m.Region, m.PartitionID)
+		if !ok || a.GroupID != m.GroupID {
+			continue
+		}
+		group := &controlplanev1.ReplicationTargets{}
+		for _, peer := range m.Members {
+			if !peer.Voter {
+				continue
+			}
+			n, ok := cfg.NodeByID(peer.NodeID)
+			// A bootstrap "dead" observation can predate this membership.
+			// Only draining is an explicit routing restriction in the catalog.
+			if ok && (n.Region != m.Region || n.State == cpconfig.NodeStateDraining) {
+				continue
+			}
+			group.Addresses = append(group.Addresses, peer.Address)
+			if peer.PeerID == m.ReporterID {
+				last := len(group.Addresses) - 1
+				group.Addresses[0], group.Addresses[last] = group.Addresses[last], group.Addresses[0]
+			}
+		}
+		targets[m.GroupID] = group
+	}
+	return targets
 }
 
 // countNodeStates считает ноды по состояниям live-view для метрики.

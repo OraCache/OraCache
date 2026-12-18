@@ -3,16 +3,23 @@ package gateway_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	controlplanev1 "github.com/OraCache/oracache/gen/controlplane/v1"
+	pb "github.com/OraCache/oracache/gen/gateway/v1"
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/internal/cpconfig"
 	"github.com/OraCache/oracache/internal/cpconfig/cpconfigtest"
 	"github.com/OraCache/oracache/internal/gateway"
+	"github.com/OraCache/oracache/internal/partition"
 )
 
 type configClientFunc func(context.Context, *controlplanev1.GetConfigRequest) (*controlplanev1.GetConfigResponse, error)
@@ -34,6 +41,155 @@ func fullResponse(revision uint64) *controlplanev1.GetConfigResponse {
 	return &controlplanev1.GetConfigResponse{
 		Revision: revision,
 		Config:   cpconfigtest.Config(revision).ToProto(),
+	}
+}
+
+func beforeLastCutover(t *testing.T, region string, bucket uint32) (*gateway.Router, func()) {
+	t.Helper()
+	router := newRouter(t)
+	cfg := cpconfigtest.ConfigWithCount(1, 2)
+	for i := range cfg.Partitions {
+		p := &cfg.Partitions[i]
+		p.GroupID = fmt.Sprint(p.Region, p.PartitionID)
+	}
+	top := &spb.Topology{Revision: 10, MasterRegion: "eu", LastOperationByShard: map[string]string{"0": "op-2", "1": "op-1"},
+		Current: map[string]*spb.RegionMap{"us": {}, "eu": {}}}
+	for range partition.DefaultCount {
+		top.Target = append(top.Target, "1")
+		for region, current := range top.Current {
+			current.Buckets = append(current.Buckets, &spb.Route{ShardId: "1", GroupId: region + "1", Epoch: 2})
+		}
+	}
+	top.Current[region].Buckets[bucket] = &spb.Route{ShardId: "0", GroupId: region + "0", Epoch: 1}
+	client := configClientFunc(func(context.Context, *controlplanev1.GetConfigRequest) (*controlplanev1.GetConfigResponse, error) {
+		return &controlplanev1.GetConfigResponse{Revision: 1, Config: cfg.ToProto(), Topology: top}, nil
+	})
+	poller := gateway.NewPoller(client, router, "gw-eu")
+	if err := poller.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return router, func() {
+		t.Helper()
+		top = proto.Clone(top).(*spb.Topology)
+		top.Revision++
+		top.Current[region].Buckets[bucket] = &spb.Route{ShardId: "1", GroupId: region + "1", Epoch: 2}
+		if err := poller.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestPollerRetiresRoutesOnlyAfterLastRegionSwitches(t *testing.T) {
+	router, finish := beforeLastCutover(t, "us", 0)
+	if routes := router.Routes(); len(routes.ReadRoutes) != 2 || routes.TopologyRevision != 10 {
+		t.Fatal("donor retired before the final cutover")
+	}
+	finish()
+	routes := router.Routes()
+	if routes.Revision != 1 || routes.TopologyRevision != 11 || routes.RetiredCount != 1 ||
+		routes.MissingReads() != 0 || routes.MissingWrites() != 0 ||
+		routes.ReadRoutes[0].NodeID != "" || routes.WriteRoutes[0].NodeID != "" {
+		t.Fatalf("unexpected routes after removal: %+v", routes)
+	}
+}
+
+func TestEmptyBatchAfterRemovingInitialShard(t *testing.T) {
+	router, finish := beforeLastCutover(t, "us", 0)
+	finish()
+	f := &gateway.Forwarder{Router: router, Dial: func(addr string) (pb.CacheGatewayClient, error) {
+		t.Fatalf("empty batch dialed %s", addr)
+		return nil, nil
+	}}
+	if got, err := f.BatchGet(t.Context(), &pb.BatchGetRequest{}); err != nil || got == nil || len(got.Items) != 0 {
+		t.Fatalf("BatchGet: %v, %v", got, err)
+	}
+	if got, err := f.BatchPut(t.Context(), &pb.BatchPutRequest{}); err != nil || got == nil || len(got.Items) != 0 {
+		t.Fatalf("BatchPut: %v, %v", got, err)
+	}
+}
+
+func TestServedBySurvivesRouteRetirement(t *testing.T) {
+	const key = "k"
+	router, finish := beforeLastCutover(t, "eu", partition.Of(key, partition.DefaultCount))
+	old := router.Routes().ReadRoutes[0]
+	node := &fakeNode{rev: 42}
+	f := &gateway.Forwarder{Router: router, Dial: func(addr string) (pb.CacheGatewayClient, error) {
+		if addr != old.Address {
+			t.Fatalf("unexpected address %s", addr)
+		}
+		finish()
+		return node, nil
+	}}
+	got, err := f.Get(t.Context(), &pb.GetRequest{Key: key})
+	by := got.GetServedBy()
+	if err != nil || node.calls != 1 || got.GetRev() != 42 || by.GetInstance() != old.NodeID || by.GetRegion() != old.Region {
+		t.Fatalf("response %v, %v, calls %d, want %+v", got, err, node.calls, old)
+	}
+}
+
+func TestForwarderRetiredRouteDuringPut(t *testing.T) {
+	const key = "k"
+	for _, tc := range []struct {
+		name  string
+		err   error
+		retry bool
+	}{
+		{"not leader", notLeader(t, ""), true},
+		{"stale route", status.Error(codes.FailedPrecondition, "STALE_ROUTE"), true},
+		{"switching", status.Error(codes.FailedPrecondition, "BUCKET_SWITCHING"), true},
+		{"unknown outcome", status.Error(codes.Unavailable, "lost reply"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router, finish := beforeLastCutover(t, "eu", partition.Of(key, partition.DefaultCount))
+			oldAddr := router.Routes().WriteRoutes[0].Address
+			old, next := &fakeNode{err: tc.err}, &fakeNode{rev: 42}
+			f := &gateway.Forwarder{Router: router, Backoff: time.Millisecond,
+				Dial: func(addr string) (pb.CacheGatewayClient, error) {
+					if addr == oldAddr {
+						finish() // map advances while the first RPC is in flight
+						return old, nil
+					}
+					return next, nil
+				}}
+			got, err := f.Put(t.Context(), &pb.PutRequest{Key: key})
+			if old.calls != 1 {
+				t.Fatalf("old owner received %d calls", old.calls)
+			}
+			if tc.retry {
+				if err != nil || got.GetRev() != 42 || next.calls != 1 {
+					t.Fatalf("new owner received %d calls, result %v %v", next.calls, got, err)
+				}
+			} else if err != tc.err || next.calls != 0 {
+				t.Fatalf("ambiguous write replayed or hidden: %d calls, %v", next.calls, err)
+			}
+		})
+	}
+}
+
+func TestForwarderWaitsForReopenedBucket(t *testing.T) {
+	const key = "k"
+	router, _ := beforeLastCutover(t, "eu", partition.Of(key, partition.DefaultCount))
+	for _, resume := range []bool{false, true} {
+		node := &fakeNode{err: status.Error(codes.FailedPrecondition, "BUCKET_SWITCHING"), rev: 42}
+		f := &gateway.Forwarder{
+			Router: router,
+			Dial:   func(string) (pb.CacheGatewayClient, error) { return node, nil },
+			OnRouteChange: func() {
+				if resume {
+					node.err = nil // RESUME leaves the owner and epoch unchanged.
+				}
+			},
+		}
+		if !resume {
+			f.Timeout = 5 * time.Millisecond
+		}
+		got, err := f.Put(t.Context(), &pb.PutRequest{Key: key})
+		if resume && (err != nil || got.GetRev() != 42 || node.calls != 2) {
+			t.Fatalf("resume: %v, %v, calls=%d", got, err, node.calls)
+		}
+		if !resume && (status.Code(err) != codes.DeadlineExceeded || node.calls != 1) {
+			t.Fatalf("deadline: %v, calls=%d", err, node.calls)
+		}
 	}
 }
 

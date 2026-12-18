@@ -120,10 +120,8 @@ func (s *MemoryStore) UpsertHeartbeat(ctx context.Context, heartbeat Heartbeat) 
 		if old, ok := s.memberships[key]; ok && m.Index == old.Index && p.Term < old.Term {
 			continue
 		}
-		copyOf := *m
+		copyOf := m.Clone()
 		copyOf.Term = p.Term
-		copyOf.Members = append([]cpconfig.GroupMember(nil), m.Members...)
-		copyOf.RemovedIDs = append([]uint64(nil), m.RemovedIDs...)
 		updates[key] = copyOf
 	}
 	for key, m := range updates {
@@ -182,11 +180,11 @@ func (s *MemoryStore) Config(ctx context.Context) (Snapshot, error) {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	var config *cpconfig.Config
-	if s.snapshot.Config != nil {
-		config = s.snapshot.Config.Clone()
+	out := Snapshot{Revision: s.snapshot.Revision, Config: s.snapshot.Config.Clone()}
+	for _, m := range s.memberships {
+		out.AppliedMemberships = append(out.AppliedMemberships, m.Clone())
 	}
-	return Snapshot{Revision: s.snapshot.Revision, Config: config}, nil
+	return out, nil
 }
 
 // ApplyConfig реализует Store.

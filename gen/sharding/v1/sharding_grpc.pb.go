@@ -20,6 +20,7 @@ const _ = grpc.SupportPackageIsVersion8
 
 const (
 	ShardAdmin_AddShard_FullMethodName     = "/sharding.v1.ShardAdmin/AddShard"
+	ShardAdmin_RemoveShard_FullMethodName  = "/sharding.v1.ShardAdmin/RemoveShard"
 	ShardAdmin_GetOperation_FullMethodName = "/sharding.v1.ShardAdmin/GetOperation"
 	ShardAdmin_GetConfig_FullMethodName    = "/sharding.v1.ShardAdmin/GetConfig"
 )
@@ -31,6 +32,7 @@ const (
 // Public administration of a preconfigured multi-region cluster.
 type ShardAdminClient interface {
 	AddShard(ctx context.Context, in *AddShardRequest, opts ...grpc.CallOption) (*Operation, error)
+	RemoveShard(ctx context.Context, in *RemoveShardRequest, opts ...grpc.CallOption) (*Operation, error)
 	GetOperation(ctx context.Context, in *GetOperationRequest, opts ...grpc.CallOption) (*Operation, error)
 	GetConfig(ctx context.Context, in *GetConfigRequest, opts ...grpc.CallOption) (*Topology, error)
 }
@@ -47,6 +49,16 @@ func (c *shardAdminClient) AddShard(ctx context.Context, in *AddShardRequest, op
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(Operation)
 	err := c.cc.Invoke(ctx, ShardAdmin_AddShard_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *shardAdminClient) RemoveShard(ctx context.Context, in *RemoveShardRequest, opts ...grpc.CallOption) (*Operation, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(Operation)
+	err := c.cc.Invoke(ctx, ShardAdmin_RemoveShard_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -80,6 +92,7 @@ func (c *shardAdminClient) GetConfig(ctx context.Context, in *GetConfigRequest, 
 // Public administration of a preconfigured multi-region cluster.
 type ShardAdminServer interface {
 	AddShard(context.Context, *AddShardRequest) (*Operation, error)
+	RemoveShard(context.Context, *RemoveShardRequest) (*Operation, error)
 	GetOperation(context.Context, *GetOperationRequest) (*Operation, error)
 	GetConfig(context.Context, *GetConfigRequest) (*Topology, error)
 	mustEmbedUnimplementedShardAdminServer()
@@ -91,6 +104,9 @@ type UnimplementedShardAdminServer struct {
 
 func (UnimplementedShardAdminServer) AddShard(context.Context, *AddShardRequest) (*Operation, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method AddShard not implemented")
+}
+func (UnimplementedShardAdminServer) RemoveShard(context.Context, *RemoveShardRequest) (*Operation, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method RemoveShard not implemented")
 }
 func (UnimplementedShardAdminServer) GetOperation(context.Context, *GetOperationRequest) (*Operation, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetOperation not implemented")
@@ -125,6 +141,24 @@ func _ShardAdmin_AddShard_Handler(srv interface{}, ctx context.Context, dec func
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ShardAdminServer).AddShard(ctx, req.(*AddShardRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ShardAdmin_RemoveShard_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RemoveShardRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ShardAdminServer).RemoveShard(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ShardAdmin_RemoveShard_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ShardAdminServer).RemoveShard(ctx, req.(*RemoveShardRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -175,6 +209,10 @@ var ShardAdmin_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "AddShard",
 			Handler:    _ShardAdmin_AddShard_Handler,
+		},
+		{
+			MethodName: "RemoveShard",
+			Handler:    _ShardAdmin_RemoveShard_Handler,
 		},
 		{
 			MethodName: "GetOperation",

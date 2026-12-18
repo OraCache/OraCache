@@ -2,128 +2,51 @@ package sharding
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log"
-	"maps"
-	"slices"
-	"sync/atomic"
+	"strconv"
 	"time"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	spb "github.com/OraCache/oracache/gen/sharding/v1"
+	"github.com/OraCache/oracache/internal/store"
 	"github.com/OraCache/oracache/shardraft"
 	"go.etcd.io/raft/v3"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
-var _ pb.CacheGatewayServer = (*Gateway)(nil)
-
-type Gateway struct {
-	pb.UnimplementedCacheGatewayServer
-	region  string
+// Local tests issue a single request to the current owner. Gateway retry
+// and cache invalidation are exercised against the real Forwarder.
+type localClient struct {
 	cluster *Cluster
-	routes  atomic.Pointer[spb.Topology]
-	waiting atomic.Int32
+	region  string
 }
 
-func (g *Gateway) refresh() {
-	for {
-		old, next := g.routes.Load(), g.cluster.topology.Load()
-		if old.GetRevision() >= next.Revision || g.routes.CompareAndSwap(old, next) {
-			return
-		}
-	}
-}
+func (c *Cluster) client(region string) localClient { return localClient{c, region} }
 
-// In-process notification keeps paused writes out of the Raft log. A late
-// waiter either sees a closed channel or a different transfer and reroutes.
-func (g *Gateway) awaitOwner(ctx context.Context, region string, id uint32, transferID uint64) error {
-	c := g.cluster
-	c.mu.Lock()
-	a := c.attempts[region]
-	c.mu.Unlock()
-	if a == nil || a.transfer.Bucket != id || a.transfer.Id != transferID {
-		return nil
+func (c localClient) Get(ctx context.Context, r *pb.GetRequest) (*pb.GetResponse, error) {
+	route := c.cluster.topology.Load().Current[c.region].Buckets[bucketID(r.Key)]
+	out, err := c.cluster.groups[route.GroupId].ReadBucket(ctx, &spb.Query{Route: route, Request: &spb.Query_Get{Get: r}})
+	if err == nil {
+		out.Get.ServedBy = &pb.ServedBy{Region: c.region, Instance: route.GroupId}
 	}
-	if g.waiting.Add(1) > 256 {
-		g.waiting.Add(-1)
-		return status.Error(codes.ResourceExhausted, "gateway switch queue full")
-	}
-	defer g.waiting.Add(-1)
-	select {
-	case <-a.serving:
-		return nil
-	case <-ctx.Done():
-		return status.FromContextError(ctx.Err()).Err()
-	case <-c.ctx.Done():
-		return status.Error(codes.Unavailable, "cluster stopped")
-	}
-}
-
-type dispatch func(context.Context, Group, *spb.Route) (*spb.Result, error)
-
-// Only the two ownership errors prove that a write did not take effect.
-func (g *Gateway) call(parent context.Context, key, region string, send dispatch) (*spb.Result, error) {
-	if key == "" {
-		return nil, invalid
-	}
-	ctx, cancel := context.WithTimeout(parent, gatewayTimeout)
-	defer cancel()
-	id := bucketID(key)
-	for {
-		route := g.routes.Load().Current[region].Buckets[id]
-		out, err := send(ctx, g.cluster.groups[route.GroupId], route)
-		if err == nil {
-			who := &pb.ServedBy{Region: region, Instance: route.GroupId}
-			switch {
-			case out.Get != nil:
-				out.Get.ServedBy = who
-			case out.Put != nil:
-				out.Put.ServedBy = who
-			case out.Delete != nil:
-				out.Delete.ServedBy = who
-			}
-			return out, nil
-		}
-		if errors.Is(err, stale) {
-			g.refresh()
-			if route == g.routes.Load().Current[region].Buckets[id] {
-				return nil, err
-			}
-			continue
-		}
-		var blocked *switchingError
-		if !errors.As(err, &blocked) {
-			return nil, err
-		}
-		if err := g.awaitOwner(ctx, region, id, blocked.transferID); err != nil {
-			return nil, err
-		}
-		g.refresh()
-	}
-}
-
-func (g *Gateway) Get(ctx context.Context, r *pb.GetRequest) (*pb.GetResponse, error) {
-	out, err := g.call(ctx, r.GetKey(), g.region, func(ctx context.Context, n Group, route *spb.Route) (*spb.Result, error) {
-		return n.ReadBucket(ctx, &spb.Query{Route: route, Request: &spb.Query_Get{Get: r}})
-	})
 	return out.GetGet(), err
 }
 
-func (g *Gateway) Put(ctx context.Context, r *pb.PutRequest) (*pb.PutResponse, error) {
-	out, err := g.call(ctx, r.GetKey(), g.cluster.cfg.Master, func(ctx context.Context, n Group, route *spb.Route) (*spb.Result, error) {
-		return n.ApplyBucket(ctx, &spb.Command{Route: route, Request: &spb.Command_Put{Put: r}})
-	})
+func (c localClient) Put(ctx context.Context, r *pb.PutRequest) (*pb.PutResponse, error) {
+	region := c.cluster.cfg.Master
+	route := c.cluster.topology.Load().Current[region].Buckets[bucketID(r.Key)]
+	out, err := c.cluster.groups[route.GroupId].ApplyBucket(ctx, &spb.Command{Route: route, Request: &spb.Command_Put{Put: r}})
+	if err == nil {
+		out.Put.ServedBy = &pb.ServedBy{Region: region, Instance: route.GroupId}
+	}
 	return out.GetPut(), err
 }
 
-func (g *Gateway) Delete(ctx context.Context, r *pb.DeleteRequest) (*pb.DeleteResponse, error) {
-	out, err := g.call(ctx, r.GetKey(), g.cluster.cfg.Master, func(ctx context.Context, n Group, route *spb.Route) (*spb.Result, error) {
-		return n.ApplyBucket(ctx, &spb.Command{Route: route, Request: &spb.Command_Delete{Delete: r}})
-	})
+func (c localClient) Delete(ctx context.Context, r *pb.DeleteRequest) (*pb.DeleteResponse, error) {
+	route := c.cluster.topology.Load().Current[c.cluster.cfg.Master].Buckets[bucketID(r.Key)]
+	out, err := c.cluster.groups[route.GroupId].ApplyBucket(ctx, &spb.Command{Route: route, Request: &spb.Command_Delete{Delete: r}})
 	return out.GetDelete(), err
 }
 
@@ -152,56 +75,69 @@ func (c *Cluster) replicate(source Group, region string) {
 	}
 }
 
-type localCluster struct {
-	*Cluster
-	gateways map[string]*Gateway
+type localGroup struct {
+	*shardraft.Instance
+	info *spb.Group
 }
 
-func (c *localCluster) Gateway(region string) *Gateway { return c.gateways[region] }
+func (g *localGroup) Inspect(context.Context) (*spb.Group, error) {
+	return proto.Clone(g.info).(*spb.Group), nil
+}
 
-func Start(parent context.Context, cfg Config) (*localCluster, error) {
+func startLocal(parent context.Context, cfg Config) (*Cluster, error) {
+	return startWithLimits(parent, cfg, store.Config{}, 0)
+}
+
+func startWithLimits(parent context.Context, cfg Config, storage store.Config, outboxLimit int) (*Cluster, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
-	ctx, stop := context.WithCancel(parent)
 	groups := make(map[string]Group)
 	instances := make(map[string]*shardraft.Instance)
-	regions := slices.Sorted(maps.Keys(cfg.Groups[cfg.Initial]))
+	var secondary string
+	for region := range cfg.Groups[initialShard] {
+		if region != cfg.Master {
+			secondary = region
+		}
+	}
 
 	net := shardraft.NewMemoryNetwork()
 	logger := &raft.DefaultLogger{Logger: log.New(io.Discard, "", 0)}
-	for i, shard := range slices.Sorted(maps.Keys(cfg.Groups)) {
-		for _, region := range regions {
-			group := cfg.Groups[shard][region]
-			m := &machine{data: testStore(), group: group, shard: shard, region: region, master: cfg.Master, regions: regions}
-			if shard == cfg.Initial {
-				for id := range count {
-					m.slots[id] = slot{live: m.emptyBucket(), epoch: 1}
-				}
+	for shard, locations := range cfg.Groups {
+		id, err := strconv.ParseUint(shard, 10, 32)
+		if err != nil {
+			return nil, err
+		}
+		for region, group := range locations {
+			data, err := store.New(storage)
+			if err != nil {
+				return nil, err
 			}
+			info := &spb.Group{GroupId: group, ShardId: shard, Region: region, MasterRegion: cfg.Master, Store: StoreConfig(data.Config())}
+			if region != cfg.Master {
+				info.SourceGroupId = locations[cfg.Master]
+			} else {
+				info.TargetRegion = secondary
+			}
+			m := NewMachine(data, info, outboxLimit, nil)
 			n, err := shardraft.NewInstance(shardraft.Config{
-				GroupID: group, RegionID: region, ShardID: uint32(i + 1), PeerID: 1,
+				GroupID: group, RegionID: region, ShardID: uint32(id), PeerID: 1,
 				Peers: []shardraft.Peer{{ID: 1}}, TickInterval: 5 * time.Millisecond, Logger: logger,
 			}, m, net)
 			if err != nil {
-				stop()
 				return nil, err
 			}
 			if err = net.Register(n); err != nil {
-				stop()
 				return nil, err
 			}
-			groups[group] = n
+			groups[group] = &localGroup{Instance: n, info: info}
 			instances[group] = n
 		}
 	}
-	controller, err := NewController(ctx, cfg, groups)
+	c, err := NewController(parent, cfg, groups)
 	if err != nil {
-		stop()
 		return nil, err
 	}
-	c := &localCluster{Cluster: controller, gateways: make(map[string]*Gateway)}
-	c.wg.Go(func() { <-c.ctx.Done(); stop() })
 	for group, n := range instances {
 		c.wg.Go(func() {
 			if err := n.Run(c.ctx); err != nil {
@@ -219,20 +155,10 @@ func Start(parent context.Context, cfg Config) (*localCluster, error) {
 			}
 		}
 	}
-	for _, region := range regions {
-		g := &Gateway{region: region, cluster: c.Cluster}
-		g.refresh()
-		c.gateways[region] = g
-		c.wg.Go(func() {
-			for wait(c.ctx, 100*time.Millisecond) {
-				g.refresh()
-			}
-		})
-		if region != cfg.Master {
-			for _, groups := range cfg.Groups {
-				source := c.groups[groups[cfg.Master]]
-				c.wg.Go(func() { c.replicate(source, region) })
-			}
+	if secondary != "" {
+		for _, locations := range cfg.Groups {
+			source := c.groups[locations[cfg.Master]]
+			c.wg.Go(func() { c.replicate(source, secondary) })
 		}
 	}
 	return c, nil

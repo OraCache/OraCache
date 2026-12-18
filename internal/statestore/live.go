@@ -16,9 +16,7 @@ func projectLiveConfig(snapshot Snapshot, memberships map[groupKey]cpconfig.Grou
 	config := snapshot.Config.Clone()
 	firstApplied := len(config.Memberships)
 	for _, m := range memberships {
-		copyOf := m
-		copyOf.Members = append([]cpconfig.GroupMember(nil), m.Members...)
-		copyOf.RemovedIDs = append([]uint64(nil), m.RemovedIDs...)
+		copyOf := m.Clone()
 		copyOf.Confirmed = false
 		config.Memberships = append(config.Memberships, copyOf)
 		for _, peer := range m.Members {

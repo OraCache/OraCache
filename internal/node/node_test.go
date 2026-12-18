@@ -1,15 +1,34 @@
 package node
 
 import (
-	"github.com/OraCache/oracache/internal/replication"
 	"reflect"
 	"strings"
 	"testing"
 
+	rpb "github.com/OraCache/oracache/gen/replication/v1"
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/internal/cpagent"
 	"github.com/OraCache/oracache/internal/cpconfig"
 	"github.com/OraCache/oracache/internal/cpconfig/cpconfigtest"
+	"github.com/OraCache/oracache/internal/replication"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
+
+func TestReplicateRejectsWrongSourceBeforeRaft(t *testing.T) {
+	n := &Node{cfg: Config{Region: "b", Replication: replication.Config{SourceRegion: "a", SourceGroupID: "a0"}}}
+	batch := &spb.EventBatch{Events: []*spb.Event{{Key: "k", Sequence: 1}}}
+	for _, req := range []*rpb.ReplicateRequest{
+		{SourceRegion: "c", TargetRegion: "b", StreamId: "a0", Batch: batch},
+		{SourceRegion: "a", TargetRegion: "c", StreamId: "a0", Batch: batch},
+		{SourceRegion: "a", TargetRegion: "b", StreamId: "other", Batch: batch},
+		{SourceRegion: "a", TargetRegion: "b", StreamId: "a0"},
+	} {
+		if _, err := n.Replicate(t.Context(), req); status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("unexpected result for %v: %v", req, err)
+		}
+	}
+}
 
 func TestReplicationRoutesFollowCPPlacement(t *testing.T) {
 	holder := cpconfig.NewHolder()
@@ -19,7 +38,7 @@ func TestReplicationRoutesFollowCPPlacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := n.replicationAddresses(); len(got) != 0 {
+	if got := n.replicationTargets(n.cfg.ShardID); len(got) != 0 {
 		t.Fatal("must wait for CP", got)
 	}
 	c := cpconfigtest.Config(1)
@@ -28,7 +47,7 @@ func TestReplicationRoutesFollowCPPlacement(t *testing.T) {
 	if err := holder.Apply(c); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := n.replicationAddresses(), []string{"10.0.1.1:7000", "10.0.1.2:7000"}; !reflect.DeepEqual(got, want) {
+	if got, want := n.replicationTargets(n.cfg.ShardID), []string{"10.0.1.1:7000", "10.0.1.2:7000"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("routes %v, want %v", got, want)
 	}
 	next := c.Clone()
@@ -38,7 +57,7 @@ func TestReplicationRoutesFollowCPPlacement(t *testing.T) {
 	if err := holder.Apply(next); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := n.replicationAddresses(), []string{"new-us-2:8000", "10.0.1.1:7000"}; !reflect.DeepEqual(got, want) {
+	if got, want := n.replicationTargets(n.cfg.ShardID), []string{"new-us-2:8000", "10.0.1.1:7000"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("updated routes %v, want %v", got, want)
 	}
 	next = next.Clone()
@@ -47,11 +66,11 @@ func TestReplicationRoutesFollowCPPlacement(t *testing.T) {
 	if err := holder.Apply(next); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := n.replicationAddresses(), []string{"10.0.1.1:7000"}; !reflect.DeepEqual(got, want) {
+	if got, want := n.replicationTargets(n.cfg.ShardID), []string{"10.0.1.1:7000"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("draining routes %v, want %v", got, want)
 	}
 	n.cfg.ShardID = 99
-	if got := n.replicationAddresses(); len(got) != 0 {
+	if got := n.replicationTargets(n.cfg.ShardID); len(got) != 0 {
 		t.Fatal("must not use another shard", got)
 	}
 	n.cfg.ShardID = 0
@@ -64,7 +83,7 @@ func TestReplicationRoutesFollowCPPlacement(t *testing.T) {
 	if err := holder.Apply(next); err != nil {
 		t.Fatal(err)
 	}
-	if got := n.replicationAddresses(); len(got) != 0 {
+	if got := n.replicationTargets(n.cfg.ShardID); len(got) != 0 {
 		t.Fatal("old master must stop sending", got)
 	}
 }
