@@ -167,7 +167,8 @@ func (s *EtcdStore) LiveConfig(ctx context.Context, _ time.Time, ttl time.Durati
 		}
 		heartbeats[heartbeat.NodeID] = heartbeat
 	}
-	return projectLiveConfig(state.snapshot, func(node cpconfig.Node) replicaHeartbeat {
+	// Applied Raft membership is currently tracked only by MemoryStore.
+	return projectLiveConfig(state.snapshot, nil, func(node cpconfig.Node) replicaHeartbeat {
 		receipt, recorded := state.receipts[node.ID]
 		received := recorded && receipt.Region == node.Region
 		heartbeat, hasLease := heartbeats[node.ID]

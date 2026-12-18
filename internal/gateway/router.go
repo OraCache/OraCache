@@ -40,6 +40,18 @@ type snapshot struct {
 	masterRegion   string
 	local          map[uint32]partitionRoute
 	write          map[uint32]partitionRoute
+	admin          map[adminKey]adminRoute
+	pausedReads    map[uint32]bool
+}
+
+type adminKey struct {
+	group     string
+	region    string
+	partition uint32
+}
+
+type adminRoute struct {
+	addresses []string
 }
 
 type partitionRoute struct {
@@ -115,14 +127,13 @@ func (r *Router) ApplyView(cfg *cpconfig.Config) error {
 	if _, ok := cfg.RegionByID(r.region); !ok {
 		return fmt.Errorf("%w: %q", ErrUnknownRegion, r.region)
 	}
-	next, err := buildSnapshotMode(r.region, cfg, true)
-	if err != nil {
-		return err
-	}
-
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	old := r.cur.Load()
+	next, err := buildSnapshotMode(r.region, cfg, true, old)
+	if err != nil {
+		return err
+	}
 	if old != nil {
 		if cfg.Revision < old.revision {
 			return fmt.Errorf("%w: have %d, got %d", ErrStaleRevision, old.revision, cfg.Revision)
@@ -138,10 +149,10 @@ func (r *Router) ApplyView(cfg *cpconfig.Config) error {
 }
 
 func buildSnapshot(localRegion string, cfg *cpconfig.Config) (*snapshot, error) {
-	return buildSnapshotMode(localRegion, cfg, false)
+	return buildSnapshotMode(localRegion, cfg, false, nil)
 }
 
-func buildSnapshotMode(localRegion string, cfg *cpconfig.Config, live bool) (*snapshot, error) {
+func buildSnapshotMode(localRegion string, cfg *cpconfig.Config, live bool, previous *snapshot) (*snapshot, error) {
 	masterRegion := cfg.MasterRegion()
 	if masterRegion == "" {
 		return nil, fmt.Errorf("%w: config has no master region", ErrUnknownRegion)
@@ -152,7 +163,10 @@ func buildSnapshotMode(localRegion string, cfg *cpconfig.Config, live bool) (*sn
 		masterRegion:   masterRegion,
 		local:          make(map[uint32]partitionRoute, cfg.PartitionCount),
 		write:          make(map[uint32]partitionRoute, cfg.PartitionCount),
+		admin:          make(map[adminKey]adminRoute),
+		pausedReads:    make(map[uint32]bool),
 	}
+	masterReads := make(map[uint32]partitionRoute)
 	for _, assignment := range cfg.Partitions {
 		if assignment.Region != localRegion && assignment.Region != masterRegion {
 			continue
@@ -163,12 +177,57 @@ func buildSnapshotMode(localRegion string, cfg *cpconfig.Config, live bool) (*sn
 		}
 		if assignment.Region == localRegion {
 			s.local[assignment.PartitionID] = route.forOperation(live && assignment.Ready && !assignment.Readable)
+			if live && localRegion != masterRegion && (assignment.ReplicationReadPaused ||
+				(!assignment.ReplicationReadObserved && previous != nil && previous.masterRegion == masterRegion && previous.pausedReads[assignment.PartitionID])) {
+				s.pausedReads[assignment.PartitionID] = true
+			}
 		}
 		if assignment.Region == masterRegion {
 			s.write[assignment.PartitionID] = route.forOperation(live && assignment.Ready && !assignment.Writable)
+			masterReads[assignment.PartitionID] = route.forOperation(live && !assignment.Readable)
 		}
 	}
+	for partition := range s.pausedReads {
+		s.local[partition] = masterReads[partition]
+	}
+	for _, m := range cfg.Memberships {
+		route := adminRoute{}
+		var leaderAddress string
+		for _, a := range cfg.Partitions {
+			if a.Region == m.Region && a.PartitionID == m.PartitionID {
+				for _, peer := range m.Members {
+					if peer.NodeID == a.LeaderNodeID && (peer.Voter || peer.OutgoingVoter) {
+						leaderAddress = peer.Address
+						break
+					}
+				}
+				break
+			}
+		}
+		if leaderAddress != "" {
+			route.addresses = append(route.addresses, leaderAddress)
+		}
+		for _, peer := range m.Members {
+			if (peer.Voter || peer.OutgoingVoter) && peer.Address != leaderAddress {
+				route.addresses = append(route.addresses, peer.Address)
+			}
+		}
+		s.admin[adminKey{m.GroupID, m.Region, m.PartitionID}] = route
+	}
 	return s, nil
+}
+
+// AdminCandidates returns only voter addresses from the observed Raft group.
+func (r *Router) AdminCandidates(groupID, region string, partition uint32) ([]string, error) {
+	s := r.cur.Load()
+	if s == nil {
+		return nil, ErrNoConfig
+	}
+	admin, ok := s.admin[adminKey{groupID, region, partition}]
+	if !ok {
+		return nil, ErrNoLeader
+	}
+	return append([]string(nil), admin.addresses...), nil
 }
 
 func (route partitionRoute) forOperation(disabled bool) partitionRoute {

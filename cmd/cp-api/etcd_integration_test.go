@@ -394,6 +394,17 @@ func assertConfig(t *testing.T, client controlplanev1.ControlPlaneAPIClient, wan
 	response, err := client.GetConfig(ctx, &controlplanev1.GetConfigRequest{
 		NodeId: "eu-1", Kind: controlplanev1.AgentKind_AGENT_KIND_STORAGE_NODE,
 	})
+	// No node has reported in this scenario. GetConfig now returns a live view
+	// to storage agents as well as gateways, while preserving the topology.
+	want = want.Clone()
+	for i := range want.Nodes {
+		want.Nodes[i].State = cpconfig.NodeStateDead
+	}
+	for i := range want.Partitions {
+		want.Partitions[i].Ready = false
+		want.Partitions[i].Readable = false
+		want.Partitions[i].Writable = false
+	}
 	if err != nil || response.GetRevision() != want.Revision || !proto.Equal(response.GetConfig(), want.ToProto()) {
 		t.Fatalf("GetConfig revision = %d, error = %v, want snapshot at revision %d", response.GetRevision(), err, want.Revision)
 	}

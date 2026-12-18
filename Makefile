@@ -41,7 +41,7 @@ $(eval $(call unit-test,protobuf,gen))
 $(eval $(call unit-test,cli,cmd/oracache))
 
 vet:
-	@set -e; for module in . gen cmd/oracache; do \
+	@set -e; for module in . cmd/oracache; do \
 		(cd $$module && GOWORK=off go vet ./...); \
 	done
 
@@ -79,15 +79,16 @@ generate: $(PROTOC_ARCHIVE)
 	PATH="$(CURDIR)/.tools/bin:$$PATH" .tools/protoc/bin/protoc -I proto -I .tools/protoc/include \
 		--go_out=. --go_opt=module=github.com/OraCache/oracache \
 		--go-grpc_out=. --go-grpc_opt=module=github.com/OraCache/oracache \
-		proto/cache/gateway.proto proto/controlplane/v1/controlplane.proto
+		proto/cache/gateway.proto proto/cache/membership.proto proto/controlplane/v1/controlplane.proto proto/replication/v1/replication.proto proto/shardraft/v1/command.proto
 
 test-e2e:
 	mkdir -p $(REPORTS)
-	rm -f $(REPORTS)/e2e.xml $(REPORTS)/e2e-cp.xml
+	rm -f $(REPORTS)/e2e.xml $(REPORTS)/e2e-cp.xml $(REPORTS)/e2e-replication.xml
 	$(MAKE) $(GOTESTSUM)
 	# Separate Go invocations keep the Compose projects in separate Ryuk sessions.
-	cd integration/e2e && GOWORK=off $(GOTESTSUM) --format testname --junitfile $(REPORTS)/e2e.xml -- -tags=e2e -count=1 -timeout=10m -skip '^TestControlPlaneGatewayFailover$$' ./...
+	cd integration/e2e && GOWORK=off $(GOTESTSUM) --format testname --junitfile $(REPORTS)/e2e.xml -- -tags=e2e -count=1 -timeout=10m -skip '^(TestControlPlaneGatewayFailover|TestRegionReplication)' ./...
 	cd integration/e2e && GOWORK=off $(GOTESTSUM) --format testname --junitfile $(REPORTS)/e2e-cp.xml -- -tags=e2e -count=1 -timeout=10m -run '^TestControlPlaneGatewayFailover$$' .
+	cd integration/e2e && GOWORK=off $(GOTESTSUM) --format testname --junitfile $(REPORTS)/e2e-replication.xml -- -tags=e2e -count=1 -timeout=10m -run '^TestRegionReplication' .
 
 docker-build:
 	docker compose build gateway
@@ -97,3 +98,51 @@ up:
 
 down:
 	docker compose down
+
+.PHONY: demo-build demo-up demo-up-a demo-up-b demo-up-c demo-up-learner demo-stop-node demo-down
+DEMO := docker compose -f compose.replication.yaml
+
+demo-build:
+	$(DEMO) build cp-api
+
+demo-up: demo-build
+	$(DEMO) up -d --no-build --no-recreate
+	$(call demo-wait-route,api-gateway,write,.write_routes["0"].NodeID // "" | length > 0)
+	$(call demo-wait-route,api-gateway-b,local read,.read_routes["0"].Region == "region-b" and (.read_routes["0"].NodeID // "" | length > 0))
+	$(call demo-wait-route,api-gateway-c,local read,.read_routes["0"].Region == "region-c" and (.read_routes["0"].NodeID // "" | length > 0))
+
+define demo-wait-route
+	@command -v curl >/dev/null && command -v jq >/dev/null || { echo '$@ requires curl and jq' >&2; exit 1; }
+	@addr=$$($(DEMO) port $(1) 9466) && test -n "$$addr" || exit 1; \
+	url="http://$$addr/routes"; \
+	echo "Waiting for $(1) $(2) route at $$url"; \
+	for attempt in $$(seq 30); do \
+		if curl -fs --max-time 1 "$$url" | jq -e '$(3)' >/dev/null 2>&1; then \
+			echo '$(1) $(2) route is ready'; exit 0; \
+		fi; \
+		sleep 1; \
+	done; \
+	echo "No $(1) $(2) route at $$url; check: $(DEMO) logs --tail=50 $(1) cp-api" >&2; exit 1
+endef
+
+demo-up-a: demo-build
+	$(DEMO) up -d --no-build --no-recreate api-gateway a-1 a-2 a-3 prometheus grafana
+	$(call demo-wait-route,api-gateway,write,.write_routes["0"].NodeID // "" | length > 0)
+
+demo-up-b:
+	$(DEMO) up -d --no-build --no-recreate b-1 b-2 b-3 api-gateway-b
+	$(call demo-wait-route,api-gateway-b,local read,.read_routes["0"].Region == "region-b" and (.read_routes["0"].NodeID // "" | length > 0))
+
+demo-up-c:
+	$(DEMO) up -d --no-build --no-recreate c-1 c-2 c-3 api-gateway-c
+	$(call demo-wait-route,api-gateway-c,local read,.read_routes["0"].Region == "region-c" and (.read_routes["0"].NodeID // "" | length > 0))
+
+demo-up-learner:
+	$(DEMO) --profile learner up -d --no-build --no-recreate a-4
+
+demo-stop-node:
+	$(if $(and $(filter 1,$(words $(ID))),$(filter a-1 a-2 a-3 a-4 b-1 b-2 b-3 c-1 c-2 c-3,$(ID))),,$(error ID must be a storage node ID))
+	$(DEMO) --profile learner stop $(ID)
+
+demo-down:
+	$(DEMO) --profile learner down -v

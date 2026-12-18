@@ -20,9 +20,17 @@ type Holder struct {
 // валидный snapshot.
 func NewHolder() *Holder { return &Holder{} }
 
-// Apply валидирует next и атомарно заменяет текущий snapshot. При любой ошибке
-// текущий snapshot сохраняется.
+// Apply применяет новую ревизию статической конфигурации.
 func (h *Holder) Apply(next *Config) error {
+	return h.apply(next, false)
+}
+
+// ApplyView обновляет динамические данные, в том числе при прежней ревизии.
+func (h *Holder) ApplyView(next *Config) error {
+	return h.apply(next, true)
+}
+
+func (h *Holder) apply(next *Config, allowSameRevision bool) error {
 	if err := next.Validate(); err != nil {
 		return err
 	}
@@ -30,7 +38,8 @@ func (h *Holder) Apply(next *Config) error {
 	defer h.mu.Unlock()
 	old := h.cur.Load()
 	if old != nil {
-		if next.Revision <= old.Revision {
+		if next.Revision < old.Revision ||
+			(next.Revision == old.Revision && !allowSameRevision) {
 			return fmt.Errorf("%w: have %d, got %d", ErrStaleRevision, old.Revision, next.Revision)
 		}
 		if next.PartitionCount != old.PartitionCount {

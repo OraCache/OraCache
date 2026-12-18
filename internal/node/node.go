@@ -1,5 +1,5 @@
 // Package node is the application layer inside one storage-node process. It
-// wraps the versioned store and one member of the static shard Raft group:
+// wraps the versioned store and one member of the shard Raft group:
 // config and constructors, the client gRPC API delegating to shardraft, the
 // HTTP Raft transport, the CP-agent heartbeat and lifecycle.
 //
@@ -23,10 +23,17 @@ import (
 
 	controlplanev1 "github.com/OraCache/oracache/gen/controlplane/v1"
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
+	membershipv1 "github.com/OraCache/oracache/gen/membership/v1"
+	replicationv1 "github.com/OraCache/oracache/gen/replication/v1"
+	spb "github.com/OraCache/oracache/gen/shardraft/v1"
 	"github.com/OraCache/oracache/internal/cpagent"
 	"github.com/OraCache/oracache/internal/cpconfig"
+	"github.com/OraCache/oracache/internal/cpmetrics"
+	"github.com/OraCache/oracache/internal/replication"
 	"github.com/OraCache/oracache/internal/store"
+	"github.com/OraCache/oracache/internal/ttl"
 	"github.com/OraCache/oracache/shardraft"
+	"github.com/prometheus/client_golang/prometheus"
 	"go.etcd.io/raft/v3"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -34,8 +41,10 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// Peer describes one member of the static group. The list is identical on all
-// processes; only Config.PeerID differs.
+const DefaultTTL = 5 * time.Minute
+
+// Peer describes an initial member or a seed for a joining process. Bootstrap
+// processes use identical lists; joining processes learn the committed registry.
 type Peer struct {
 	ID         uint64 // Raft ID, nonzero
 	NodeID     string // Control Plane node ID, e.g. "node-1"
@@ -50,6 +59,7 @@ type Config struct {
 	GroupID  string // identifies this incarnation of the group
 	PeerID   uint64
 	Peers    []Peer
+	Join     bool               // Peers are seeds; start empty and wait for AddLearner.
 	ReadMode shardraft.ReadMode // zero value: Linearizable
 
 	// Listen addresses; ignored when the matching Listener is supplied.
@@ -63,32 +73,40 @@ type Config struct {
 	HeartbeatInterval  time.Duration
 	ConfigPullInterval time.Duration
 
-	Store store.Config
+	Store       store.Config
+	Replication replication.Config
+	Idempotency IdempotencyConfig
+	TTL         time.Duration
 
-	// Raft timing; zero values select shardraft defaults.
-	TickInterval    time.Duration
-	ElectionTicks   int
-	RequestTimeout  time.Duration
-	SnapshotEntries uint64
+	// Zero values select shardraft defaults.
+	TickInterval     time.Duration
+	ElectionTicks    int
+	RequestTimeout   time.Duration
+	SnapshotEntries  uint64
+	MaxRaftWireBytes int64
 
 	Logger *slog.Logger
 }
 
 // Node is one storage-node module. Create with New, run with Run.
 type Node struct {
-	cfg      Config
-	log      *slog.Logger
-	store    *store.Store
-	inst     *shardraft.Instance
-	grpcLis  net.Listener
-	raftLis  net.Listener
-	httpSrv  *http.Server
-	grpcSrv  *grpc.Server
-	agent    *cpagent.Agent
-	cpConn   *grpc.ClientConn
-	httpCli  *http.Client
-	peerNode map[uint64]string
-	once     sync.Once
+	cfg        Config
+	log        *slog.Logger
+	store      *store.Store
+	machine    *StateMachine
+	inst       *shardraft.Instance
+	grpcLis    net.Listener
+	raftLis    net.Listener
+	httpSrv    *http.Server
+	grpcSrv    *grpc.Server
+	agent      *cpagent.Agent
+	cpConn     *grpc.ClientConn
+	httpCli    *http.Client
+	once       sync.Once
+	senders    []*replication.Sender
+	ttlBatcher *ttl.Batcher
+	ttlExpirer *ttl.Expirer
+	reads      *ttl.Buffer
 }
 
 // New validates the configuration, binds the listeners and builds the store and
@@ -103,38 +121,132 @@ func New(cfg Config) (*Node, error) {
 	if cfg.CPAddr != "" && cfg.ReadMode != shardraft.Linearizable {
 		return nil, errors.New("node: Control Plane integration requires linearizable reads")
 	}
-	n := &Node{cfg: cfg, log: cfg.Logger.With("node", cfg.NodeID), peerNode: map[uint64]string{}}
+	if len(cfg.Replication.TargetRegions) != 0 && cfg.CPAddr == "" {
+		return nil, errors.New("node: outgoing replication requires Control Plane discovery")
+	}
+	if limit := shardraft.CheckpointByteLimit(cfg.MaxRaftWireBytes); len(cfg.Replication.TargetRegions) != 0 && limit > 0 {
+		// Leave room for the Store and metadata, including on shards with a
+		// smaller transport limit.
+		if cfg.Replication.OutboxBytesLimit == 0 {
+			cfg.Replication.OutboxBytesLimit = min(replication.DefaultOutboxBytesLimit, max(1, limit/8))
+		}
+		if cfg.Replication.OutboxBytesLimit >= limit {
+			return nil, errors.New("node: replication outbox byte limit must be below the Raft checkpoint limit")
+		}
+	}
+	replState, err := replication.NewState(replication.StateOptions{
+		Region: cfg.Region, ShardID: cfg.ShardID, GroupID: cfg.GroupID,
+		Config: cfg.Replication,
+	})
+	if err != nil {
+		return nil, err
+	}
+	cfg.Replication = replState.Config()
+	rc := &cfg.Replication
+
+	if cfg.TTL < 0 {
+		return nil, errors.New("node: TTL must be nonnegative")
+	}
+	if rc.SourceRegion != "" {
+		cfg.TTL = 0
+	} else if cfg.TTL == 0 {
+		cfg.TTL = DefaultTTL
+	}
+
+	n := &Node{cfg: cfg, log: cfg.Logger.With("node", cfg.NodeID)}
 
 	raftPeers := make([]shardraft.Peer, 0, len(cfg.Peers))
 	addrs := make(map[uint64]string, len(cfg.Peers))
+	local := false
 	for _, p := range cfg.Peers {
 		if p.NodeID == "" || p.ClientAddr == "" || p.RaftURL == "" {
 			return nil, fmt.Errorf("node: peer %d needs node ID, client address and raft URL", p.ID)
 		}
-		raftPeers = append(raftPeers, shardraft.Peer{ID: p.ID, Address: p.ClientAddr})
+		raftPeers = append(raftPeers, shardraft.Peer{ID: p.ID, Address: p.ClientAddr, NodeID: p.NodeID, RaftAddress: p.RaftURL})
 		addrs[p.ID] = p.RaftURL
-		n.peerNode[p.ID] = p.NodeID
+		if p.ID == cfg.PeerID && p.NodeID == cfg.NodeID {
+			local = true
+		}
 	}
-	if n.peerNode[cfg.PeerID] != cfg.NodeID {
+	if !local {
 		return nil, fmt.Errorf("node: peer %d is not %q in the peer list", cfg.PeerID, cfg.NodeID)
 	}
 
-	var err error
 	if n.store, err = store.New(cfg.Store); err != nil {
 		return nil, err
 	}
+	policy, idem, err := cfg.Idempotency.policy(cfg.ShardID, cfg.MaxRaftWireBytes, n.store.Config(), cfg.Replication)
+	if err != nil {
+		return nil, err
+	}
+	n.cfg.Idempotency = idem
 	n.httpCli = &http.Client{Timeout: 2 * time.Second}
 	transport, err := shardraft.NewHTTPTransport(addrs, n.httpCli)
 	if err != nil {
 		return nil, err
 	}
+	metrics := cpmetrics.NewRegistry()
+	metrics.RegisterProcessCollectors()
+	raftMetrics := newRaftMetrics(metrics.Prometheus(), n)
+	sm := NewStateMachine(n.store, replState)
+	sm.idempotencyMetrics = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "oracache_idempotency_apply_total",
+		Help: "Raft apply decisions for repeated IDs, ID conflicts and capacity refusals, per replica.",
+	}, []string{"outcome"})
+	metrics.Prometheus().MustRegister(sm.idempotencyMetrics)
+	for _, outcome := range []string{"replay", "key_conflict", "capacity_refused"} {
+		sm.idempotencyMetrics.WithLabelValues(outcome)
+	}
+	if cfg.MaxRaftWireBytes > 0 {
+		sm.snapshotLimit = uint64(cfg.MaxRaftWireBytes)
+	}
+	n.machine = sm
+	n.reads = sm.reads
+	registerOutboxMetrics(metrics.Prometheus(), cfg, sm)
 	n.inst, err = shardraft.NewInstance(shardraft.Config{
 		RegionID: cfg.Region, ShardID: cfg.ShardID, GroupID: cfg.GroupID,
-		PeerID: cfg.PeerID, Peers: raftPeers, ReadMode: cfg.ReadMode,
+		PeerID: cfg.PeerID, Peers: raftPeers, Join: cfg.Join, ReadMode: cfg.ReadMode,
 		TickInterval: cfg.TickInterval, ElectionTicks: cfg.ElectionTicks,
-		RequestTimeout: cfg.RequestTimeout, SnapshotEntries: cfg.SnapshotEntries,
-		Logger: &raft.DefaultLogger{Logger: log.New(io.Discard, "", 0)},
-	}, NewStateMachine(n.store), transport)
+		RequestTimeout: cfg.RequestTimeout, SnapshotEntries: cfg.SnapshotEntries, MaxWireBytes: cfg.MaxRaftWireBytes,
+		IdempotencyPolicy: policy, IdempotencyBytes: idem.MaxBytes, PartitionCount: idem.PartitionCount,
+		Observer: raftMetrics,
+		Logger:   &raft.DefaultLogger{Logger: log.New(io.Discard, "", 0)},
+		TTL:      cfg.TTL,
+	}, sm, transport)
+	if err != nil {
+		return nil, err
+	}
+	n.ttlBatcher, err = ttl.NewBatcher(ttl.BatcherOptions{
+		NodeID:          cfg.NodeID,
+		Region:          cfg.Region,
+		GroupID:         cfg.GroupID,
+		ShardID:         cfg.ShardID,
+		TTL:             cfg.TTL,
+		Buffer:          n.reads,
+		Raft:            n.inst,
+		ResolveTarget:   n.resolveReadReportTarget,
+		CanApplyLocally: n.readBatchingActive,
+		Logger:          n.log,
+	})
+	if err != nil {
+		return nil, err
+	}
+	n.ttlExpirer, err = ttl.NewExpirer(ttl.ExpirerOptions{
+		Raft:      n.inst,
+		CanExpire: n.readBatchingActive,
+		Logger:    n.log,
+	})
+	if err != nil {
+		return nil, err
+	}
+	ttlReceiver, err := ttl.NewReceiver(ttl.ReceiverOptions{
+		Region:         cfg.Region,
+		GroupID:        cfg.GroupID,
+		ShardID:        cfg.ShardID,
+		Buffer:         n.reads,
+		CanAccept:      n.readBatchingActive,
+		ValidateSource: n.validateReadReportSource,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -148,7 +260,9 @@ func New(cfg Config) (*Node, error) {
 	}
 
 	if cfg.CPAddr != "" {
-		n.cpConn, err = grpc.NewClient(cfg.CPAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		n.cpConn, err = grpc.NewClient(cfg.CPAddr,
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithDisableServiceConfig())
 		if err != nil {
 			n.grpcLis.Close()
 			n.raftLis.Close()
@@ -170,17 +284,40 @@ func New(cfg Config) (*Node, error) {
 
 	mux := http.NewServeMux()
 	mux.Handle("/raft", n.inst.RaftHandler())
+	mux.Handle("/metrics", metrics.Handler())
+	mux.HandleFunc("/membership", n.membershipHTTP)
 	mux.HandleFunc("/status", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(n.inst.Status())
 	})
 	n.httpSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	serverOptions := []grpc.ServerOption{grpc.MaxRecvMsgSize(16 << 20)}
+	interceptors := []grpc.UnaryServerInterceptor{cpmetrics.CacheRPCInterceptor(metrics.Prometheus()), n.identifyProtectedResult}
 	if n.agent != nil {
-		serverOptions = append(serverOptions, grpc.UnaryInterceptor(n.requireMasterForWrites))
+		interceptors = append(interceptors, n.requireMasterForWrites)
 	}
-	n.grpcSrv = grpc.NewServer(serverOptions...)
+	n.grpcSrv = grpc.NewServer(grpc.MaxRecvMsgSize(16<<20), grpc.ChainUnaryInterceptor(interceptors...))
 	pb.RegisterCacheGatewayServer(n.grpcSrv, shardraft.GatewayServer(n.inst))
+	membershipv1.RegisterMembershipAdminServer(n.grpcSrv, &membershipServer{n: n})
+	spb.RegisterReadBatchServiceServer(n.grpcSrv, ttlReceiver)
+	if rc.SourceRegion != "" {
+		replicationv1.RegisterReplicationServiceServer(n.grpcSrv, &replication.Receiver{Destination: n.inst})
+	}
+	for _, target := range rc.TargetRegions {
+		sender, err := replication.NewSender(
+			replicationSource{Instance: n.inst, machine: sm},
+			cfg.Region,
+			target,
+			cfg.GroupID,
+			cfg.ShardID,
+			func() []string { return n.replicationAddresses(target) },
+			n.log,
+		)
+		if err != nil {
+			n.shutdown()
+			return nil, err
+		}
+		n.senders = append(n.senders, sender)
+	}
 	return n, nil
 }
 
@@ -211,13 +348,31 @@ func (n *Node) requireMasterForWrites(ctx context.Context, req any, info *grpc.U
 		if config == nil {
 			return nil, status.Error(codes.Unavailable, "storage node has not received its Control Plane configuration")
 		}
+		if shardraft.HasIdempotencyKey(req) {
+			if count := n.cfg.Idempotency.PartitionCount; count != 0 && count != config.PartitionCount {
+				return nil, status.Error(codes.FailedPrecondition, "idempotency_v1 Partition count differs from Control Plane configuration")
+			}
+		}
 		if config.MasterRegion() != n.cfg.Region {
 			return nil, status.Error(codes.FailedPrecondition, "client writes require the master region")
 		}
 		node, assigned := config.NodeByID(n.cfg.NodeID)
 		assignment, placed := config.Assignment(n.cfg.Region, n.cfg.ShardID)
-		if !assigned || node.Region != n.cfg.Region || node.State == cpconfig.NodeStateDraining ||
-			!placed || !slices.Contains(assignment.ReplicaNodeIDs, n.cfg.NodeID) {
+		if assigned && (node.Region != n.cfg.Region || node.State == cpconfig.NodeStateDraining) {
+			return nil, status.Error(codes.FailedPrecondition, "storage node has no active placement for this partition")
+		}
+		member := false
+		if n.inst != nil {
+			for _, peer := range n.inst.Membership().Members {
+				if peer.ID == n.cfg.PeerID && peer.NodeID == n.cfg.NodeID && peer.Voter {
+					member = true
+					break
+				}
+			}
+		} else {
+			member = assigned && placed && slices.Contains(assignment.ReplicaNodeIDs, n.cfg.NodeID)
+		}
+		if !member {
 			return nil, status.Error(codes.FailedPrecondition, "storage node has no active placement for this partition")
 		}
 	}
@@ -226,7 +381,7 @@ func (n *Node) requireMasterForWrites(ctx context.Context, req any, info *grpc.U
 
 // PartitionStatuses implements cpagent.StatusProvider with the actual status.
 func (n *Node) PartitionStatuses(context.Context) ([]*controlplanev1.PartitionStatus, error) {
-	s := n.inst.Status()
+	s, m := n.inst.HeartbeatState()
 	ps := &controlplanev1.PartitionStatus{
 		PartitionId:  s.ShardID,
 		Role:         protoRole(s.Role),
@@ -236,7 +391,27 @@ func (n *Node) PartitionStatuses(context.Context) ([]*controlplanev1.PartitionSt
 		Ready:        s.Ready && s.Running && (n.agent == nil || n.agent.Config() != nil),
 	}
 	if s.LeaderID != 0 {
-		ps.LeaderId = n.peerNode[s.LeaderID]
+		for _, member := range m.Members {
+			if member.ID == s.LeaderID {
+				ps.LeaderId = member.NodeID
+				break
+			}
+		}
+	}
+	if s.IsLearner {
+		ps.Role = controlplanev1.RaftRole_RAFT_ROLE_LEARNER
+	}
+	if s.Role == "StateLeader" && m.Index > 0 && len(m.Members) > 0 {
+		wire := &controlplanev1.GroupMembership{GroupId: m.GroupID, Region: n.cfg.Region, PartitionId: s.ShardID, ReporterPeerId: n.cfg.PeerID, ConfigIndex: m.Index, Joint: m.Joint, RemovedIds: m.RemovedIDs}
+		for _, peer := range m.Members {
+			wire.Members = append(wire.Members, &controlplanev1.GroupMember{PeerId: peer.ID, NodeId: peer.NodeID, Address: peer.Address, RaftAddress: peer.RaftAddress, Voter: peer.Voter, Learner: peer.Learner, OutgoingVoter: peer.OutgoingVoter})
+		}
+		ps.Membership = wire
+		for _, region := range n.cfg.Replication.TargetRegions {
+			ps.ReplicaReads = append(ps.ReplicaReads, &controlplanev1.ReplicaReadStatus{
+				Region: region, Paused: n.machine.readPaused[region].Load(),
+			})
+		}
 	}
 	return []*controlplanev1.PartitionStatus{ps}, nil
 }
@@ -269,8 +444,35 @@ func (n *Node) Run(ctx context.Context) error {
 	go func() { serveErr <- n.httpSrv.Serve(n.raftLis) }()
 	if n.agent != nil {
 		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-n.inst.MembershipEvents():
+					n.agent.TriggerHeartbeat()
+				case <-n.machine.readChanged:
+					n.agent.TriggerHeartbeat()
+				}
+			}
+		}()
+		wg.Add(1)
 		go func() { defer wg.Done(); _ = n.agent.Run(ctx) }()
 	}
+	for _, sender := range n.senders {
+		wg.Go(func() {
+			sender.Run(ctx)
+		})
+	}
+
+	wg.Go(func() {
+		n.ttlBatcher.Run(ctx)
+	})
+	wg.Go(func() {
+		n.ttlExpirer.Run(ctx)
+	})
+
 	n.log.Info("storage node started", "grpc", n.GRPCAddr(), "raft", n.RaftAddr(), "peer_id", n.cfg.PeerID)
 
 	var runErr error
@@ -314,5 +516,38 @@ func (n *Node) shutdown() {
 		if n.cpConn != nil {
 			_ = n.cpConn.Close()
 		}
+		for _, sender := range n.senders {
+			sender.Close()
+		}
 	})
+}
+
+// replicationAddresses uses the existing CP agent's last-known-good GetConfig
+// snapshot. STORAGE_NODE views contain placement, not fresh leader observations:
+// try the configured leader first, then the remaining replicas of this shard.
+// This tolerates elections without changing the config revision or CP API.
+func (n *Node) replicationAddresses(target string) []string {
+	c := n.agent.Config()
+	if c == nil || c.MasterRegion() != n.cfg.Region {
+		return nil
+	}
+	r, ok := c.RegionByID(target)
+	if !ok || r.Role != cpconfig.RegionRoleSlave {
+		return nil
+	}
+	a, ok := c.Assignment(target, n.cfg.ShardID)
+	if !ok {
+		return nil
+	}
+	var addresses []string
+	seen := make(map[string]bool)
+	for _, id := range append([]string{a.LeaderNodeID}, a.ReplicaNodeIDs...) {
+		node, ok := c.NodeByID(id)
+		if !ok || node.Region != target || node.Address == "" || node.State == cpconfig.NodeStateDead || node.State == cpconfig.NodeStateDraining || seen[node.Address] {
+			continue
+		}
+		seen[node.Address] = true
+		addresses = append(addresses, node.Address)
+	}
+	return addresses
 }

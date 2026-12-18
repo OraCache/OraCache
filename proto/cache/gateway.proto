@@ -122,6 +122,10 @@ message PutRequest {
   optional uint64 expected_rev = 3;
 
   RoutingHints hints = 4;
+
+  // Use 1..128 UTF-8 bytes to identify one mutation in the master Partition's
+  // Raft Group. Use the same key and mutation on retry. Omit for a plain write.
+  optional string idempotency_key = 5;
 }
 
 enum PutStatus {
@@ -155,6 +159,9 @@ message DeleteRequest {
   uint64 rev = 2;
 
   RoutingHints hints = 3;
+
+  // Same semantics as PutRequest.idempotency_key.
+  optional string idempotency_key = 4;
 }
 
 enum DeleteStatus {
@@ -182,6 +189,11 @@ message BatchGetResponse {
 
 message BatchPutRequest {
   repeated PutRequest items = 1;    // не больше 1000
+
+  // One key for 1..1000 ordered items in the same Partition. Omit
+  // idempotency_key on every item. For a keyed batch, admission failure
+  // applies no items. An admitted batch returns one result per item.
+  optional string idempotency_key = 2;
 }
 
 message BatchPutResponse {

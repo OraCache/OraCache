@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -14,12 +15,13 @@ import (
 )
 
 type storeOptions struct {
-	backend    string
-	endpoints  string
-	prefix     string
-	configPath string
-	nodeTTL    time.Duration
-	devCluster bool
+	membershipFile string
+	backend        string
+	endpoints      string
+	prefix         string
+	configPath     string
+	nodeTTL        time.Duration
+	devCluster     bool
 }
 
 func openStore(ctx context.Context, options storeOptions) (statestore.Store, uint64, func(), error) {
@@ -29,7 +31,10 @@ func openStore(ctx context.Context, options storeOptions) (statestore.Store, uin
 
 	switch options.backend {
 	case "memory":
-		memory := statestore.NewMemory()
+		memory, err := statestore.OpenMemory(options.membershipFile)
+		if err != nil {
+			slog.Warn("storage discovery waiting for Raft membership after checkpoint error", "error", err)
+		}
 		store, publish = memory, memory.ApplyConfig
 	case "etcd":
 		endpoints := strings.Split(options.endpoints, ",")

@@ -17,6 +17,7 @@ import (
 	"github.com/OraCache/oracache/internal/cpconfig"
 	"github.com/OraCache/oracache/internal/cpmetrics"
 	"github.com/OraCache/oracache/internal/statestore"
+	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -104,6 +105,8 @@ type Server struct {
 	nodeTTL           time.Duration
 	startedAt         time.Time
 	metrics           *cpmetrics.Metrics
+	heartbeatDuration prometheus.Observer
+	getConfigDuration prometheus.Observer
 }
 
 // New создаёт сервер CP API. store не должен быть nil.
@@ -122,8 +125,13 @@ func New(store statestore.Store, opts ...Option) *Server {
 	for _, opt := range opts {
 		opt(s)
 	}
+	duration := cpmetrics.NewDuration(s.metrics.Prometheus(), "oracache_cp_rpc_duration_seconds", "Control Plane RPC handler duration in seconds.", "operation")
+	s.heartbeatDuration = duration.WithLabelValues("report_heartbeat")
+	s.getConfigDuration = duration.WithLabelValues("get_config")
 	s.startedAt = s.clock.Now()
 	s.metrics.RegisterGaugeFunc(cpmetrics.HeartbeatAge, "Seconds since the CP API received the last heartbeat from a configured node.", s.heartbeatAges)
+	s.metrics.RegisterGaugeFunc("oracache_cp_raft_member", "Replica in the last applied Raft group membership received by Control Plane.", s.raftMembers)
+	s.metrics.RegisterGaugeFunc("oracache_cp_raft_membership_fresh", "Raft membership confirmation: 1 current, 0 last known, -1 unknown.", s.raftMembershipFreshness)
 	return s
 }
 
@@ -150,6 +158,8 @@ func (s *Server) heartbeatAges(ctx context.Context) ([]cpmetrics.GaugeSample, er
 // ReportHeartbeat реализует controlplanev1.ControlPlaneAPI. Он сохраняет полный
 // snapshot локальных partition-групп и возвращает текущую revision конфигурации.
 func (s *Server) ReportHeartbeat(ctx context.Context, req *controlplanev1.HeartbeatRequest) (*controlplanev1.HeartbeatResponse, error) {
+	start := time.Now()
+	defer func() { s.heartbeatDuration.Observe(time.Since(start).Seconds()) }()
 	if req == nil {
 		s.metrics.Heartbeat(cpmetrics.HeartbeatInvalid)
 		return nil, status.Error(codes.InvalidArgument, "heartbeat request is required")
@@ -204,7 +214,7 @@ func (s *Server) ReportHeartbeat(ctx context.Context, req *controlplanev1.Heartb
 		if err != nil {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
-		heartbeat.Partitions = append(heartbeat.Partitions, statestore.PartitionStatus{
+		ps := statestore.PartitionStatus{
 			PartitionID:  p.GetPartitionId(),
 			Role:         role,
 			Term:         p.GetTerm(),
@@ -213,11 +223,38 @@ func (s *Server) ReportHeartbeat(ctx context.Context, req *controlplanev1.Heartb
 			LeaderID:     p.GetLeaderId(),
 			Ready:        p.GetReady(),
 			LastError:    p.GetLastError(),
-		})
+		}
+		if len(p.GetReplicaReads()) != 0 {
+			ps.ReplicaReads = make(map[string]bool, len(p.GetReplicaReads()))
+			for _, decision := range p.GetReplicaReads() {
+				region := decision.GetRegion()
+				if err := validateID("replica region", region); err != nil {
+					return nil, err
+				}
+				if _, exists := ps.ReplicaReads[region]; exists {
+					return nil, status.Error(codes.InvalidArgument, "duplicate replica read decision")
+				}
+				ps.ReplicaReads[region] = decision.GetPaused()
+			}
+		}
+		if wire := p.GetMembership(); wire != nil {
+			m := &cpconfig.GroupMembership{GroupID: wire.GetGroupId(), Region: wire.GetRegion(), PartitionID: wire.GetPartitionId(), ReporterID: wire.GetReporterPeerId(), Index: wire.GetConfigIndex(), Joint: wire.GetJoint(), RemovedIDs: append([]uint64(nil), wire.GetRemovedIds()...)}
+			for _, peer := range wire.GetMembers() {
+				if peer == nil {
+					return nil, status.Error(codes.InvalidArgument, "nil membership peer")
+				}
+				m.Members = append(m.Members, cpconfig.GroupMember{PeerID: peer.GetPeerId(), NodeID: peer.GetNodeId(), Address: peer.GetAddress(), RaftAddress: peer.GetRaftAddress(), Voter: peer.GetVoter(), Learner: peer.GetLearner(), OutgoingVoter: peer.GetOutgoingVoter()})
+			}
+			ps.Membership = m
+		}
+		heartbeat.Partitions = append(heartbeat.Partitions, ps)
 	}
 
 	revision, err := s.store.UpsertHeartbeat(ctx, heartbeat)
 	if err != nil {
+		if errors.Is(err, statestore.ErrMembershipConflict) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
 		if errors.Is(err, statestore.ErrInvalidHeartbeat) {
 			s.metrics.Heartbeat(cpmetrics.HeartbeatInvalid)
 			return nil, status.Error(codes.InvalidArgument, "invalid heartbeat")
@@ -243,6 +280,8 @@ func (s *Server) ReportHeartbeat(ctx context.Context, req *controlplanev1.Heartb
 // GetConfig выдаёт Gateway live-view при той же revision. Во время старта CP
 // может вернуть только revision, пока назначенные реплики собирают наблюдения.
 func (s *Server) GetConfig(ctx context.Context, req *controlplanev1.GetConfigRequest) (*controlplanev1.GetConfigResponse, error) {
+	start := time.Now()
+	defer func() { s.getConfigDuration.Observe(time.Since(start).Seconds()) }()
 	if req == nil {
 		s.metrics.ConfigPull(cpmetrics.PullError)
 		return nil, status.Error(codes.InvalidArgument, "config request is required")
@@ -256,19 +295,15 @@ func (s *Server) GetConfig(ctx context.Context, req *controlplanev1.GetConfigReq
 		return nil, status.Error(codes.InvalidArgument, "kind must be GATEWAY or STORAGE_NODE")
 	}
 
-	gateway := req.GetKind() == controlplanev1.AgentKind_AGENT_KIND_GATEWAY
 	var (
 		snapshot  statestore.Snapshot
 		err       error
 		warmingUp bool
 	)
-	if gateway {
-		now := s.clock.Now()
-		snapshot, err = s.store.LiveConfig(ctx, now.UTC(), s.nodeTTL)
-		warmingUp = snapshot.MissingReplicaHeartbeats && now.Before(s.startedAt.Add(s.nodeTTL))
-	} else {
-		snapshot, err = s.store.Config(ctx)
-	}
+	// gateway := req.GetKind() == controlplanev1.AgentKind_AGENT_KIND_GATEWAY
+	now := s.clock.Now()
+	snapshot, err = s.store.LiveConfig(ctx, now.UTC(), s.nodeTTL)
+	warmingUp = snapshot.MissingReplicaHeartbeats && now.Before(s.startedAt.Add(s.nodeTTL))
 	if err != nil {
 		s.metrics.ConfigPull(cpmetrics.PullError)
 		s.log.ErrorContext(ctx, "store config failed", "node_id", req.GetNodeId(), "error", err)
@@ -293,7 +328,7 @@ func (s *Server) GetConfig(ctx context.Context, req *controlplanev1.GetConfigReq
 		)
 		return nil, status.Error(codes.Internal, "config snapshot is inconsistent")
 	}
-	if req.GetKnownRevision() == snapshot.Revision && (!gateway || warmingUp) {
+	if req.GetKnownRevision() == snapshot.Revision && warmingUp {
 		s.metrics.ConfigPull(cpmetrics.PullUnchanged)
 		return &controlplanev1.GetConfigResponse{Revision: snapshot.Revision}, nil
 	}

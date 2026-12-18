@@ -40,8 +40,10 @@ func serveMetrics(listen string, api *cpapi.Server, logger *slog.Logger) error {
 	if listen == "" {
 		return nil
 	}
+	api.Metrics().RegisterProcessCollectors()
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", api.Metrics().Handler())
+	mux.HandleFunc("GET /discovery/storage-nodes", api.StorageDiscovery)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
@@ -51,8 +53,9 @@ func serveMetrics(listen string, api *cpapi.Server, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: 2 * time.Second}
 	go func() {
-		if err := http.Serve(metricsListener, mux); err != nil {
+		if err := server.Serve(metricsListener); err != nil {
 			logger.Error("metrics server stopped", "address", listen, "error", err)
 		}
 	}()
@@ -69,7 +72,8 @@ func main() {
 	flag.DurationVar(&options.nodeTTL, "node-ttl", cpapi.DefaultNodeTTL, "node liveness TTL without heartbeat")
 	flag.BoolVar(&options.devCluster, "dev-cluster", false, "bootstrap a synthetic 2-region, 2-node-per-region, 128-partition cluster")
 	listen := flag.String("listen", "127.0.0.1:50052", "plaintext gRPC listen address (use port 0 for an ephemeral port)")
-	metricsListen := flag.String("metrics-listen", defaultMetricsListen, `HTTP listen address for /metrics and /healthz ("none" disables)`)
+	metricsListen := flag.String("metrics-listen", defaultMetricsListen, `HTTP listen address for metrics, health and storage discovery ("none" disables)`)
+	flag.StringVar(&options.membershipFile, "membership-state", "", "optional Raft membership checkpoint file for storage discovery (memory store)")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, "unexpected positional arguments")

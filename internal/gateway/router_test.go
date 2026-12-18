@@ -363,6 +363,46 @@ func TestRouterApplyViewKeepsWriteRouteWhenLocalLeaderDead(t *testing.T) {
 	}
 }
 
+func TestRouterKeepsReplicationPauseUntilExplicitResume(t *testing.T) {
+	router, err := gateway.NewRouter("us")
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := cpconfigtest.Config(1)
+	apply := func() {
+		t.Helper()
+		if err := router.ApplyView(view); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkRead := func(partition uint32, want string) {
+		t.Helper()
+		leader, err := router.GetLeader(partition)
+		if err != nil || leader.Region != want {
+			t.Fatalf("partition %d: route %+v, error %v, want region %s", partition, leader, err, want)
+		}
+	}
+	apply()
+	checkRead(0, "us")
+	view.Partitions[1].Readable = false
+	view.Partitions[1].ReplicationReadPaused = true
+	view.Partitions[1].ReplicationReadObserved = true
+	apply()
+	checkRead(0, "eu")
+	checkRead(1, "us")
+	view.Partitions[0].Readable, view.Partitions[0].Writable = false, false
+	apply()
+	if _, err := router.GetLeader(0); !errors.Is(err, gateway.ErrNoLeader) {
+		t.Fatalf("paused partition must fail when the master cannot read: %v", err)
+	}
+	view = cpconfigtest.Config(1)
+	apply()
+	checkRead(0, "eu")
+	view.Partitions[1].ReplicationReadObserved = true
+	apply()
+	checkRead(0, "us")
+}
+
 func TestRouterApplyViewSkipsNotReadyPartition(t *testing.T) {
 	t.Parallel()
 	router, err := gateway.NewRouter("eu")

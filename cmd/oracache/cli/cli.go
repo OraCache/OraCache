@@ -11,6 +11,8 @@ import (
 	"time"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
+	membershipv1 "github.com/OraCache/oracache/gen/membership/v1"
+	"github.com/OraCache/oracache/sdk"
 	"github.com/alecthomas/kong"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -29,15 +31,64 @@ type revisionCommand struct {
 	Rev uint64 `help:"Revision (0: latest for get, all for delete)."`
 }
 
+type writeOptions struct {
+	IdempotencyKey *string `help:"Reuse a saved logical mutation ID; enables protected writes."`
+	MaxAttempts    *int    `help:"Enable protected writes with 1..10 attempts (SDK default: 3)."`
+}
+
+type membershipTarget struct {
+	GroupID     string `help:"Raft group incarnation ID."`
+	Region      string `help:"Region of the Raft group."`
+	PartitionID uint32 `help:"Partition ID."`
+}
+
+type membershipChange struct {
+	membershipTarget
+	OperationID string `help:"Stable ID for safe retries."`
+}
+
+type membershipCommands struct {
+	AddLearner struct {
+		membershipChange
+		PeerID      uint64 `help:"New Raft peer ID."`
+		NodeID      string `help:"New node ID."`
+		Address     string `help:"Client gRPC address."`
+		RaftAddress string `help:"Raft HTTP URL."`
+	} `cmd:"" help:"Add a non-voting learner."`
+	Promote struct {
+		membershipChange
+		PeerID uint64 `help:"Learner ID."`
+	} `cmd:"" help:"Promote a caught-up learner."`
+	Remove struct {
+		membershipChange
+		PeerID uint64 `help:"Member ID."`
+	} `cmd:"" help:"Remove a member."`
+	Replace struct {
+		membershipChange
+		OldPeerID uint64 `help:"Voter to remove."`
+		LearnerID uint64 `help:"Learner to promote."`
+	} `cmd:"" help:"Replace a voter with a learner."`
+	Get membershipTarget `cmd:"" help:"Show the applied group membership."`
+}
+
 type arguments struct {
 	Timeout time.Duration   `default:"5s" help:"Positive RPC timeout."`
 	Get     revisionCommand `cmd:"" help:"Read the latest or a specific revision."`
 	Put     struct {
-		Key         string  `arg:"" help:"Nonempty cache key."`
-		Value       string  `arg:"" help:"Literal bytes, @path for a file, @- for stdin, @@text for literal @text."`
+		Key   string `arg:"" help:"Nonempty cache key."`
+		Value string `arg:"" help:"Literal bytes, @path for a file, @- for stdin, @@text for literal @text."`
+		writeOptions
 		ExpectedRev *uint64 `help:"Conditional write: omitted is unconditional; 0 is create only."`
 	} `cmd:"" help:"Write a value and return its assigned revision."`
-	Delete revisionCommand `cmd:"" help:"Delete one revision or all revisions."`
+	Delete struct {
+		revisionCommand
+		writeOptions
+	} `cmd:"" help:"Delete one revision or all revisions."`
+	BatchPut struct {
+		Value string `arg:"" help:"BatchPutRequest protobuf JSON, @path, or @- for stdin."`
+		writeOptions
+	} `cmd:"" help:"Write a protected ordered batch in one Partition."`
+	Membership membershipCommands `cmd:"" help:"Manage a Raft group."`
 }
 
 // Run writes one protojson response to stdout. Domain statuses are successful
@@ -86,7 +137,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	case "delete":
 		key = opts.Delete.Key
 	}
-	if key == "" {
+	if command != "membership" && command != "batch-put" && key == "" {
 		return errors.New("KEY must be nonempty")
 	}
 	endpoint := os.Getenv("ORACACHE_ENDPOINT")
@@ -94,13 +145,34 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return errors.New("ORACACHE_ENDPOINT is required (host:port, plaintext gRPC)")
 	}
 	var data []byte
-	if command == "put" {
+	var batch pb.BatchPutRequest
+	var write writeOptions
+	switch command {
+	case "delete":
+		write = opts.Delete.writeOptions
+	case "batch-put":
+		write = opts.BatchPut.writeOptions
+		data, err = readPayload(opts.BatchPut.Value, stdin, 16<<20)
+		if err != nil {
+			return err
+		}
+		if err := protojson.Unmarshal(data, &batch); err != nil {
+			return fmt.Errorf("decode batch: %w", err)
+		}
+		if batch.IdempotencyKey != nil {
+			if write.IdempotencyKey != nil && *write.IdempotencyKey != *batch.IdempotencyKey {
+				return errors.New("batch idempotency key differs from --idempotency-key")
+			}
+			write.IdempotencyKey = batch.IdempotencyKey
+		}
+	case "put":
+		write = opts.Put.writeOptions
 		data, err = payload(opts.Put.Value, stdin)
 		if err != nil {
 			return err
 		}
 	}
-	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableServiceConfig(), grpc.WithDisableRetry())
 	if err != nil {
 		return err
 	}
@@ -108,14 +180,110 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	client := pb.NewCacheGatewayClient(conn)
 	ctx, cancel := context.WithTimeout(context.Background(), opts.Timeout)
 	defer cancel()
+	if command == "membership" {
+		return runMembership(ctx, membershipv1.NewMembershipAdminClient(conn), &opts.Membership, parsed.Command(), stdout)
+	}
 	var response proto.Message
-	switch command {
-	case "get":
-		response, err = client.Get(ctx, &pb.GetRequest{Key: key, Rev: opts.Get.Rev})
-	case "delete":
-		response, err = client.Delete(ctx, &pb.DeleteRequest{Key: key, Rev: opts.Delete.Rev})
-	case "put":
-		response, err = client.Put(ctx, &pb.PutRequest{Key: key, Data: data, ExpectedRev: opts.Put.ExpectedRev})
+	if command == "batch-put" || write.IdempotencyKey != nil || write.MaxAttempts != nil {
+		retry := sdk.Options{TotalTimeout: min(opts.Timeout, 4*time.Minute)}
+		if write.MaxAttempts != nil {
+			if *write.MaxAttempts < 1 || *write.MaxAttempts > 10 {
+				return errors.New("max-attempts must be between 1 and 10")
+			}
+			retry.MaxAttempts = *write.MaxAttempts
+		}
+		protected, err := sdk.New(client, retry)
+		if err != nil {
+			return err
+		}
+		var id string
+		if write.IdempotencyKey == nil {
+			id, err = sdk.NewIdempotencyKey()
+			if err != nil {
+				return err
+			}
+		} else {
+			id = *write.IdempotencyKey
+			if id == "" {
+				return errors.New("idempotency-key must be nonempty")
+			}
+		}
+		if _, err := fmt.Fprintf(stderr, "idempotency_key=%q\n", id); err != nil {
+			return err
+		}
+		switch command {
+		case "put":
+			response, err = protected.Put(ctx, &pb.PutRequest{Key: key, Data: data, ExpectedRev: opts.Put.ExpectedRev}, id)
+		case "delete":
+			response, err = protected.Delete(ctx, &pb.DeleteRequest{Key: key, Rev: opts.Delete.Rev}, id)
+		case "batch-put":
+			response, err = protected.BatchPut(ctx, &batch, id)
+		}
+		if err != nil {
+			return err
+		}
+	} else {
+		switch command {
+		case "get":
+			response, err = client.Get(ctx, &pb.GetRequest{Key: key, Rev: opts.Get.Rev})
+		case "delete":
+			response, err = client.Delete(ctx, &pb.DeleteRequest{Key: key, Rev: opts.Delete.Rev})
+		case "put":
+			response, err = client.Put(ctx, &pb.PutRequest{Key: key, Data: data, ExpectedRev: opts.Put.ExpectedRev})
+		}
+	}
+	if err != nil {
+		return err
+	}
+	encoded, err := protojson.Marshal(response)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(stdout, string(encoded))
+	return err
+}
+
+func runMembership(ctx context.Context, client membershipv1.MembershipAdminClient, commands *membershipCommands, action string, stdout io.Writer) error {
+	var target membershipTarget
+	var change membershipChange
+	request := &membershipv1.ChangeMembershipRequest{}
+	switch action {
+	case "membership add-learner":
+		c := commands.AddLearner
+		change = c.membershipChange
+		request.Action = "add-learner"
+		request.Peer = &membershipv1.Peer{Id: c.PeerID, NodeId: c.NodeID, Address: c.Address, RaftAddress: c.RaftAddress}
+	case "membership promote":
+		change = commands.Promote.membershipChange
+		request.Action, request.PeerId = "promote", commands.Promote.PeerID
+	case "membership remove":
+		change = commands.Remove.membershipChange
+		request.Action, request.PeerId = "remove", commands.Remove.PeerID
+	case "membership replace":
+		change = commands.Replace.membershipChange
+		request.Action, request.PeerId, request.RemoveId = "replace", commands.Replace.LearnerID, commands.Replace.OldPeerID
+	case "membership get":
+		target = commands.Get
+	default:
+		return fmt.Errorf("unknown membership action %q", action)
+	}
+	if action != "membership get" {
+		target = change.membershipTarget
+		request.OperationId = change.OperationID
+	}
+	if target.GroupID == "" || target.Region == "" {
+		return errors.New("membership requires --group-id and --region")
+	}
+	var response proto.Message
+	var err error
+	if action == "membership get" {
+		response, err = client.GetMembership(ctx, &membershipv1.GetMembershipRequest{GroupId: target.GroupID, Region: target.Region, PartitionId: target.PartitionID})
+	} else {
+		if request.OperationId == "" {
+			return errors.New("membership change requires --operation-id")
+		}
+		request.GroupId, request.Region, request.PartitionId = target.GroupID, target.Region, target.PartitionID
+		response, err = client.ChangeMembership(ctx, request)
 	}
 	if err != nil {
 		return err
@@ -129,6 +297,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 }
 
 func payload(value string, stdin io.Reader) ([]byte, error) {
+	return readPayload(value, stdin, maxPayload)
+}
+
+func readPayload(value string, stdin io.Reader, limit int) ([]byte, error) {
 	var reader io.Reader
 	switch {
 	case strings.HasPrefix(value, "@@"):
@@ -145,12 +317,12 @@ func payload(value string, stdin io.Reader) ([]byte, error) {
 	default:
 		reader = strings.NewReader(value)
 	}
-	data, err := io.ReadAll(io.LimitReader(reader, maxPayload+1))
+	data, err := io.ReadAll(io.LimitReader(reader, int64(limit)+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > maxPayload {
-		return nil, fmt.Errorf("payload exceeds %d bytes", maxPayload)
+	if len(data) > limit {
+		return nil, fmt.Errorf("payload exceeds %d bytes", limit)
 	}
 	return data, nil
 }
