@@ -155,7 +155,7 @@ func (s *Store) restore(data []byte, mode checkpointRestoreMode) error {
 			return fmt.Errorf("store: checkpoint has an empty or duplicate key")
 		}
 		if n := len(k.Versions); n == 0 || n > c.Config.MaxVersions {
-			return fmt.Errorf("store: checkpoint key %q has %d versions", k.Key, n)
+			return fmt.Errorf("store: checkpoint entry has %d versions", n)
 		}
 		if k.ExpiresAt < 0 {
 			return fmt.Errorf(
@@ -168,7 +168,7 @@ func (s *Store) restore(data []byte, mode checkpointRestoreMode) error {
 		var prev uint64
 		for i, v := range k.Versions {
 			if v.Rev <= prev || v.Rev > c.Seq || len(v.Data) > c.Config.MaxValueBytes {
-				return fmt.Errorf("store: checkpoint key %q has an invalid version", k.Key)
+				return fmt.Errorf("store: checkpoint entry has an invalid version")
 			}
 			prev = v.Rev
 			if i < first {
@@ -178,7 +178,7 @@ func (s *Store) restore(data []byte, mode checkpointRestoreMode) error {
 			if len(v.Data) > s.cfg.MaxValueBytes {
 				return fmt.Errorf("store: checkpoint key %q exceeds the receiver's value limit", k.Key)
 			}
-			e.versions = append(e.versions, Version{Rev: v.Rev, Data: clone(v.Data)})
+			e.versions = append(e.versions, Version{Rev: v.Rev, Data: v.Data})
 		}
 		e.size = e.computeSize()
 		used += e.size

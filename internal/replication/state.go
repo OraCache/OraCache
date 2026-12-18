@@ -146,8 +146,24 @@ func (s *State) Pending(target string) uint64 {
 	return s.data.NextID - s.data.AckedIDs[target]
 }
 
-func (s *State) CanWrite() error {
-	return s.canWrite(1)
+func (s *State) CanWrite() error { return s.CanWriteN(1) }
+
+// Empty returns fresh replication state with the same stream identity.
+func (s *State) Empty() *State {
+	acked := make(map[string]uint64, len(s.data.AckedIDs))
+	for target := range s.data.AckedIDs {
+		acked[target] = 0
+	}
+	return &State{data: stateData{
+		Format: 1, Identity: s.data.Identity, AckedIDs: acked,
+		Sync: make(map[string]targetSync),
+	}}
+}
+
+// CanWriteN checks that the replication sequence can fit the whole batch.
+// Outbox retention is bounded independently and lagging replicas resync.
+func (s *State) CanWriteN(count uint64) error {
+	return s.canWrite(count)
 }
 
 func (s *State) canWrite(count uint64) error {

@@ -33,6 +33,7 @@ import (
 	"github.com/OraCache/oracache/internal/store"
 	"github.com/OraCache/oracache/internal/ttl"
 	"github.com/OraCache/oracache/shardraft"
+	"github.com/prometheus/client_golang/prometheus"
 	"go.etcd.io/raft/v3"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -74,6 +75,7 @@ type Config struct {
 
 	Store       store.Config
 	Replication replication.Config
+	Idempotency IdempotencyConfig
 	TTL         time.Duration
 
 	// Zero values select shardraft defaults.
@@ -173,6 +175,11 @@ func New(cfg Config) (*Node, error) {
 	if n.store, err = store.New(cfg.Store); err != nil {
 		return nil, err
 	}
+	policy, idem, err := cfg.Idempotency.policy(cfg.ShardID, cfg.MaxRaftWireBytes, n.store.Config(), cfg.Replication)
+	if err != nil {
+		return nil, err
+	}
+	n.cfg.Idempotency = idem
 	n.httpCli = &http.Client{Timeout: 2 * time.Second}
 	transport, err := shardraft.NewHTTPTransport(addrs, n.httpCli)
 	if err != nil {
@@ -182,6 +189,14 @@ func New(cfg Config) (*Node, error) {
 	metrics.RegisterProcessCollectors()
 	raftMetrics := newRaftMetrics(metrics.Prometheus(), n)
 	sm := NewStateMachine(n.store, replState)
+	sm.idempotencyMetrics = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "oracache_idempotency_apply_total",
+		Help: "Raft apply decisions for repeated IDs, ID conflicts and capacity refusals, per replica.",
+	}, []string{"outcome"})
+	metrics.Prometheus().MustRegister(sm.idempotencyMetrics)
+	for _, outcome := range []string{"replay", "key_conflict", "capacity_refused"} {
+		sm.idempotencyMetrics.WithLabelValues(outcome)
+	}
 	if cfg.MaxRaftWireBytes > 0 {
 		sm.snapshotLimit = uint64(cfg.MaxRaftWireBytes)
 	}
@@ -193,6 +208,7 @@ func New(cfg Config) (*Node, error) {
 		PeerID: cfg.PeerID, Peers: raftPeers, Join: cfg.Join, ReadMode: cfg.ReadMode,
 		TickInterval: cfg.TickInterval, ElectionTicks: cfg.ElectionTicks,
 		RequestTimeout: cfg.RequestTimeout, SnapshotEntries: cfg.SnapshotEntries, MaxWireBytes: cfg.MaxRaftWireBytes,
+		IdempotencyPolicy: policy, IdempotencyBytes: idem.MaxBytes, PartitionCount: idem.PartitionCount,
 		Observer: raftMetrics,
 		Logger:   &raft.DefaultLogger{Logger: log.New(io.Discard, "", 0)},
 		TTL:      cfg.TTL,
@@ -275,7 +291,7 @@ func New(cfg Config) (*Node, error) {
 		_ = json.NewEncoder(w).Encode(n.inst.Status())
 	})
 	n.httpSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	interceptors := []grpc.UnaryServerInterceptor{cpmetrics.CacheRPCInterceptor(metrics.Prometheus())}
+	interceptors := []grpc.UnaryServerInterceptor{cpmetrics.CacheRPCInterceptor(metrics.Prometheus()), n.identifyProtectedResult}
 	if n.agent != nil {
 		interceptors = append(interceptors, n.requireMasterForWrites)
 	}
@@ -331,6 +347,11 @@ func (n *Node) requireMasterForWrites(ctx context.Context, req any, info *grpc.U
 		config := n.agent.Config()
 		if config == nil {
 			return nil, status.Error(codes.Unavailable, "storage node has not received its Control Plane configuration")
+		}
+		if shardraft.HasIdempotencyKey(req) {
+			if count := n.cfg.Idempotency.PartitionCount; count != 0 && count != config.PartitionCount {
+				return nil, status.Error(codes.FailedPrecondition, "idempotency_v1 Partition count differs from Control Plane configuration")
+			}
 		}
 		if config.MasterRegion() != n.cfg.Region {
 			return nil, status.Error(codes.FailedPrecondition, "client writes require the master region")

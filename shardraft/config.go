@@ -76,6 +76,10 @@ type Config struct {
 	MaxCommandBytes int
 	// MaxWireBytes bounds an incoming Raft message, including snapshots. Zero selects the default.
 	MaxWireBytes int64
+	// IdempotencyPolicy identifies the opt-in v1 settings shared by all members.
+	IdempotencyPolicy string
+	IdempotencyBytes  int64
+	PartitionCount    uint32
 	// SnapshotEntries triggers an in-memory checkpoint and log compaction.
 	// Zero selects the default (1000 applied entries).
 	SnapshotEntries uint64
@@ -143,6 +147,9 @@ func (c Config) normalized() (Config, error) {
 	}
 	if c.MaxWireBytes < int64(c.MaxCommandBytes)+wireOverhead {
 		return c, fmt.Errorf("Raft wire limit must fit the command limit plus message overhead")
+	}
+	if c.IdempotencyPolicy != "" && (c.PartitionCount <= c.ShardID || c.IdempotencyBytes <= 0) {
+		return c, fmt.Errorf("invalid idempotency_v1 configuration")
 	}
 
 	if c.TTL < 0 {
@@ -245,7 +252,9 @@ type Status struct {
 	Member         bool
 	// Ready means initialized and applied through a known committed position.
 	// It is not a promise of freshness or current quorum availability.
-	Ready     bool
-	Running   bool
-	LastError string
+	Ready              bool
+	Running            bool
+	LastError          string
+	IdempotencyEnabled bool
+	IdempotencyClock   uint64 `json:",omitzero"` // replicated cutoff; distinct from the TTL clock
 }

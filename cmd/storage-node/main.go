@@ -68,6 +68,8 @@ func main() {
 	flag.IntVar(&cfg.Replication.OutboxLimit, "replication-outbox-limit", 0, "maximum retained changes per shard before lagging replicas need a snapshot (0: 10000)")
 	flag.Int64Var(&cfg.Replication.OutboxBytesLimit, "replication-outbox-bytes-limit", 0, "maximum JSON outbox size per shard before lagging replicas need a snapshot (0: up to 128 MiB)")
 	flag.IntVar(&cfg.Replication.ReadLagLimit, "replication-read-lag-limit", 0, "unacknowledged changes that suspend replica reads (0: half the outbox limit, at least 1)")
+	flag.BoolVar(&cfg.Idempotency.Enabled, "idempotency-v1", false, "opt this member into Raft Group idempotency_v1")
+	flag.Int64Var(&cfg.Idempotency.MaxBytes, "idempotency-max-bytes", 0, "replicated idempotency registry budget (0: 8 MiB)")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, "unexpected positional arguments")

@@ -28,13 +28,14 @@
 
 # Gateway и Data Plane.
 /internal/gateway/ @pluplohapy @petruekhin
+/sdk/ @pluplohapy @petruekhin
 
 # Legacy-контур.
 /internal/cache/ @petruekhin
 /cmd/gateway/ @petruekhin
 /cmd/oracache/ @petruekhin
-/proto/cache/ @petruekhin
-/gen/gateway/ @petruekhin
+/proto/cache/ @pluplohapy @petruekhin
+/gen/gateway/ @pluplohapy @petruekhin
 /integration/ @petruekhin
 
 # CI, сборка и зависимости.
