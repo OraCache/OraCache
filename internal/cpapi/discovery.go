@@ -212,8 +212,12 @@ func validDNSName(host string) bool {
 
 func (s *Server) raftMembers(ctx context.Context) ([]cpmetrics.GaugeSample, error) {
 	view, err := s.discoverySnapshot(ctx)
-	if err != nil || view.Config == nil {
-		return nil, err
+	if err != nil {
+		s.log.WarnContext(ctx, "Raft metrics collection failed", "error", err)
+		return nil, nil // Keep process-local RPC outcome metrics available.
+	}
+	if view.Config == nil {
+		return nil, nil
 	}
 	var samples []cpmetrics.GaugeSample
 	for _, m := range view.AppliedMemberships {
@@ -229,8 +233,12 @@ func (s *Server) raftMembers(ctx context.Context) ([]cpmetrics.GaugeSample, erro
 
 func (s *Server) raftMembershipFreshness(ctx context.Context) ([]cpmetrics.GaugeSample, error) {
 	view, err := s.discoverySnapshot(ctx)
-	if err != nil || view.Config == nil {
-		return nil, err
+	if err != nil {
+		s.log.WarnContext(ctx, "Raft metrics collection failed", "error", err)
+		return nil, nil // Keep process-local RPC outcome metrics available.
+	}
+	if view.Config == nil {
+		return nil, nil
 	}
 	status := make(map[discoveryGroup]float64, len(view.AppliedMemberships))
 	for _, m := range view.AppliedMemberships {

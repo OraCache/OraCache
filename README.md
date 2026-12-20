@@ -43,7 +43,7 @@ make demo-up
 
 При явной настройке байтового лимита учитывайте, что в чекпоинт Raft входят также сериализованный Store и метаданные. Порог чтения должен быть не выше лимита числа записей. После явного сигнала от мастера Gateway направляет чтения затронутой партиции в A. Локальный маршрут возвращается после подтверждения актуального состояния от мастера. Gateway при потере связи с Control Plane использует последнюю полученную карту.
 
-После перезапуска Control Plane ждёт явного разрешения мастера, прежде чем открыть локальное чтение в регионе-реплике. Это временное решение до восстановления решений о допуске к чтению с диска.
+С MemoryStore после перезапуска Control Plane ждёт явного разрешения мастера, прежде чем открыть локальное чтение в регионе-реплике. EtcdStore восстанавливает сохранённые решения о чтении; готовность нод подтверждается действующими heartbeat.
 
 Prometheus получает список storage-нод всех трёх регионов из Control Plane. Если CP недоступен, Prometheus продолжит опрашивать известные ноды, а на таймлайне ролей появится пробел. [Targets](http://127.0.0.1:39090/targets)
 
@@ -391,6 +391,49 @@ prom_query 'oracache_gateway_partitions_without_route{job="api-gateway"}'
 ```sh
 docker compose -f compose.cp-monitoring.yaml down
 ```
+
+### CP API с etcd
+
+Поднимите отдельный локальный etcd и укажите его endpoint при запуске CP API.
+Docker выделит свободный порт на loopback, а volume сохранит данные etcd.
+
+```sh
+make build
+docker run -d --name oracache-cp-etcd-local \
+  -p 127.0.0.1::2379 -v oracache-cp-etcd-local:/etcd-data \
+  quay.io/coreos/etcd:v3.6.16 /usr/local/bin/etcd \
+  --listen-client-urls http://0.0.0.0:2379 \
+  --advertise-client-urls http://127.0.0.1:2379 --data-dir /etcd-data
+docker exec oracache-cp-etcd-local etcdctl endpoint health
+./bin/cp-api -store etcd \
+  -etcd-endpoints "http://$(docker port oracache-cp-etcd-local 2379/tcp)" \
+  -listen 127.0.0.1:50052 -node-ttl 15s -dev-cluster
+```
+
+Дождитесь успешного `endpoint health` перед запуском CP API. Для проверки на реальных Raft-репликах используйте адреса нод из вашей
+топологии. Для своего bootstrap передайте `-config путь-к-конфигурации`
+вместо `-dev-cluster` и настройте ноды на
+партиции из этого файла.
+
+- `-etcd-endpoints` принимает список endpoint через запятую. `-etcd-prefix`
+  задаёт пространство ключей, по умолчанию `/oracache`. Экземпляры CP API
+  одного кластера используют одинаковые prefix и `-node-ttl`.
+- Bootstrap создаёт снимок только в пустом namespace. При рестарте CP API
+  читает уже опубликованный снимок и его ревизию из etcd, даже если передан
+  другой bootstrap-файл.
+- Каждый heartbeat сохраняет статус с новым lease. etcd принимает TTL в целых
+  секундах, поэтому дробная часть округляется вверх. При истечении lease
+  Gateway получает недоступную реплику с прежней `config_revision`. Метрика
+  возраста heartbeat сохраняется, пока пара нода–регион есть в топологии.
+- При отказе etcd работающий CP API возвращает gRPC `Unavailable` на
+  heartbeat и config pull. Gateway сохраняет последнюю принятую карту.
+
+```sh
+GOWORK=off go test -race -tags=integration -count=1 -timeout=5m -v \
+  -run '^TestEtcdControlPlane$' ./cmd/cp-api
+```
+
+[ADR-003 — схема StateStore в etcd](docs/ADR-003-cp-etcd-store.md).
 
 ---
 
