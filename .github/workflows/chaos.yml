@@ -1,0 +1,144 @@
+name: Chaos
+on:
+  pull_request:
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Full suite or ten paired CI measurements
+        type: choice
+        options: [full, pilot]
+        default: full
+      regions:
+        description: Regions for parameterized chaos fixtures (3 to 12)
+        type: number
+        default: 3
+
+permissions:
+  contents: read
+
+jobs:
+  chaos:
+    runs-on: ubuntu-latest
+    # Advisory only on PRs. The step, per-test results and logs still show failures.
+    continue-on-error: ${{ github.event_name == 'pull_request' }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        pair: ${{ fromJSON(inputs.mode == 'pilot' && '[1,2,3,4,5,6,7,8,9,10]' || '[0]') }}
+    env:
+      ORACACHE_CP_IMAGE: oracache-cp:ci
+      ORACACHE_GATEWAY_IMAGE: oracache-gateway:ci
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.3'
+          cache-dependency-path: |
+            go.sum
+            cmd/oracache/go.sum
+            integration/e2e/go.sum
+            Makefile
+      - name: Use the classic Docker image store for fault fixtures
+        if: matrix.pair == 0
+        shell: bash
+        run: |
+          store=$(docker info --format '{{json .DriverStatus}}')
+          if [[ $store == *io.containerd.snapshotter.v1* ]]; then
+            config=$(mktemp)
+            trap 'rm -f "$config"' EXIT
+            {
+              if sudo test -f /etc/docker/daemon.json; then
+                sudo cat /etc/docker/daemon.json
+              else
+                printf '{}\n'
+              fi
+            } | jq '.features["containerd-snapshotter"] = false' >"$config"
+            sudo install -m 0644 "$config" /etc/docker/daemon.json
+            sudo systemctl restart docker
+          fi
+          docker info --format '{{.Driver}} {{json .DriverStatus}}'
+      - name: Record isolated runner prerequisites
+        run: |
+          mkdir -p .reports/runner
+          {
+            git rev-parse HEAD
+            go version
+            docker version
+            docker compose version
+            df -h .
+          } >.reports/runner/prerequisites.log 2>&1
+      - uses: docker/setup-buildx-action@v3
+      - name: Build current Control Plane image once
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.cp
+          push: false
+          load: true
+          tags: ${{ env.ORACACHE_CP_IMAGE }}
+          cache-from: type=gha,scope=oracache-cp
+      - name: Build current gateway for paired baseline
+        if: matrix.pair != 0
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: ${{ env.ORACACHE_GATEWAY_IMAGE }}
+          cache-from: type=gha,scope=oracache-gateway
+      - name: Check client journal, reports and metrics
+        run: GOWORK=off go -C integration/e2e test -tags=e2e,chaos -count=1 -timeout=90s -run '^Test(Journal|ChaosReport|MetricRequiresOneMatchingSeries|ChaosFixtureConfiguration|ChaosHistoryOracle|ChaosGherkinCatalog)' .
+      - name: Run independent chaos scenarios
+        if: ${{ !cancelled() && matrix.pair == 0 }}
+        env:
+          CHAOS_SUITE: ${{ github.event_name == 'pull_request' && 'pr' || 'full' }}
+          ORACACHE_CHAOS_REGIONS: ${{ inputs.regions || 3 }}
+          ORACACHE_CHAOS_KERNEL_OOM: '1'
+        run: make test-chaos
+      - name: Measure one independent pair
+        if: matrix.pair != 0
+        run: bash integration/e2e/chaos-pilot.sh "${{ matrix.pair }}"
+      - name: Upload evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-${{ github.run_attempt }}-${{ matrix.pair }}
+          path: .reports/
+          include-hidden-files: true
+          if-no-files-found: error
+
+  pilot-summary:
+    if: always() && inputs.mode == 'pilot'
+    needs: chaos
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: chaos-${{ github.run_attempt }}-*
+          path: results
+      - name: Report all 20 arms including missing runs
+        if: always()
+        run: |
+          mkdir -p results
+          find results -name sample.jsonl -exec cat {} + > samples.jsonl
+          jq -s --arg revision "$GITHUB_SHA" -f integration/e2e/chaos-pilot.jq samples.jsonl > summary.json
+          { echo '### Paired CI pilot (ms)'; echo '    '; sed 's/^/    /' summary.json; } >> "$GITHUB_STEP_SUMMARY"
+          jq -e '.baseline.pass == 10 and .candidate.pass == 10' summary.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: paired-summary-${{ github.run_attempt }}
+          path: |
+            samples.jsonl
+            summary.json
+          if-no-files-found: error
