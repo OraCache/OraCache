@@ -11,10 +11,13 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,10 +41,17 @@ import (
 const integrationNodeTTL = 4 * time.Second
 
 func TestEtcdControlPlane(t *testing.T) {
-	container := docker(t, "run", "--detach", "--publish", "127.0.0.1::2379",
-		"quay.io/coreos/etcd:v3.6.16", "/usr/local/bin/etcd",
-		"--listen-client-urls", "http://0.0.0.0:2379",
-		"--advertise-client-urls", "http://127.0.0.1:2379", "--data-dir", "/integration-etcd")
+	volume := docker(t, "volume", "create")
+	t.Cleanup(func() { docker(t, "volume", "rm", volume) })
+	startEtcd := func(t *testing.T) string {
+		t.Helper()
+		return docker(t, "run", "--detach", "--publish", "127.0.0.1::2379",
+			"--mount", "type=volume,source="+volume+",target=/integration-etcd",
+			"quay.io/coreos/etcd:v3.6.16", "/usr/local/bin/etcd",
+			"--listen-client-urls", "http://0.0.0.0:2379",
+			"--advertise-client-urls", "http://127.0.0.1:2379", "--data-dir", "/integration-etcd")
+	}
+	container := startEtcd(t)
 	t.Cleanup(func() {
 		if t.Failed() {
 			t.Log(docker(t, "logs", "--tail", "40", container))
@@ -54,14 +64,7 @@ func TestEtcdControlPlane(t *testing.T) {
 		prefix:    "/readiness",
 		nodeTTL:   integrationNodeTTL,
 	}
-	eventually(t, 10*time.Second, func() bool {
-		_, _, closeStore, err := openStore(t.Context(), options)
-		if err != nil {
-			return false
-		}
-		closeStore()
-		return true
-	})
+	waitForEtcd(t, options)
 
 	t.Run("snapshot_survives_restart_and_concurrent_publishers", func(t *testing.T) {
 		options.prefix = "/restart"
@@ -104,6 +107,21 @@ func TestEtcdControlPlane(t *testing.T) {
 			t.Fatalf("revision %d: expected only the term-2 follower to be eligible: %+v", view.Revision, assignment)
 		}
 	})
+	for _, mode := range []string{"cp_restart", "etcd_container_recreated"} {
+		t.Run(mode, func(t *testing.T) {
+			testEtcdRecovery(t, options, func(prefix string) string {
+				// Remove only soft state; natural lease expiry is tested above.
+				docker(t, "exec", container, "etcdctl", "del", prefix+"/heartbeats/", "--prefix")
+				if mode == "etcd_container_recreated" {
+					docker(t, "stop", "--time", "10", container)
+					docker(t, "rm", container)
+					container = startEtcd(t)
+				}
+				options.endpoints = "http://" + docker(t, "port", container, "2379/tcp")
+				return options.endpoints
+			})
+		})
+	}
 	t.Run("backend_outage_keeps_gateway_map", func(t *testing.T) {
 		options.prefix = "/outage"
 		store, _, _ := openTestStore(t, options)
@@ -320,6 +338,182 @@ func testEtcdHeartbeatMembership(t *testing.T, options storeOptions) {
 		t.Fatalf("heartbeat not acknowledged: %v, %v", response, err)
 	}
 	assertWriteReady(true)
+}
+
+// Storage agents are simulated; CP, Gateway polling and etcd are real.
+func testEtcdRecovery(t *testing.T, options storeOptions, recoverEtcd func(string) string) {
+	options.prefix, options.nodeTTL = "/"+t.Name(), time.Minute
+	store, _, closeStore := openTestStore(t, options)
+	config := cpconfigtest.ConfigWithCount(7, 1)
+	publishConfig(t, store, config)
+	client, api, stopCP := startTestCP(t, store)
+	membership := func(region string) *controlplanev1.GroupMembership {
+		m := &controlplanev1.GroupMembership{GroupId: region + "/0/1", Region: region, ReporterPeerId: 1, ConfigIndex: 10, Term: 2}
+		for i, suffix := range []string{"-1", "-2"} {
+			node, _ := config.NodeByID(region + suffix)
+			m.Members = append(m.Members, &controlplanev1.GroupMember{
+				PeerId: uint64(i + 1), NodeId: node.ID, Address: node.Address,
+				RaftAddress: "http://" + node.Address + "/raft", Voter: true,
+			})
+		}
+		return m
+	}
+	master, replica := membership("eu"), membership("us")
+	report := func(m *controlplanev1.GroupMembership, index uint64, reads ...*controlplanev1.ReplicaReadStatus) {
+		t.Helper()
+		peer := slices.IndexFunc(m.Members, func(p *controlplanev1.GroupMember) bool { return p.PeerId == m.ReporterPeerId })
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		response, err := client.ReportHeartbeat(ctx, &controlplanev1.HeartbeatRequest{
+			NodeId: m.Members[peer].NodeId, Region: m.Region,
+			Partitions: []*controlplanev1.PartitionStatus{{
+				Role: controlplanev1.RaftRole_RAFT_ROLE_LEADER, Term: m.Term, Ready: true,
+				CommitIndex: index, AppliedIndex: index, Membership: m, ReplicaReads: reads,
+			}},
+		})
+		if err != nil || !response.GetAccepted() || response.GetConfigRevision() != 7 {
+			t.Fatalf("leader heartbeat: response %v, error %v", response, err)
+		}
+	}
+	report(replica, 10)
+	report(master, 10)
+	// Add a learner, replace eu-2 with it, then elect eu-3 as leader.
+	master.ConfigIndex++
+	master.Members = append(master.Members, &controlplanev1.GroupMember{
+		PeerId: 3, NodeId: "eu-3", Address: "10.0.0.3:7000",
+		RaftAddress: "http://10.0.0.3:7001/raft", Learner: true,
+	})
+	report(master, 11)
+	assertEtcdDiscovery(t, api, map[string]string{
+		"eu-1": "10.0.0.1:7000", "eu-2": "10.0.0.2:7000", "eu-3": "10.0.0.3:7001",
+	})
+	master.ConfigIndex++
+	master.Members[2].Learner, master.Members[2].Voter = false, true
+	master.Members = []*controlplanev1.GroupMember{master.Members[0], master.Members[2]}
+	master.RemovedIds, master.ReporterPeerId, master.Term = []uint64{2}, 3, 3
+	report(master, 13)
+
+	for i, state := range []struct {
+		name     string
+		observed bool
+		paused   bool
+	}{
+		{name: "unknown"},
+		{name: "paused", observed: true, paused: true},
+		{name: "allowed", observed: true},
+	} {
+		t.Logf("recover read decision: %s", state.name)
+		index := uint64(14 + 2*i)
+		if state.observed {
+			report(master, index, &controlplanev1.ReplicaReadStatus{Region: "us", Paused: state.paused})
+		}
+		stopCP()
+		closeStore()
+		options.endpoints = recoverEtcd(options.prefix)
+		options.configPath = filepath.Join(t.TempDir(), "missing-bootstrap.json")
+		waitForEtcd(t, options)
+		store, _, closeStore = openTestStore(t, options)
+		client, api, stopCP = startTestCP(t, store)
+		router, err := gateway.NewRouter("us")
+		if err != nil {
+			t.Fatal(err)
+		}
+		poller := gateway.NewPoller(client, router, "gw-us")
+		check := func(live, paused bool) {
+			t.Helper()
+			view, err := store.LiveConfig(t.Context(), time.Now(), options.nodeTTL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if view.Revision != 7 || len(view.Config.Memberships) != 2 {
+				t.Fatalf("recovered snapshot: %+v", view)
+			}
+			for _, want := range []*controlplanev1.GroupMembership{master, replica} {
+				want = proto.Clone(want).(*controlplanev1.GroupMembership)
+				want.Confirmed = live
+				memberships := view.Config.ToProto().Memberships
+				j := slices.IndexFunc(memberships, func(m *controlplanev1.GroupMembership) bool { return m.Region == want.Region })
+				if j < 0 || !proto.Equal(memberships[j], want) {
+					t.Fatalf("recovered memberships = %v, want %v", memberships, want)
+				}
+			}
+			a, _ := view.Config.Assignment("us", 0)
+			if a.Ready != live || a.ReplicationReadObserved != state.observed ||
+				a.ReplicationReadPaused != paused || a.Readable != (live && state.observed && !paused) {
+				t.Fatalf("recovered read decision: %+v", a)
+			}
+			if err := poller.Refresh(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			routes := router.Routes()
+			readRegion, writeNode := "", ""
+			if live {
+				writeNode = "eu-3"
+				if state.observed {
+					readRegion = "us"
+					if paused {
+						readRegion = "eu"
+					}
+				}
+			}
+			if routes.Revision != 7 || routes.ReadRoutes[0].Region != readRegion || routes.WriteRoutes[0].NodeID != writeNode {
+				t.Fatalf("routes = %+v, want read region %q and write node %q", routes, readRegion, writeNode)
+			}
+			candidates, err := router.AdminCandidates(master.GroupId, "eu", 0)
+			slices.Sort(candidates)
+			if err != nil || !slices.Equal(candidates, []string{"10.0.0.1:7000", "10.0.0.3:7000"}) {
+				t.Fatalf("admin candidates = %v, error = %v", candidates, err)
+			}
+			assertEtcdDiscovery(t, api, map[string]string{"eu-1": "10.0.0.1:7000", "eu-3": "10.0.0.3:7001"})
+		}
+		check(false, state.paused)
+		// Fresh reports restore liveness but must preserve read decisions.
+		report(replica, index+1)
+		report(master, index+1)
+		check(true, state.paused)
+		if state.name == "allowed" {
+			report(master, index-1, &controlplanev1.ReplicaReadStatus{Region: "us", Paused: true})
+			check(true, false) // An older applied index cannot revoke permission.
+			report(master, index+2, &controlplanev1.ReplicaReadStatus{Region: "us", Paused: true})
+			check(true, true)
+		}
+	}
+}
+
+func assertEtcdDiscovery(t *testing.T, api *cpapi.Server, want map[string]string) {
+	t.Helper()
+	recorder := httptest.NewRecorder()
+	api.StorageDiscovery(recorder, httptest.NewRequest(http.MethodGet, "/sd/storage?region=eu", nil))
+	var groups []struct {
+		Targets []string          `json:"targets"`
+		Labels  map[string]string `json:"labels"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &groups); err != nil || recorder.Code != http.StatusOK {
+		t.Fatalf("storage discovery: status %d, body %s, error %v", recorder.Code, recorder.Body, err)
+	}
+	got := make(map[string]string)
+	for _, group := range groups {
+		id := group.Labels["node_id"]
+		if len(group.Targets) != 1 || group.Labels["region"] != "eu" || got[id] != "" {
+			t.Fatalf("invalid discovery group: %+v", group)
+		}
+		got[id] = group.Targets[0]
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("discovery = %v, want %v", got, want)
+	}
+}
+
+func waitForEtcd(t *testing.T, options storeOptions) {
+	t.Helper()
+	eventually(t, 15*time.Second, func() bool {
+		_, _, closeStore, err := openStore(t.Context(), options)
+		if err != nil {
+			return false
+		}
+		closeStore()
+		return true
+	})
 }
 
 func docker(t *testing.T, args ...string) string {
