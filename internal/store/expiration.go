@@ -1,6 +1,86 @@
 package store
 
-import "fmt"
+import (
+	"fmt"
+	"math/rand/v2"
+)
+
+// The deadline index is a treap in LRU order. Random priorities only balance
+// the tree; replicas always select the same oldest expired keys.
+func (e *entry) refresh() *entry {
+	e.minDeadline = e.expiresAt
+	if e.older != nil {
+		e.minDeadline = min(e.minDeadline, e.older.minDeadline)
+	}
+	if e.newer != nil {
+		e.minDeadline = min(e.minDeadline, e.newer.minDeadline)
+	}
+	return e
+}
+
+func joinDeadlines(older, newer *entry) *entry {
+	if older == nil {
+		return newer
+	}
+	if newer == nil {
+		return older
+	}
+	if older.priority > newer.priority {
+		older.newer = joinDeadlines(older.newer, newer)
+		return older.refresh()
+	}
+	newer.older = joinDeadlines(older, newer.older)
+	return newer.refresh()
+}
+
+func (e *entry) without(target *entry) *entry {
+	if e == target {
+		return joinDeadlines(e.older, e.newer)
+	}
+	if target.recency < e.recency {
+		e.older = e.older.without(target)
+	} else {
+		e.newer = e.newer.without(target)
+	}
+	return e.refresh()
+}
+
+func (s *Store) indexDeadline(e *entry) {
+	if e.expiresAt <= 0 {
+		return
+	}
+	s.clock++
+	e.recency, e.priority = s.clock, rand.Uint64()
+	e.older, e.newer, e.minDeadline = nil, nil, e.expiresAt
+	s.deadlines = joinDeadlines(s.deadlines, e)
+}
+
+func (s *Store) rebuildDeadlines() {
+	s.deadlines, s.clock = nil, 0
+	for el := s.lru.Back(); el != nil; el = el.Prev() {
+		s.indexDeadline(el.Value.(*entry))
+	}
+}
+
+func (s *Store) promote(e *entry, deadline int64) {
+	if e.expiresAt > 0 {
+		s.deadlines = s.deadlines.without(e)
+	}
+	e.expiresAt = max(e.expiresAt, deadline)
+	s.lru.MoveToFront(e.elem)
+	s.indexDeadline(e)
+}
+
+func (e *entry) expired(cutoff int64, limit int, keys []string) []string {
+	if e == nil || e.minDeadline > cutoff || len(keys) == limit {
+		return keys
+	}
+	keys = e.older.expired(cutoff, limit, keys)
+	if len(keys) < limit && e.expiresAt <= cutoff {
+		keys = append(keys, e.key)
+	}
+	return e.newer.expired(cutoff, limit, keys)
+}
 
 // Expire removes at most limit keys whose shared deadlines are <= cutoff.
 // Removing a key removes all its versions.
@@ -23,13 +103,7 @@ func (s *Store) ExpireWithAdmission(cutoff int64, limit int, admit func([]string
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var expired []string
-	for el := s.lru.Back(); el != nil && len(expired) < limit; el = el.Prev() {
-		e := el.Value.(*entry)
-		if e.expiresAt > 0 && e.expiresAt <= cutoff {
-			expired = append(expired, e.key)
-		}
-	}
+	expired := s.deadlines.expired(cutoff, limit, nil)
 
 	if len(expired) == 0 {
 		return nil, nil

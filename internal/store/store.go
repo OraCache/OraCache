@@ -91,11 +91,14 @@ type Stats struct {
 }
 
 type entry struct {
-	key       string
-	versions  []Version
-	expiresAt int64 // Unix milliseconds. Used by master region only.
-	size      int64
-	elem      *list.Element
+	key               string
+	versions          []Version
+	expiresAt         int64 // Unix milliseconds. Used by master region only.
+	size              int64
+	elem              *list.Element
+	older, newer      *entry
+	recency, priority uint64
+	minDeadline       int64
 }
 
 func (e *entry) latest() uint64 { return e.versions[len(e.versions)-1].Rev }
@@ -109,12 +112,14 @@ func (e *entry) computeSize() int64 {
 }
 
 type Store struct {
-	mu      sync.Mutex
-	cfg     Config
-	seq     uint64
-	entries map[string]*entry
-	lru     *list.List
-	used    int64
+	mu        sync.Mutex
+	cfg       Config
+	seq       uint64
+	entries   map[string]*entry
+	lru       *list.List
+	deadlines *entry
+	clock     uint64
+	used      int64
 }
 
 func New(cfg Config) (*Store, error) {
@@ -159,7 +164,7 @@ func (s *Store) lookup(key string, rev uint64, touch bool) GetResult {
 	for _, v := range e.versions {
 		if v.Rev == rev {
 			if touch {
-				s.lru.MoveToFront(e.elem)
+				s.promote(e, 0)
 			}
 
 			return GetResult{Status: GetHit, Version: Version{Rev: v.Rev, Data: clone(v.Data)}, LatestRev: latest}
@@ -288,6 +293,7 @@ func (s *Store) putVersion(key string, version Version, expiresAt int64, admit f
 		s.remove(old)
 	}
 	next.elem = s.lru.PushFront(next)
+	s.indexDeadline(next)
 	s.entries[key] = next
 	s.resize(next)
 	s.seq = version.Rev
@@ -334,6 +340,9 @@ func (s *Store) resize(e *entry) {
 
 func (s *Store) remove(e *entry) {
 	s.used -= e.size
+	if e.expiresAt > 0 {
+		s.deadlines = s.deadlines.without(e)
+	}
 	s.lru.Remove(e.elem)
 	delete(s.entries, e.key)
 }

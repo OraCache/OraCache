@@ -2,8 +2,72 @@ package store
 
 import (
 	"errors"
+	"slices"
+	"strconv"
 	"testing"
 )
+
+func BenchmarkExpireNoDueKeys(b *testing.B) {
+	s, err := New(Config{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	for i := range 100_000 {
+		if _, err := s.PutWithExpiration(strconv.Itoa(i), nil, nil, 1000); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for b.Loop() {
+		if keys, err := s.Expire(999, 100); err != nil || len(keys) != 0 {
+			b.Fatal(keys, err)
+		}
+	}
+}
+
+func TestExpireLRUAfterRenewalAndRestore(t *testing.T) {
+	s := newStore(t, Config{})
+	put := func(key string, at int64) uint64 {
+		r, err := s.PutWithExpiration(key, []byte("v"), nil, at)
+		if err != nil || r.Status != PutOK {
+			t.Fatal(r, err)
+		}
+		return r.Rev
+	}
+	r := put("renewed", 5)
+	put("oldest", 30)
+	put("z", 20)
+	put("a", 20)
+	put("reused", 5)
+	if !s.Delete("reused", 0) {
+		t.Fatal("delete failed")
+	}
+	put("reused", 50)
+	if ok, err := s.TouchWithExpiration("renewed", r, 40); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	data, err := s.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := newStore(t, Config{})
+	if err := restored.Restore(data); err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range []*Store{s, restored} {
+		check := func(at int64, limit int, want ...string) {
+			got, err := st.Expire(at, limit)
+			if err != nil || !slices.Equal(got, want) {
+				t.Fatalf("Expire(%d, %d) = %v, %v; want %v", at, limit, got, err, want)
+			}
+		}
+		check(5, 1)
+		check(30, 1, "oldest")
+		check(30, 2, "z", "a")
+		check(40, 1, "renewed")
+		check(50, 1, "reused")
+		check(60, 1)
+	}
+}
 
 func TestExpireRemovesWholeKeyWithoutVersionFallback(t *testing.T) {
 	s := newStore(t, Config{})

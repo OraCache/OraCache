@@ -112,6 +112,9 @@ func (s *Store) InitializeBootstrapExpiration(deadline int64) int64 {
 			updated++
 		}
 	}
+	if updated > 0 {
+		s.rebuildDeadlines()
+	}
 	return updated
 }
 
@@ -273,5 +276,6 @@ func (s *Store) restore(data []byte, mode checkpointRestoreMode, target *snapsho
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.seq, s.entries, s.lru, s.used = c.Seq, entries, lru, used
+	s.rebuildDeadlines()
 	return nil
 }

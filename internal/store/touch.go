@@ -42,10 +42,6 @@ func (s *Store) touch(key string, observedRev uint64, expiresAt int64) bool {
 		return false
 	}
 
-	if expiresAt > e.expiresAt {
-		e.expiresAt = expiresAt
-	}
-
-	s.lru.MoveToFront(e.elem)
+	s.promote(e, expiresAt)
 	return true
 }

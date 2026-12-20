@@ -19,7 +19,7 @@ func (s *Store) PutReplicated(key string, version Version) error {
 		e.elem = s.lru.PushFront(e)
 		s.entries[key] = e
 	} else {
-		s.lru.MoveToFront(e.elem)
+		s.promote(e, 0)
 	}
 	version.Data = clone(version.Data)
 	e.versions = append(e.versions, version)
