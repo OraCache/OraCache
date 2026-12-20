@@ -1,5 +1,11 @@
 package gateway
 
+import (
+	"strconv"
+
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
+)
+
 // RoutesSnapshot — снимок routing map для диагностики и админ-эндпоинтов.
 // Revision относится к каталогу, TopologyRevision — к карте бакетов.
 // ReadRoutes и WriteRoutes показывают подтверждённых Control Plane лидеров.
@@ -13,19 +19,35 @@ type RoutesSnapshot struct {
 	RetiredCount     int               `json:"retired_count,omitempty"`
 	ReadRoutes       map[uint32]Leader `json:"read_routes"`
 	WriteRoutes      map[uint32]Leader `json:"write_routes"`
+	missingReads     int
+	missingWrites    int
 }
 
 // Ready сообщает, применима ли routing map. До первого удачного pull карты
 // нет, и Gateway не должен обслуживать трафик.
 func (s RoutesSnapshot) Ready() bool { return s.PartitionCount > 0 && s.Revision > 0 }
 
-// MissingReads/MissingWrites считают партиции без маршрута. Ненулевые значения
-// означают деградацию: часть партиций не имеет доступного лидера.
+// Только текущие владельцы бакетов влияют на доступность. Подготовленные
+// группы остаются видимыми в /routes до первой передачи им данных.
 func (s RoutesSnapshot) MissingReads() int {
-	return int(s.PartitionCount) - s.RetiredCount - len(s.ReadRoutes)
+	return s.missingReads
 }
 func (s RoutesSnapshot) MissingWrites() int {
-	return int(s.PartitionCount) - s.RetiredCount - len(s.WriteRoutes)
+	return s.missingWrites
+}
+
+func missingLeaders(region *spb.RegionMap, routes map[uint32]Leader, partitions int) int {
+	if region == nil {
+		return partitions - len(routes)
+	}
+	missing := make(map[uint32]struct{})
+	for _, owner := range region.Buckets {
+		id, _ := strconv.ParseUint(owner.ShardId, 10, 32) // validated by ValidateTopology
+		if _, ok := routes[uint32(id)]; !ok {
+			missing[uint32(id)] = struct{}{}
+		}
+	}
+	return len(missing)
 }
 
 // Routes возвращает снимок текущей routing map. Данные не копируются: Leader —
@@ -53,5 +75,8 @@ func (r *Router) Routes() RoutesSnapshot {
 			snapshot.WriteRoutes[id] = route.leader
 		}
 	}
+	current := cur.topology.GetCurrent()
+	snapshot.missingReads = missingLeaders(current[r.region], snapshot.ReadRoutes, len(cur.local))
+	snapshot.missingWrites = missingLeaders(current[cur.masterRegion], snapshot.WriteRoutes, len(cur.write))
 	return snapshot
 }

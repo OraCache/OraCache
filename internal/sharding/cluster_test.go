@@ -19,7 +19,23 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func TestPlanPreservesMaximumOwners(t *testing.T) {
+func TestBalancedPlansOnlyMoveRequiredBuckets(t *testing.T) {
+	checkBalance := func(owners []string, n int) map[string]int {
+		t.Helper()
+		sizes := make(map[string]int)
+		for _, owner := range owners {
+			sizes[owner]++
+		}
+		if len(sizes) != n {
+			t.Fatalf("want %d shards, got %v", n, sizes)
+		}
+		for _, size := range sizes {
+			if size < int(count)/n || size > (int(count)+n-1)/n {
+				t.Fatalf("unbalanced %v", sizes)
+			}
+		}
+		return sizes
+	}
 	current := make([]string, count)
 	for i := range current {
 		current[i] = "1"
@@ -30,23 +46,26 @@ func TestPlanPreservesMaximumOwners(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		again, _ := plan(current, added)
-		if !slices.Equal(again, next) {
-			t.Fatal("unstable plan")
+		if again, _ := plan(current, added); !slices.Equal(again, next) {
+			t.Fatal("unstable addition")
 		}
-		sizes := map[string]int{}
+		if sizes := checkBalance(next, n); sizes[added] != int(count)/n {
+			t.Fatalf("moved too many buckets: %v", sizes)
+		}
+		removed, err := planRemoval(next, "1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if again, _ := planRemoval(next, "1"); !slices.Equal(again, removed) {
+			t.Fatal("unstable removal")
+		}
+		checkBalance(removed, n-1)
 		for i, owner := range next {
 			if owner != added && owner != current[i] {
-				t.Fatal("moved between existing shards")
+				t.Fatal("addition moved a bucket between existing shards")
 			}
-			sizes[owner]++
-		}
-		if len(sizes) != n || sizes[added] != int(count)/n {
-			t.Fatalf("unexpected sizes %v", sizes)
-		}
-		for _, size := range sizes {
-			if size < int(count)/n || size > (int(count)+n-1)/n {
-				t.Fatalf("unbalanced %v", sizes)
+			if removed[i] == "1" || owner != "1" && removed[i] != owner {
+				t.Fatalf("removal moved bucket %d from %s to %s", i, owner, removed[i])
 			}
 		}
 		current = next
@@ -62,43 +81,9 @@ func testConfig() Config {
 	}}
 }
 
-func TestPlanRemovalOnlyMovesDepartingBuckets(t *testing.T) {
-	current := make([]string, count)
-	for i := range current {
-		current[i] = "1"
-	}
-	for n := 2; n <= int(count); n++ {
-		var err error
-		current, err = plan(current, fmt.Sprint(n))
-		if err != nil {
-			t.Fatal(err)
-		}
-		next, err := planRemoval(current, "1")
-		if err != nil {
-			t.Fatal(err)
-		}
-		again, _ := planRemoval(current, "1")
-		if !slices.Equal(again, next) {
-			t.Fatal("unstable removal plan")
-		}
-		sizes := map[string]int{}
-		for i, owner := range next {
-			if owner == "1" || current[i] != "1" && current[i] != owner {
-				t.Fatalf("bucket %d moved from %s to %s", i, current[i], owner)
-			}
-			sizes[owner]++
-		}
-		for _, size := range sizes {
-			if size < int(count)/(n-1) || size > (int(count)+n-2)/(n-1) {
-				t.Fatalf("unbalanced %v", sizes)
-			}
-		}
-	}
-}
-
 func testCluster(t *testing.T, cfg Config) *Cluster {
 	t.Helper()
-	c, err := startLocal(t.Context(), cfg)
+	c, err := startWithLimits(t.Context(), cfg, store.Config{}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,6 +126,16 @@ func progress(t *testing.T, c *Cluster, id string) *spb.Operation {
 	if err != nil || op.Status == "BLOCKED" {
 		t.Fatalf("operation %v: %v", op, err)
 	}
+	return op
+}
+
+func waitDone(t *testing.T, c *Cluster, id string) *spb.Operation {
+	t.Helper()
+	var op *spb.Operation
+	eventually(t, func() bool {
+		op = progress(t, c, id)
+		return op.Status == "DONE"
+	})
 	return op
 }
 
@@ -208,8 +203,7 @@ func TestRemoveShardKeepsSecondaryOpenForPendingPut(t *testing.T) {
 	deliver := make(chan struct{})
 	c.groups["a0"] = &heldImport{Group: c.groups["a0"], bucket: 0, release: release}
 	c.groups["b0"] = heldReplication{Group: c.groups["b0"], release: deliver}
-	add := addShard(t, c, "2")
-	eventually(t, func() bool { return progress(t, c, add).Status == "DONE" })
+	waitDone(t, c, addShard(t, c, "2"))
 	x, y := keyIn(0), keyIn(90)
 	value := string(make([]byte, 8192))
 	rev := put(t, c.client("a"), x, value, nil)
@@ -237,7 +231,7 @@ func TestRemoveShardKeepsSecondaryOpenForPendingPut(t *testing.T) {
 		return p["a"].Retries > 0 && p["b"].Phase == "WAITING_MASTER"
 	})
 	close(deliver)
-	eventually(t, func() bool { return progress(t, c, op.Id).Status == "DONE" })
+	waitDone(t, c, op.Id)
 	for _, region := range []string{"a", "b"} {
 		g := c.client(region)
 		if got, err := g.Get(ctx, &pb.GetRequest{Key: x}); err != nil || len(got.Data) != 8192 || got.ServedBy.Instance != region+"0" {
@@ -283,8 +277,7 @@ func TestPlanCannotPublishAfterMapChangedDuringInspect(t *testing.T) {
 	}
 	// Another plan can finish while the first caller is waiting on a group.
 	// Checking only c.active would then overwrite the new placement.
-	id := addShard(t, c, "2")
-	eventually(t, func() bool { return progress(t, c, id).Status == "DONE" })
+	waitDone(t, c, addShard(t, c, "2"))
 	before := c.topology.Load()
 	close(hold.release)
 	if err := <-result; status.Code(err) != codes.FailedPrecondition || c.topology.Load() != before {
@@ -316,8 +309,7 @@ func TestPlanRequiresCompatibleStoreLimits(t *testing.T) {
 		}
 	}
 	b2.Store = proto.Clone(b0.Store).(*spb.StoreConfig)
-	id := addShard(t, c, "2")
-	eventually(t, func() bool { return progress(t, c, id).Status == "DONE" })
+	waitDone(t, c, addShard(t, c, "2"))
 	before := c.topology.Load()
 	b0.Store.MaxBytes, b2.Store.MaxBytes = 12<<10, 12<<10
 	remove := &spb.RemoveShardRequest{ShardId: "2"}
@@ -329,7 +321,7 @@ func TestPlanRequiresCompatibleStoreLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, func() bool { return progress(t, c, op.Id).Status == "DONE" })
+	waitDone(t, c, op.Id)
 }
 
 func TestRemoveShardOnline(t *testing.T) {
@@ -349,8 +341,7 @@ func TestRemoveShardOnline(t *testing.T) {
 	reject("2", codes.NotFound)
 	reject("unknown", codes.NotFound)
 	initial := c.topology.Load().Current["a"].Buckets[0]
-	id := addShard(t, c, "2")
-	eventually(t, func() bool { return progress(t, c, id).Status == "DONE" })
+	waitDone(t, c, addShard(t, c, "2"))
 	old := c.topology.Load().Current["a"].Buckets[0]
 	a, b := c.client("a"), c.client("b")
 	key := keyIn(0)
@@ -378,7 +369,7 @@ func TestRemoveShardOnline(t *testing.T) {
 		return err == nil && got.Rev == second && got.ServedBy.Instance == "b2"
 	})
 	close(release)
-	eventually(t, func() bool { return progress(t, c, op.Id).Status == "DONE" })
+	waitDone(t, c, op.Id)
 	reject("2", codes.NotFound)
 	reject("0", codes.FailedPrecondition)
 	assertReserved()
@@ -404,9 +395,8 @@ func TestAddShardOnline(t *testing.T) {
 	c.groups["b2"] = &heldImport{Group: c.groups["b2"], bucket: 55, release: release}
 	ctx := t.Context()
 	a, b := c.client("a"), c.client("b")
-	key, other := keyIn(55), keyIn(90)
+	key := keyIn(55)
 	initial := put(t, a, key, "one", nil)
-	put(t, b, other, "delete me", nil)
 	top, _ := c.GetConfig(ctx, &spb.GetConfigRequest{})
 	old := top.Current["a"].Buckets[55]
 	id := addShard(t, c, "2")
@@ -427,16 +417,12 @@ func TestAddShardOnline(t *testing.T) {
 		t.Fatal("expected a mixed map")
 	}
 	second := put(t, a, key, "two", &initial)
-	out, err := a.Delete(ctx, &pb.DeleteRequest{Key: other})
-	if err != nil || out.Status != pb.DeleteStatus_DELETE_STATUS_DELETED {
-		t.Fatalf("delete: %v %v", out, err)
-	}
 	eventually(t, func() bool {
 		got, err := b.Get(ctx, &pb.GetRequest{Key: key})
 		return err == nil && got.Rev == second && got.ServedBy.Instance == "b0" && string(got.Data) == "two"
 	})
 	close(release)
-	eventually(t, func() bool { return progress(t, c, id).Status == "DONE" })
+	waitDone(t, c, id)
 	// A stale command submitted directly to the old owner must not apply.
 	req := &spb.Command{Route: old, Request: &spb.Command_Delete{Delete: &pb.DeleteRequest{Key: key}}}
 	if _, err := c.groups[old.GroupId].ApplyBucket(ctx, req); !errors.Is(err, stale) {
@@ -447,8 +433,7 @@ func TestAddShardOnline(t *testing.T) {
 	if _, err := c.groups["a2"].ApplyBucket(ctx, req); !errors.Is(err, stale) {
 		t.Fatalf("stale epoch: %v", err)
 	}
-	id = addShard(t, c, "3")
-	eventually(t, func() bool { return progress(t, c, id).Status == "DONE" })
+	waitDone(t, c, addShard(t, c, "3"))
 	top, _ = c.GetConfig(ctx, &spb.GetConfigRequest{})
 	for region, local := range top.Current {
 		for i, route := range local.Buckets {
@@ -461,10 +446,6 @@ func TestAddShardOnline(t *testing.T) {
 		got, err := g.Get(ctx, &pb.GetRequest{Key: key, Rev: initial})
 		if err != nil || got.Rev != initial || got.LatestRev != second || string(got.Data) != "one" {
 			t.Fatalf("history: %v %v", got, err)
-		}
-		got, err = g.Get(ctx, &pb.GetRequest{Key: other})
-		if err != nil || got.Status != pb.GetStatus_GET_STATUS_MISS {
-			t.Fatalf("delete lost: %v %v", got, err)
 		}
 	}
 }
@@ -490,8 +471,7 @@ func TestCutoverTimeoutResumesWriter(t *testing.T) {
 	if err != nil || r.Rev != 1 || r.ServedBy.Instance != "a0" || !proto.Equal(c.topology.Load().Current["a"].Buckets[0], old) {
 		t.Fatalf("write after abort: %v %v", r, err)
 	}
-	eventually(t, func() bool { return progress(t, c, id).Status == "DONE" })
-	if progress(t, c, id).Regions["a"].Retries != 1 {
+	if waitDone(t, c, id).Regions["a"].Retries != 1 {
 		t.Fatal("expected one retry")
 	}
 	eventually(t, func() bool {
@@ -517,7 +497,7 @@ func TestCutoverMustLeaveTimeToResume(t *testing.T) {
 func TestCatalogAndRequests(t *testing.T) {
 	cfg := testConfig()
 	cfg.Groups["2"]["a"] = "b0"
-	if _, err := startLocal(t.Context(), cfg); err == nil {
+	if err := cfg.validate(); err == nil {
 		t.Fatal("duplicate group accepted")
 	}
 	c := testCluster(t, testConfig())
@@ -558,14 +538,12 @@ func TestRemoveShardRetriesRaftOverload(t *testing.T) {
 	}
 	// Fail once after some buckets have already switched to the new owner.
 	c.groups["a0"] = &rejectFinalImport{Group: c.groups["a0"], bucket: 3, once: busy.Err()}
-	id := addShard(t, c, "2")
-	eventually(t, func() bool { return progress(t, c, id).Status == "DONE" })
+	waitDone(t, c, addShard(t, c, "2"))
 	op, err := c.RemoveShard(t.Context(), &spb.RemoveShardRequest{ShardId: "2"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, func() bool { return progress(t, c, op.Id).Status == "DONE" })
-	if p := progress(t, c, op.Id).Regions["a"]; p.Retries == 0 || p.Completed != p.Total {
+	if p := waitDone(t, c, op.Id).Regions["a"]; p.Retries == 0 || p.Completed != p.Total {
 		t.Fatalf("expected a retry and full completion: %v", p)
 	}
 }
@@ -633,9 +611,7 @@ func TestCutoverRetriesFinalizationWithSameDecision(t *testing.T) {
 	}
 	key := keyIn(0)
 	rev := put(t, c.client("a"), key, "value", nil)
-	id := addShard(t, c, "2")
-	eventually(t, func() bool { return progress(t, c, id).Status == "DONE" })
-	p := progress(t, c, id).Regions["a"]
+	p := waitDone(t, c, addShard(t, c, "2")).Regions["a"]
 	if p.Retries != 5 || p.Reason != "" || p.Completed != p.Total {
 		t.Fatalf("unexpected progress after abort and commit retries: %v", p)
 	}

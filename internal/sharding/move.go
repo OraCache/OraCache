@@ -10,7 +10,108 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
+
+type attempt struct {
+	region   string
+	transfer *spb.Transfer
+}
+
+func (c *Cluster) begin(region string, id uint32) *attempt {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	top := c.topology.Load()
+	src := top.Current[region].Buckets[id]
+	shard := top.Target[id]
+	c.nextID++
+	a := &attempt{region: region, transfer: &spb.Transfer{
+		Id: c.nextID, Bucket: id, From: src,
+		To: &spb.Route{ShardId: shard, GroupId: c.cfg.Groups[shard][region], Epoch: src.Epoch + 1},
+	}}
+	p := c.active.Regions[region]
+	p.Bucket, p.Phase, p.Reason = id, "COPYING", ""
+	return a
+}
+
+func (c *Cluster) phase(a *attempt, phase string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p := c.active.Regions[a.region]
+	p.Phase, p.Reason = phase, ""
+}
+
+// Regions follow the same ordered list. A secondary can copy concurrently
+// but must keep serving the old route until the master can publish evictions.
+// Otherwise the secondary may fill the space required to ACK a pending Put
+// while the master's full outbox prevents it from evicting that very key.
+func (c *Cluster) waitForMaster(a *attempt) error {
+	if a.region == c.cfg.Master {
+		return nil
+	}
+	for {
+		c.mu.Lock()
+		p := c.active.Regions[a.region]
+		if c.active.Regions[c.cfg.Master].Completed > p.Completed {
+			c.mu.Unlock()
+			return nil
+		}
+		progress := c.masterProgress
+		if progress == nil {
+			c.mu.Unlock()
+			return status.Error(codes.FailedPrecondition, "master transfer blocked")
+		}
+		p.Phase = "WAITING_MASTER"
+		c.mu.Unlock()
+		select {
+		case <-progress:
+		case <-c.ctx.Done():
+			return c.ctx.Err()
+		}
+	}
+}
+
+func (c *Cluster) runRegion(op *spb.Operation, region string, moves []uint32) {
+	p := op.Regions[region]
+	for _, id := range moves {
+		err := c.move(region, id)
+		c.mu.Lock()
+		if region == c.cfg.Master {
+			close(c.masterProgress)
+			c.masterProgress = nil
+			if err == nil {
+				c.masterProgress = make(chan struct{})
+			}
+		}
+		if err != nil {
+			// Keep the plan reserved and expose the last step.
+			p.Reason, op.Status = err.Error(), "BLOCKED"
+			c.mu.Unlock()
+			return
+		}
+		p.Reason = ""
+		p.Completed++
+		c.mu.Unlock()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p.Phase = "DONE"
+	for _, progress := range op.Regions {
+		if progress.Phase != "DONE" {
+			return
+		}
+	}
+	op.Status, c.active = "DONE", nil
+}
+
+func wait(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
+	}
+}
 
 func controlCommand(t *spb.Transfer, step spb.Control_Step, j *spb.Journal, pos uint64) *spb.Command {
 	control := &spb.Control{Step: step, Transfer: t, Journal: j, Position: pos}
@@ -25,16 +126,6 @@ func fitsFinalImport(t *spb.Transfer, j *spb.Journal) bool {
 }
 
 func (c *Cluster) command(ctx context.Context, a *attempt, step spb.Control_Step, j *spb.Journal, pos uint64) (*spb.Result, error) {
-	switch step {
-	case spb.Control_RESUME, spb.Control_DISCARD:
-		if a.decision != "ABORT" {
-			return nil, fenced
-		}
-	case spb.Control_ACTIVATE, spb.Control_CLEANUP:
-		if a.decision != "COMMIT" {
-			return nil, fenced
-		}
-	}
 	t := a.transfer
 	group := t.From.GroupId
 	switch step {
@@ -84,7 +175,7 @@ func (c *Cluster) copy(a *attempt) error {
 
 func (c *Cluster) cutover(a *attempt) error {
 	c.phase(a, "SWITCHING")
-	ctx, cancel := context.WithDeadline(c.ctx, a.deadline)
+	ctx, cancel := context.WithTimeout(c.ctx, c.cfg.CutoverTimeout)
 	defer cancel()
 	final, err := c.command(ctx, a, spb.Control_SEAL, nil, 0)
 	if err != nil {
@@ -98,12 +189,26 @@ func (c *Cluster) cutover(a *attempt) error {
 	if !final.Journal.Sealed || ack.Position != final.Journal.Position+uint64(len(final.Journal.Changes)) {
 		return fenced
 	}
-	return nil
+	return c.commit(ctx, a)
 }
 
-// gRPC preserves status codes and messages, not Go error identity.
-func sameStatus(err, want error) bool {
-	return errors.Is(err, want) || status.Code(err) == status.Code(want) && status.Convert(err).Message() == status.Convert(want).Message()
+// Only the worker for this region can publish the move. Clone the latest
+// map under the lock to keep concurrent commits in the other region.
+func (c *Cluster) commit(ctx context.Context, a *attempt) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	top, t := c.topology.Load(), a.transfer
+	if top.Target[t.Bucket] != t.To.ShardId || !proto.Equal(top.Current[a.region].Buckets[t.Bucket], t.From) {
+		return fenced
+	}
+	next := proto.Clone(top).(*spb.Topology)
+	next.Current[a.region].Buckets[t.Bucket] = t.To
+	next.Revision++
+	if deadline, _ := ctx.Deadline(); ctx.Err() != nil || !time.Now().Before(deadline) {
+		return status.Error(codes.DeadlineExceeded, "cutover deadline exceeded")
+	}
+	c.topology.Store(next)
+	return nil
 }
 
 func transient(err error) bool {
@@ -139,11 +244,7 @@ func (c *Cluster) finalize(a *attempt, step spb.Control_Step) error {
 		if !transient(err) && status.Code(err) != codes.ResourceExhausted {
 			return err
 		}
-		c.mu.Lock()
-		p := c.active.Regions[a.region]
-		p.Reason = err.Error()
-		p.Retries++
-		c.mu.Unlock()
+		c.retry(a, "", err)
 		if !wait(c.ctx, delay) {
 			break
 		}
@@ -152,41 +253,54 @@ func (c *Cluster) finalize(a *attempt, step spb.Control_Step) error {
 	return c.ctx.Err()
 }
 
-func (c *Cluster) move(a *attempt) error {
-	err := c.copy(a)
-	if err == nil {
-		err = c.cutover(a)
+func (c *Cluster) retry(a *attempt, phase string, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p := c.active.Regions[a.region]
+	if phase != "" {
+		p.Phase = phase
 	}
-	if c.ctx.Err() != nil {
-		return c.ctx.Err()
-	}
-	retry := err == nil || sameStatus(err, expired) || sameStatus(err, behind) ||
-		sameStatus(err, waitForEvictions) || sameStatus(err, waitForOutbox) || transient(err)
-	if !c.decide(a, err == nil) {
-		// Only the CP can issue these commands. Their transfer fences also
-		// reject late SEAL/IMPORT proposals after a client-side timeout.
+	p.Reason = status.Convert(err).Message()
+	p.Retries++
+}
+
+// cutover publishes the route exactly once. After success, only retry
+// ACTIVATE and CLEANUP with the same transfer ID. Before publication,
+// always reopen the source, even on a permanent refusal.
+func (c *Cluster) move(region string, id uint32) error {
+	for delay := 100 * time.Millisecond; ; delay = min(2*delay, time.Second) {
+		a := c.begin(region, id)
+		err := c.copy(a)
+		if err == nil {
+			err = c.cutover(a)
+		}
+		if c.ctx.Err() != nil {
+			return c.ctx.Err()
+		}
+		if err == nil {
+			c.phase(a, "ACTIVATING")
+			if err := c.finalize(a, spb.Control_ACTIVATE); err != nil {
+				return err
+			}
+			c.phase(a, "CLEANUP")
+			return c.finalize(a, spb.Control_CLEANUP)
+		}
+
 		c.phase(a, "RESUMING")
 		if err := c.finalize(a, spb.Control_RESUME); err != nil {
 			return err
 		}
 		c.phase(a, "DISCARDING")
-		if discardErr := c.finalize(a, spb.Control_DISCARD); discardErr != nil {
-			return discardErr
-		}
-		// Even a permanent refusal (e.g. no room on the destination) must
-		// release a sealed source before the operation becomes BLOCKED.
-		if !retry {
+		if err := c.finalize(a, spb.Control_DISCARD); err != nil {
 			return err
 		}
-		if err != nil {
-			a.retryReason = status.Convert(err).Message()
+		if !transient(err) && !errors.Is(err, expired) && !errors.Is(err, behind) &&
+			!errors.Is(err, waitForEvictions) && !errors.Is(err, waitForOutbox) {
+			return err
 		}
-		return nil
+		c.retry(a, "ABORTED", err)
+		if !wait(c.ctx, delay) {
+			return c.ctx.Err()
+		}
 	}
-	c.phase(a, "ACTIVATING")
-	if err := c.finalize(a, spb.Control_ACTIVATE); err != nil {
-		return err
-	}
-	c.phase(a, "CLEANUP")
-	return c.finalize(a, spb.Control_CLEANUP)
 }

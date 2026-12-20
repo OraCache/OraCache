@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"container/list"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +14,24 @@ import (
 )
 
 const checkpointFormat = 2
+
+// Format 3 uses base64 keys for bucket transfers. Formats 1 and 2 have
+// literal keys, including strings which happen to be valid base64.
+const bucketCheckpointFormat = 3
+
+// MaxBucketCheckpointBytes bounds the complete JSON image of a full Store.
+// Each base64 string adds at most 4*n/3 + 8/3 bytes inside its quotes.
+// Key metadata costs up to 57 bytes including TTL, a version's at most 39 (20-digit
+// revision, quotes and comma), or 41 with null. These fit in 4/3 of the
+// 64 and 32 bytes already charged to Store. The header fits in 256 bytes.
+func (s *Store) MaxBucketCheckpointBytes() int64 {
+	const header = 256
+	n := s.cfg.MaxBytes
+	if n > math.MaxInt64-n/3-header {
+		return math.MaxInt64
+	}
+	return header + n + n/3
+}
 
 type checkpoint struct {
 	Format int    `json:"format"`
@@ -34,10 +53,71 @@ type checkpointVersion struct {
 	Data []byte `json:"data"`
 }
 
+// Each size includes a trailing comma. The last version's comma replaces
+// the key's trailing comma. Only BEGIN needs this exact accounting.
+func versionBytes(v Version) int64 {
+	n := len(`{"rev":0,"data":},`)
+	for rev := v.Rev; rev >= 10; rev /= 10 {
+		n++
+	}
+	if v.Data == nil {
+		return int64(n + len("null"))
+	}
+	return int64(n + 2 + base64.StdEncoding.EncodedLen(len(v.Data)))
+}
+
+func (e *entry) checkpointSize() int64 {
+	n := int64(len(`{"key":"","versions":[],"expires_at":0}`) + base64.StdEncoding.EncodedLen(len(e.key)))
+	for deadline := e.expiresAt; deadline >= 10; deadline /= 10 {
+		n++
+	}
+	for _, v := range e.versions {
+		n += versionBytes(v)
+	}
+	return n
+}
+
 // CaptureCheckpoint freezes LRU order and the retained version lists. Store
-// owns each payload and never mutates its bytes. Sealing slice capacity forces
-// the next Put to allocate; Delete and eviction already detach truncated lists.
+// owns each payload and never mutates its bytes. Put, Delete and replica
+// updates build new version lists before publishing them.
 func (s *Store) CaptureCheckpoint() func(context.Context, io.Writer) error {
+	return s.captureCheckpoint(checkpointFormat)
+}
+
+// CaptureBucketCheckpoint bounds key expansion for the Raft transfer budget.
+func (s *Store) CaptureBucketCheckpoint() func(context.Context, io.Writer) error {
+	return s.captureCheckpoint(bucketCheckpointFormat)
+}
+
+func (s *Store) captureCheckpoint(format int) func(context.Context, io.Writer) error {
+	image, err := s.captureSubset(nil, math.MaxInt64, format)
+	if err != nil {
+		return func(context.Context, io.Writer) error { return err }
+	}
+	return image.encode
+}
+
+// CheckpointImage holds immutable versions until the caller encodes them.
+type CheckpointImage struct {
+	Size   int64 // exact for a filtered image, upper bound for the full Store
+	encode func(context.Context, io.Writer) error
+}
+
+func (image *CheckpointImage) Bytes() ([]byte, error) {
+	var buf bytes.Buffer
+	if err := image.encode(context.Background(), &buf); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// CaptureSubset freezes matching keys in one pass. A nil filter captures
+// the full Store without walking the version lists in the Raft owner loop.
+func (s *Store) CaptureSubset(keep func(string) bool, limit int64) (*CheckpointImage, error) {
+	return s.captureSubset(keep, limit, bucketCheckpointFormat)
+}
+
+func (s *Store) captureSubset(keep func(string) bool, limit int64, format int) (*CheckpointImage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	type frozenKey struct {
@@ -45,31 +125,41 @@ func (s *Store) CaptureCheckpoint() func(context.Context, io.Writer) error {
 		versions  []Version
 		expiresAt int64
 	}
-	keys := make([]frozenKey, 0, len(s.entries))
-	cfg, seq, used := s.cfg, s.seq, s.used
+	header, err := json.Marshal(checkpoint{Format: format, Config: s.cfg, Seq: s.seq, Keys: []checkpointKey{}})
+	if err != nil {
+		return nil, err
+	}
+	size := int64(len(header))
+	var keys []frozenKey
+	if keep == nil {
+		size += s.used + s.used/3
+		keys = make([]frozenKey, 0, len(s.entries))
+	}
+	if size > limit {
+		return nil, ErrNoSpace
+	}
 	for el := s.lru.Front(); el != nil; el = el.Next() {
 		e := el.Value.(*entry)
-		e.versions = e.versions[:len(e.versions):len(e.versions)]
-		keys = append(keys, frozenKey{
-			key:       e.key,
-			versions:  e.versions,
-			expiresAt: e.expiresAt,
-		})
-	}
-	return func(ctx context.Context, w io.Writer) error {
-		// Reserve from the live accounted size, including base64 expansion.
-		// Escaped keys and revision metadata can make the exact size differ.
-		if grower, ok := w.(interface{ Grow(int) }); ok && used <= math.MaxInt/2 {
-			grower.Grow(int(used + used/3))
+		if keep != nil {
+			if !keep(e.key) {
+				continue
+			}
+			size += e.checkpointSize()
+			if len(keys) == 0 {
+				size-- // no comma after the last key
+			}
+			if size > limit {
+				return nil, ErrNoSpace
+			}
 		}
-		// Use encoding/json for keys and values, retaining the format-1
-		// escaping, base64, and null/empty semantics. Bound scratch to one key.
-		header, err := json.Marshal(checkpoint{Format: checkpointFormat, Config: cfg, Seq: seq, Keys: []checkpointKey{}})
-		if err != nil {
-			return err
+		keys = append(keys, frozenKey{e.key, e.versions[:len(e.versions):len(e.versions)], e.expiresAt})
+	}
+	encode := func(ctx context.Context, w io.Writer) error {
+		if grower, ok := w.(interface{ Grow(int) }); ok && size <= math.MaxInt {
+			grower.Grow(int(size))
 		}
 		// Leave the empty keys array open and emit its closing ]} after the loop.
-		if _, err = w.Write(header[:len(header)-2]); err != nil {
+		if _, err := w.Write(header[:len(header)-2]); err != nil {
 			return err
 		}
 		var versions []checkpointVersion
@@ -81,7 +171,11 @@ func (s *Store) CaptureCheckpoint() func(context.Context, io.Writer) error {
 			for _, v := range k.versions {
 				versions = append(versions, checkpointVersion{Rev: v.Rev, Data: v.Data})
 			}
-			data, err := json.Marshal(checkpointKey{Key: k.key, Versions: versions, ExpiresAt: k.expiresAt})
+			key := k.key
+			if format == bucketCheckpointFormat {
+				key = base64.StdEncoding.EncodeToString([]byte(key))
+			}
+			data, err := json.Marshal(checkpointKey{Key: key, Versions: versions, ExpiresAt: k.expiresAt})
 			if err != nil {
 				return err
 			}
@@ -94,9 +188,10 @@ func (s *Store) CaptureCheckpoint() func(context.Context, io.Writer) error {
 				return err
 			}
 		}
-		_, err = io.WriteString(w, "]}")
+		_, err := io.WriteString(w, "]}")
 		return err
 	}
+	return &CheckpointImage{Size: size, encode: encode}, nil
 }
 
 // InitializeBootstrapExpiration gives restored keys without a deadline their
@@ -205,11 +300,20 @@ func (s *Store) RestorePartition(data []byte, partitionID, partitionCount uint32
 }
 
 func (s *Store) restore(data []byte, mode checkpointRestoreMode, target *snapshotPartition) error {
+	return s.restoreImage(data, mode, target, nil, false)
+}
+
+// RestoreWithImport checks the staged bucket before publishing the new state.
+func (s *Store) RestoreWithImport(data []byte, staged *Store, allowEviction bool) error {
+	return s.restoreImage(data, restoreLocal, nil, staged, allowEviction)
+}
+
+func (s *Store) restoreImage(data []byte, mode checkpointRestoreMode, target *snapshotPartition, staged *Store, allowEviction bool) error {
 	var c checkpoint
 	if err := json.Unmarshal(data, &c); err != nil {
 		return fmt.Errorf("store: decode checkpoint: %w", err)
 	}
-	if c.Format != 1 && c.Format != checkpointFormat {
+	if c.Format != 1 && c.Format != checkpointFormat && c.Format != bucketCheckpointFormat {
 		return fmt.Errorf("store: unsupported checkpoint format %d", c.Format)
 	}
 	if mode == importReplicationSnapshot {
@@ -226,6 +330,13 @@ func (s *Store) restore(data []byte, mode checkpointRestoreMode, target *snapsho
 	lru := list.New()
 	var used, trimmedBytes int64
 	for i, k := range c.Keys {
+		if c.Format == bucketCheckpointFormat {
+			raw, err := base64.StdEncoding.DecodeString(k.Key)
+			if err != nil {
+				return fmt.Errorf("store: invalid encoded checkpoint key: %w", err)
+			}
+			k.Key = string(raw)
+		}
 		if k.Key == "" || entries[k.Key] != nil {
 			return fmt.Errorf("store: checkpoint has an empty or duplicate key")
 		}
@@ -266,12 +377,16 @@ func (s *Store) restore(data []byte, mode checkpointRestoreMode, target *snapsho
 	sourceBytes := used + trimmedBytes
 	if mode != restoreLocalReplica &&
 		sourceBytes > c.Config.MaxBytes &&
-		!(target == nil && len(entries) == 1 && len(c.Keys[0].Versions) == 1) {
+		!(c.Format != bucketCheckpointFormat && target == nil && len(entries) == 1 && len(c.Keys[0].Versions) == 1) {
 		return fmt.Errorf("store: checkpoint uses %d bytes, over the %d limit", sourceBytes, c.Config.MaxBytes)
 	}
 
+	next := Store{cfg: s.cfg, entries: entries, used: used}
+	if err := next.ReserveImport(staged, allowEviction); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.seq, s.entries, s.lru, s.used, s.reserved = c.Seq, entries, lru, used, 0
+	s.seq, s.entries, s.lru, s.used, s.reserved = c.Seq, entries, lru, used, next.reserved
 	return nil
 }

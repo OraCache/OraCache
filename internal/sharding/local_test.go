@@ -44,12 +44,6 @@ func (c localClient) Put(ctx context.Context, r *pb.PutRequest) (*pb.PutResponse
 	return out.GetPut(), err
 }
 
-func (c localClient) Delete(ctx context.Context, r *pb.DeleteRequest) (*pb.DeleteResponse, error) {
-	route := c.cluster.topology.Load().Current[c.cluster.cfg.Master].Buckets[bucketID(r.Key)]
-	out, err := c.cluster.groups[route.GroupId].ApplyBucket(ctx, &spb.Command{Route: route, Request: &spb.Command_Delete{Delete: r}})
-	return out.GetDelete(), err
-}
-
 // Each worker owns a (source group, destination region) pair. After a move the
 // new source takes over pending events. An old ACK cannot mutate a new owner.
 func (c *Cluster) replicate(source Group, region string) {
@@ -82,10 +76,6 @@ type localGroup struct {
 
 func (g *localGroup) Inspect(context.Context) (*spb.Group, error) {
 	return proto.Clone(g.info).(*spb.Group), nil
-}
-
-func startLocal(parent context.Context, cfg Config) (*Cluster, error) {
-	return startWithLimits(parent, cfg, store.Config{}, 0)
 }
 
 func startWithLimits(parent context.Context, cfg Config, storage store.Config, outboxLimit int) (*Cluster, error) {

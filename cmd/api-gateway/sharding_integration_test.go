@@ -30,6 +30,8 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+const shardingSnapshotEntries = 64
+
 // Real CP, two public Gateways and four three-voter groups, each replica
 // with its own gRPC and HTTP Raft listeners.
 func startShardingCluster(t *testing.T, ctx context.Context, master, secondary store.Config, poll time.Duration) (*grpc.ClientConn, *grpc.ClientConn, []*node.Node, string) {
@@ -65,7 +67,7 @@ func startShardingCluster(t *testing.T, ctx context.Context, master, secondary s
 			for i, p := range peers {
 				n, err := node.New(node.Config{BucketRouting: true, NodeID: p.NodeID, Region: region.ID, GroupID: group, ShardID: shard, PeerID: p.ID, Peers: peers,
 					GRPCListener: rpc[i], RaftListener: raft[i], CPAddr: cpLis.Addr().String(), HeartbeatInterval: 100 * time.Millisecond,
-					ConfigPullInterval: poll, TickInterval: 30 * time.Millisecond, ElectionTicks: 20, Replication: rc, Store: storage, SnapshotEntries: 64, Logger: log})
+					ConfigPullInterval: poll, TickInterval: 30 * time.Millisecond, ElectionTicks: 20, Replication: rc, Store: storage, SnapshotEntries: shardingSnapshotEntries, Logger: log})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -101,7 +103,9 @@ func startShardingCluster(t *testing.T, ctx context.Context, master, secondary s
 				return false
 			}
 			routes := router.Routes()
-			return routes.MissingReads() == 0 && routes.MissingWrites() == 0
+			// AddShard also needs the prepared groups, which own no buckets yet
+			// and therefore do not contribute to MissingReads or MissingWrites.
+			return len(routes.ReadRoutes) == int(cfg.PartitionCount) && len(routes.WriteRoutes) == int(cfg.PartitionCount)
 		})
 		go poller.Run(ctx)
 		lis := raftTestListener(t)
@@ -337,6 +341,27 @@ func TestRemoveShardThroughGateway(t *testing.T) {
 	if _, err := admin.AddShard(ctx, &spb.AddShardRequest{ShardId: "0"}); status.Code(err) != codes.AlreadyExists {
 		t.Fatalf("bootstrap shard ID reused: %v", err)
 	}
+	// DONE alone does not guarantee that the merged group can take a snapshot.
+	// Advance the log without shrinking the Store or changing its contents.
+	var afterRemoval uint64
+	for _, n := range nodes {
+		if s := n.Status(); s.GroupID == "a1" {
+			afterRemoval = max(afterRemoval, s.AppliedIndex)
+		}
+	}
+	for range shardingSnapshotEntries {
+		if _, err := a.Delete(ctx, &pb.DeleteRequest{Key: "absent"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitRaftScenario(t, ctx, "snapshot after removal on every a1 voter", func() bool {
+		for _, n := range nodes {
+			if s := n.Status(); s.GroupID == "a1" && (!s.Running || s.SnapshotIndex <= afterRemoval) {
+				return false
+			}
+		}
+		return true
+	})
 }
 
 // Replace both followers and stop the old leader. This forces an election

@@ -5,8 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	spb "github.com/OraCache/oracache/gen/sharding/v1"
-	"github.com/OraCache/oracache/internal/sharding"
 	"io"
 	"log/slog"
 	"net/http"
@@ -15,8 +13,10 @@ import (
 	"time"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/internal/node"
 	"github.com/OraCache/oracache/internal/replication"
+	"github.com/OraCache/oracache/internal/sharding"
 	"github.com/OraCache/oracache/internal/store"
 	"github.com/OraCache/oracache/shardraft"
 	"google.golang.org/grpc"
@@ -296,8 +296,8 @@ func TestRaftStoreRejectsOversizedKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Escaped JSON keys can expand 6x. Reject the Store's oversized-single-key
-	// exception at the Raft boundary before it can become untransferable state.
+	// Keys count towards Store capacity, including the first key. JSON
+	// escaping must not make a valid key exceed the startup reservation.
 	got, err := fsm.Put(t.Context(), &pb.PutRequest{Key: strings.Repeat("\x00", 16<<10)})
 	if err != nil || got.GetStatus() != pb.PutStatus_PUT_STATUS_TOO_LARGE || backend.Stats().Keys != 0 {
 		t.Fatalf("oversized key: %v %v", got, err)
@@ -307,7 +307,7 @@ func TestRaftStoreRejectsOversizedKey(t *testing.T) {
 		t.Fatalf("bounded key: %v %v", got, err)
 	}
 	data, err := fsm.Checkpoint()
-	if err != nil || int64(len(data)-len(empty)) > 6*backend.Config().MaxBytes {
+	if err != nil || int64(len(data)-len(empty)) > backend.MaxBucketCheckpointBytes() {
 		t.Fatalf("checkpoint expansion: %d %v", len(data), err)
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	spb "github.com/OraCache/oracache/gen/sharding/v1"
@@ -14,13 +16,128 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// The new shard receives floor(B/N) buckets. Give the extra slots to the
-// largest old shards first so existing owners never have to exchange buckets.
-func plan(current []string, added string) ([]string, error) {
+const (
+	initialShard   = "0"
+	gatewayTimeout = 5 * time.Second
+	resumeReserve  = 250 * time.Millisecond
+)
+
+// Config describes prepared groups, keyed first by logical shard, then by
+// region. Shard 0 owns all buckets at bootstrap, as in NewMachine.
+type Config struct {
+	Master         string
+	Groups         map[string]map[string]string
+	CutoverTimeout time.Duration
+}
+
+type Group interface {
+	Inspect(context.Context) (*spb.Group, error)
+	ReadBucket(context.Context, *spb.Query) (*spb.Result, error)
+	ApplyBucket(context.Context, *spb.Command) (*spb.Result, error)
+}
+
+var _ spb.ShardAdminServer = (*Cluster)(nil)
+
+// Cluster coordinates moves on the Control Plane. It owns no cache data.
+type Cluster struct {
+	spb.UnimplementedShardAdminServer
+	ctx      context.Context
+	stop     context.CancelCauseFunc
+	wg       sync.WaitGroup
+	cfg      Config
+	regions  []string
+	groups   map[string]Group
+	topology atomic.Pointer[spb.Topology] // published snapshots are immutable
+
+	mu             sync.Mutex
+	operations     map[string]*spb.Operation
+	active         *spb.Operation
+	masterProgress chan struct{} // closed on each completed master move or a terminal failure
+	nextID         uint64
+}
+
+func (cfg Config) validate() error {
+	initial := cfg.Groups[initialShard]
+	if cfg.Master == "" || initial[cfg.Master] == "" {
+		return fmt.Errorf("invalid initial shard or master region")
+	}
+	// Leave room for the Raft RESUME and the subsequent client retry.
+	if cfg.CutoverTimeout < 0 || cfg.CutoverTimeout >= gatewayTimeout-resumeReserve {
+		return fmt.Errorf("cutover timeout must be non-negative and below %s", gatewayTimeout-resumeReserve)
+	}
+	seen := map[string]bool{}
+	for shard, locations := range cfg.Groups {
+		if shard == "" || len(locations) != len(initial) {
+			return fmt.Errorf("invalid topology for shard %q", shard)
+		}
+		for region := range initial {
+			group := locations[region]
+			if region == "" || group == "" || seen[group] {
+				return fmt.Errorf("missing or duplicate group for %s/%s", region, shard)
+			}
+			seen[group] = true
+		}
+	}
+	return nil
+}
+
+func NewController(parent context.Context, cfg Config, groups map[string]Group) (*Cluster, error) {
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	if cfg.CutoverTimeout == 0 {
+		cfg.CutoverTimeout = 250 * time.Millisecond
+	}
+	cfg.Groups = maps.Clone(cfg.Groups)
+	for id, groups := range cfg.Groups {
+		cfg.Groups[id] = maps.Clone(groups)
+	}
+	ctx, stop := context.WithCancelCause(parent)
+	c := &Cluster{ctx: ctx, stop: stop, cfg: cfg, regions: slices.Sorted(maps.Keys(cfg.Groups[initialShard])),
+		groups:     maps.Clone(groups),
+		operations: make(map[string]*spb.Operation)}
+	top := &spb.Topology{Revision: 1, MasterRegion: cfg.Master, Current: make(map[string]*spb.RegionMap)}
+	for _, regions := range cfg.Groups {
+		for _, group := range regions {
+			if c.groups[group] == nil {
+				stop(context.Canceled)
+				return nil, fmt.Errorf("missing Raft group %q", group)
+			}
+		}
+	}
+	for region, group := range cfg.Groups[initialShard] {
+		local := &spb.RegionMap{}
+		for range count {
+			local.Buckets = append(local.Buckets, &spb.Route{ShardId: initialShard, GroupId: group, Epoch: 1})
+		}
+		top.Current[region] = local
+	}
+	for range count {
+		top.Target = append(top.Target, initialShard)
+	}
+	c.topology.Store(top)
+	return c, nil
+}
+
+func (c *Cluster) Close() {
+	c.mu.Lock()
+	c.stop(context.Canceled)
+	c.mu.Unlock()
+	c.wg.Wait()
+}
+
+func shardSizes(current []string) map[string]int {
 	sizes := make(map[string]int)
 	for _, id := range current {
 		sizes[id]++
 	}
+	return sizes
+}
+
+// The new shard receives floor(B/N) buckets. Give the extra slots to the
+// largest old shards first so existing owners never have to exchange buckets.
+func plan(current []string, added string) ([]string, error) {
+	sizes := shardSizes(current)
 	n := len(sizes) + 1
 	if sizes[added] > 0 {
 		return nil, status.Error(codes.AlreadyExists, "shard already allocated")
@@ -50,10 +167,7 @@ func plan(current []string, added string) ([]string, error) {
 // Fill the least loaded remaining shard, breaking ties by ID. With the
 // balanced input produced by plan, only buckets of the departing shard move.
 func planRemoval(current []string, removed string) ([]string, error) {
-	sizes := make(map[string]int)
-	for _, owner := range current {
-		sizes[owner]++
-	}
+	sizes := shardSizes(current)
 	if sizes[removed] == 0 {
 		return nil, status.Error(codes.NotFound, "shard is not active")
 	}
@@ -225,144 +339,4 @@ func (c *Cluster) GetOperation(_ context.Context, req *spb.GetOperationRequest) 
 		return nil, status.Error(codes.NotFound, "unknown operation")
 	}
 	return proto.Clone(op).(*spb.Operation), nil
-}
-
-type attempt struct {
-	region      string
-	transfer    *spb.Transfer
-	deadline    time.Time
-	decision    string
-	retryReason string
-}
-
-func (c *Cluster) begin(region string, id uint32) *attempt {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	top := c.topology.Load()
-	src := top.Current[region].Buckets[id]
-	shard := top.Target[id]
-	c.nextID++
-	a := &attempt{region: region, transfer: &spb.Transfer{
-		Id: c.nextID, Bucket: id, From: src,
-		To: &spb.Route{ShardId: shard, GroupId: c.cfg.Groups[shard][region], Epoch: src.Epoch + 1},
-	}}
-	p := c.active.Regions[region]
-	p.Bucket, p.Phase, p.Reason = id, "COPYING", ""
-	return a
-}
-
-func (c *Cluster) phase(a *attempt, phase string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	p := c.active.Regions[a.region]
-	p.Phase, p.Reason = phase, ""
-	if phase == "SWITCHING" {
-		a.deadline = time.Now().Add(c.cfg.CutoverTimeout)
-	}
-}
-
-// Regions follow the same ordered list. A secondary can copy concurrently
-// but must keep serving the old route until the master can publish evictions.
-// Otherwise the secondary may fill the space required to ACK a pending Put
-// while the master's full outbox prevents it from evicting that very key.
-func (c *Cluster) waitForMaster(a *attempt) error {
-	if a.region == c.cfg.Master {
-		return nil
-	}
-	for {
-		c.mu.Lock()
-		p := c.active.Regions[a.region]
-		if c.active.Regions[c.cfg.Master].Completed > p.Completed {
-			c.mu.Unlock()
-			return nil
-		}
-		progress := c.masterProgress
-		if progress == nil {
-			c.mu.Unlock()
-			return status.Error(codes.FailedPrecondition, "master transfer blocked")
-		}
-		p.Phase = "WAITING_MASTER"
-		c.mu.Unlock()
-		select {
-		case <-progress:
-		case <-c.ctx.Done():
-			return c.ctx.Err()
-		}
-	}
-}
-
-// A single critical section decides the outcome and publishes the route.
-// A concurrent commit in another region is preserved by cloning the latest map.
-func (c *Cluster) decide(a *attempt, ready bool) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if a.decision != "" {
-		return a.decision == "COMMIT"
-	}
-	top, t := c.topology.Load(), a.transfer
-	if ready && top.Target[t.Bucket] == t.To.ShardId &&
-		proto.Equal(top.Current[a.region].Buckets[t.Bucket], t.From) {
-		next := proto.Clone(top).(*spb.Topology)
-		next.Current[a.region].Buckets[t.Bucket] = t.To
-		next.Revision++
-		if time.Now().Before(a.deadline) {
-			a.decision = "COMMIT"
-			c.topology.Store(next)
-			return true
-		}
-	}
-	a.decision = "ABORT"
-	return false
-}
-
-func (c *Cluster) runRegion(op *spb.Operation, region string, moves []uint32) {
-	for _, id := range moves {
-		delay := 100 * time.Millisecond
-		for {
-			a := c.begin(region, id)
-			err := c.move(a)
-			c.mu.Lock()
-			p := op.Regions[region]
-			if err != nil {
-				p.Reason = err.Error()
-				// Fail closed. Keep this plan reserved and expose the last step.
-				op.Status = "BLOCKED"
-				if region == c.cfg.Master {
-					close(c.masterProgress)
-					c.masterProgress = nil
-				}
-				c.mu.Unlock()
-				return
-			}
-			if a.decision == "COMMIT" {
-				p.Reason = ""
-				p.Completed++
-				if region == c.cfg.Master {
-					close(c.masterProgress)
-					c.masterProgress = make(chan struct{})
-				}
-				c.mu.Unlock()
-				break
-			}
-			p.Phase, p.Reason = "ABORTED", a.retryReason
-			if p.Reason == "" {
-				p.Reason = "cutover deadline exceeded"
-			}
-			p.Retries++
-			c.mu.Unlock()
-			if !wait(c.ctx, delay) {
-				return
-			}
-			delay = min(2*delay, time.Second)
-		}
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	op.Regions[region].Phase = "DONE"
-	for _, progress := range op.Regions {
-		if progress.Phase != "DONE" {
-			return
-		}
-	}
-	op.Status, c.active = "DONE", nil
 }

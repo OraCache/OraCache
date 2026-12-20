@@ -36,6 +36,11 @@ type checkpointResult struct {
 	err        error
 }
 
+// Reserve the same space on every peer, including after a membership change.
+// Up to 128 peer records and add commands (4 KiB each), plus 1024 operations
+// without peer addresses (at most 2 KiB including escaped IDs and map keys).
+const membershipReserve = 4 << 20
+
 var errSnapshotTooLarge = errors.New("checkpoint exceeds transport limit")
 
 // snapshotBuffer accumulates the final wire envelope. Bound the allocation

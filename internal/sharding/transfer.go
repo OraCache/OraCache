@@ -5,6 +5,7 @@ import (
 	"github.com/OraCache/oracache/internal/store"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -116,6 +117,34 @@ func (m *machine) control(c *spb.Control) (*spb.Result, error) {
 	return m.destinationStep(c, s)
 }
 
+// Compare the image now and after all pending events have been acknowledged.
+// Only the latter is a permanent size constraint.
+func (m *machine) exportImage(id uint32, b *bucket) (*spb.Image, error) {
+	img := &spb.Image{Stream: b.stream}
+	available := imageBytes - protowire.SizeTag(1) - protowire.SizeVarint(imageBytes)
+	// Both limits include the nested Stream framing. The length prefix
+	// can shrink when the last pending events are acknowledged.
+	drained := streamHeaderSize(b.stream, b.stream.Sequence)
+	limit := available - protowire.SizeTag(2) - protowire.SizeBytes(drained)
+	now := available - protowire.SizeTag(2) - protowire.SizeBytes(drained+b.pendingBytes)
+	part, err := b.data.CaptureSubset(func(key string) bool { return bucketID(key) == id }, int64(limit))
+	if err == store.ErrNoSpace {
+		return nil, status.Error(codes.ResourceExhausted, "bucket image exceeds transfer limit")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if part.Size > int64(now) {
+		return nil, waitForOutbox
+	}
+	img.Store, err = part.Bytes()
+	if err != nil {
+		return nil, err
+	}
+	img.Stream = proto.Clone(b.stream).(*spb.Stream)
+	return img, nil
+}
+
 func (m *machine) source(c *spb.Control, s *slot) (*spb.Result, error) {
 	j := m.export
 	if c.Step == spb.Control_BEGIN {
@@ -125,13 +154,9 @@ func (m *machine) source(c *spb.Control, s *slot) (*spb.Result, error) {
 		// The image belongs only to the response. A retry can rebuild it from
 		// the live bucket until TRIM. Keep the original journal: replay and ACK
 		// skip sequences already included in the retried image.
-		part := &bucket{data: s.live.data.Subset(func(key string) bool { return bucketID(key) == c.Transfer.Bucket }), stream: s.live.stream}
-		img, err := part.image()
+		img, err := m.exportImage(c.Transfer.Bucket, s.live)
 		if err != nil {
 			return nil, err
-		}
-		if proto.Size(img) > imageBytes {
-			return nil, status.Error(codes.ResourceExhausted, "bucket image exceeds transfer limit")
 		}
 		if j == nil {
 			m.transfer, m.export = c.Transfer, &spb.Journal{}
@@ -170,7 +195,7 @@ func (m *machine) source(c *spb.Control, s *slot) (*spb.Result, error) {
 		if !j.Sealed {
 			return nil, fenced
 		}
-		m.pendingDelta(-len(s.live.stream.Pending))
+		m.pendingCount.Add(-int64(len(s.live.stream.Pending)))
 		s.live.data.RemoveSubset(func(key string) bool { return bucketID(key) == c.Transfer.Bucket })
 		s.live = nil
 		m.finish(c.Step)
@@ -222,9 +247,8 @@ func (m *machine) destinationStep(c *spb.Control, s *slot) (*spb.Result, error) 
 		m.data.ActivateImport(m.staging.data)
 		m.publish(evictions)
 		m.staging.data = m.data
-		m.pendingDelta(len(m.staging.stream.Pending))
+		m.pendingCount.Add(int64(len(m.staging.stream.Pending)))
 		s.live, s.epoch = m.staging, c.Transfer.To.Epoch
-		m.revision = max(m.revision, s.live.data.Revision())
 		m.finish(c.Step)
 	default:
 		return nil, fenced

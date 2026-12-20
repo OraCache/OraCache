@@ -3,7 +3,6 @@ package cpapi
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"sync"
 	"time"
 
@@ -31,29 +30,21 @@ func (s *Server) RegisterShards(server grpc.ServiceRegistrar) error {
 	cfg := snap.Config
 	a := &shardAdmin{groups: make(map[string]*remoteGroup)}
 	if cfg != nil && cfg.BucketCount > 0 {
-		catalog := sharding.Config{Master: cfg.MasterRegion(), Groups: make(map[string]map[string]string)}
 		clients := map[string]sharding.Group{}
 		for _, p := range cfg.Partitions {
 			if p.GroupID == "" {
 				continue
 			}
-			id := strconv.FormatUint(uint64(p.PartitionID), 10)
-			if catalog.Groups[id] == nil {
-				catalog.Groups[id] = map[string]string{}
-			}
-			catalog.Groups[id][p.Region] = p.GroupID
 			g := &remoteGroup{api: s, id: p.GroupID, region: p.Region, partition: p.PartitionID}
 			a.groups[g.id], clients[g.id] = g, g
 		}
-		// Synthetic agents without Raft group identities only supply liveness.
-		if len(clients) > 0 {
-			if len(clients) != len(cfg.Partitions) {
-				return fmt.Errorf("each assignment requires a distinct group_id")
-			}
-			a.controller, err = sharding.NewController(context.Background(), catalog, clients)
-			if err != nil {
-				return err
-			}
+		if len(clients) != len(cfg.Partitions) {
+			return fmt.Errorf("each assignment requires a distinct group_id")
+		}
+		catalog := sharding.Config{Master: cfg.MasterRegion(), Groups: cfg.GroupsByShard()}
+		a.controller, err = sharding.NewController(context.Background(), catalog, clients)
+		if err != nil {
+			return err
 		}
 	}
 	s.shards = a

@@ -190,7 +190,7 @@ func (s *Store) Put(key string, data []byte, expectedRev *uint64) (PutResult, er
 // revisions and LRU order unchanged. The callback runs under the store lock
 // and must not call back into Store.
 func (s *Store) PutWithAdmission(key string, data []byte, expectedRev *uint64, admit func(evicted []string, trimmed []uint64, rev uint64) error) (PutResult, error) {
-	return s.put(key, data, expectedRev, 0, admit)
+	return s.put(key, data, expectedRev, 0, admission(admit))
 }
 
 // PutWithExpiration uses a replicated absolute deadline shared by all versions.
@@ -203,29 +203,34 @@ func (s *Store) PutWithExpirationAndAdmission(key string, data []byte, expectedR
 	if expiresAt <= 0 {
 		return PutResult{}, fmt.Errorf("store: expiration deadline must be positive")
 	}
-	return s.put(key, data, expectedRev, expiresAt, admit)
+	return s.put(key, data, expectedRev, expiresAt, admission(admit))
 }
 
-// Revision includes revisions whose values have already been deleted or evicted.
-func (s *Store) Revision() uint64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.seq
+// PutPlan describes a write before it commits. Evicted keys are in LRU order.
+// OnImport lists additional evictions if the staged bucket is activated later.
+type PutPlan struct {
+	Rev      uint64
+	Trimmed  []uint64
+	Retained int
+	Evicted  []string
+	OnImport []string
 }
 
-// PutPlanned supplies the current write effects and, separately, any keys
-// that a later import would evict. Only the current effects apply here.
-// Under the lock, admit receives the current victims in LRU order followed
-// by the written key. A refusal leaves values, revision and LRU unchanged.
-func (s *Store) PutPlanned(key string, data []byte, expectedRev *uint64, floor uint64, admit func(keys []string, retained int, onImport []string) error) (PutResult, error) {
-	return s.planPut(key, data, expectedRev, 0, floor, nil, admit)
+// PutPlanned calls admit under the lock. The callback must treat the plan as
+// read-only. A refusal leaves values, revision and LRU unchanged.
+func (s *Store) PutPlanned(key string, data []byte, expectedRev *uint64, admit func(PutPlan) error) (PutResult, error) {
+	return s.put(key, data, expectedRev, 0, admit)
 }
 
-func (s *Store) put(key string, data []byte, expectedRev *uint64, expiresAt int64, admit func(evicted []string, trimmed []uint64, rev uint64) error) (PutResult, error) {
-	return s.planPut(key, data, expectedRev, expiresAt, 0, admit, nil)
+func admission(admit func([]string, []uint64, uint64) error) func(PutPlan) error {
+	if admit == nil {
+		return nil
+	}
+	return func(p PutPlan) error { return admit(p.Evicted, p.Trimmed, p.Rev) }
 }
 
-func (s *Store) planPut(key string, data []byte, expectedRev *uint64, expiresAt int64, floor uint64, admit func([]string, []uint64, uint64) error, plan func(keys []string, retained int, onImport []string) error) (PutResult, error) {
+func (s *Store) put(key string, data []byte, expectedRev *uint64, expiresAt int64, admit func(PutPlan) error) (PutResult, error) {
+	// Even a single version must fit. A long key must not bypass MaxBytes.
 	if len(data) > s.cfg.MaxValueBytes || int64(keyOverhead+len(key)+versionOverhead+len(data)) > s.cfg.MaxBytes {
 		return PutResult{Status: PutTooLarge}, nil
 	}
@@ -241,78 +246,72 @@ func (s *Store) planPut(key string, data []byte, expectedRev *uint64, expiresAt 
 	if expectedRev != nil && *expectedRev != latest {
 		return PutResult{Status: PutConflict, Rev: latest}, nil
 	}
-	if max(s.seq, floor) == math.MaxUint64 {
+	if s.seq == math.MaxUint64 {
 		return PutResult{}, ErrRevisionsExhausted
 	}
-
-	rev := max(s.seq, floor) + 1
-	version := Version{Rev: rev, Data: data}
-	old := e
-	next := &entry{key: key, expiresAt: expiresAt}
+	rev := s.seq + 1
+	v := Version{Rev: rev, Data: clone(data)}
+	next := &entry{key: key, expiresAt: expiresAt, size: int64(versionOverhead + len(v.Data))}
 	used := s.used
-	if old != nil {
-		next.expiresAt = max(next.expiresAt, old.expiresAt)
-		next.versions = make([]Version, len(old.versions), len(old.versions)+1)
-		copy(next.versions, old.versions)
-		used -= old.size
+	var retained []Version
+	if e == nil {
+		next.size += int64(keyOverhead + len(key))
+	} else {
+		next.expiresAt = max(next.expiresAt, e.expiresAt)
+		retained = e.versions
+		next.size += e.size
+		used -= e.size
 	}
-	next.versions = append(next.versions, version)
-	first := max(0, len(next.versions)-s.cfg.MaxVersions)
-	used += int64(keyOverhead + len(key))
-	for _, v := range next.versions[first:] {
-		used += int64(versionOverhead + len(v.Data))
+	// Reuse the old sizes and copy the retained versions only once, after
+	// both the version limit and memory pressure have been accounted for.
+	dropOldest := func() {
+		next.size -= int64(versionOverhead + len(retained[0].Data))
+		retained = retained[1:]
 	}
-
-	var victims []*entry
-	el := s.lru.Back()
-	for ; used > s.cfg.MaxBytes && el != nil; el = el.Prev() {
-		victim := el.Value.(*entry)
-		if victim == old {
+	if len(retained) == s.cfg.MaxVersions {
+		dropOldest()
+	}
+	var victims []string
+	oldest := s.lru.Back()
+	for ; used+next.size > s.cfg.MaxBytes && oldest != nil; oldest = oldest.Prev() {
+		victim := oldest.Value.(*entry)
+		if victim == e {
 			continue
 		}
-		victims = append(victims, victim)
+		victims = append(victims, victim.key)
 		used -= victim.size
 	}
-	for used > s.cfg.MaxBytes && first < len(next.versions)-1 {
-		used -= int64(versionOverhead + len(next.versions[first].Data))
-		first++
+	for used+next.size > s.cfg.MaxBytes && len(retained) > 0 {
+		dropOldest()
 	}
-
-	if admit != nil || plan != nil {
-		evicted := make([]string, len(victims))
-		for i, victim := range victims {
-			evicted[i] = victim.key
+	if admit != nil {
+		plan := PutPlan{
+			Rev: rev, Retained: len(retained) + 1, Evicted: victims,
+			OnImport: s.importVictims(used+next.size, oldest, lruChange{old: e, newest: key}),
 		}
-		if plan != nil {
-			onImport := s.importVictims(used, el, lruChange{old: old, newest: key})
-			if err := plan(append(evicted, key), len(next.versions)-first, onImport); err != nil {
-				return PutResult{}, err
+		if e != nil {
+			for _, dropped := range e.versions[:len(e.versions)-len(retained)] {
+				plan.Trimmed = append(plan.Trimmed, dropped.Rev)
 			}
-		} else {
-			trimmed := make([]uint64, first)
-			for i, v := range next.versions[:first] {
-				trimmed[i] = v.Rev
-			}
-			if err := admit(evicted, trimmed, version.Rev); err != nil {
-				return PutResult{}, err
-			}
+		}
+		if err := admit(plan); err != nil {
+			return PutResult{}, err
 		}
 	}
 
-	if first > 0 {
-		next.versions = append([]Version(nil), next.versions[first:]...)
-	}
-	next.versions[len(next.versions)-1].Data = clone(version.Data)
 	for _, victim := range victims {
-		s.remove(victim)
+		s.remove(s.entries[victim])
 	}
-	if old != nil {
-		s.remove(old)
+	if e != nil {
+		s.remove(e)
 	}
+	next.versions = make([]Version, len(retained)+1)
+	copy(next.versions, retained)
+	next.versions[len(retained)] = v
 	next.elem = s.lru.PushFront(next)
 	s.entries[key] = next
-	s.resize(next)
-	s.seq = version.Rev
+	s.used += next.size
+	s.seq = rev
 	return PutResult{Status: PutOK, Rev: rev}, nil
 }
 

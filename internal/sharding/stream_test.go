@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
@@ -92,6 +93,37 @@ func TestOutboxCapacityAndOnlySuccessfulChanges(t *testing.T) {
 	}
 }
 
+func TestReplicatedKeyMustRemainDeletable(t *testing.T) {
+	src, _ := streamPair(t, store.Config{MaxBytes: outboxBytes + 128}, 0)
+	// This Put fits with sequence 1, but a later Delete would not.
+	key := strings.Repeat("x", outboxBytes-24)
+	first := &spb.Event{Key: key, StreamId: src.streamID(bucketID(key)), Rev: 1, Retained: 1, Sequence: 1}
+	if proto.Size(&spb.Stream{Sequence: 1, Pending: []*spb.Event{first}}) > outboxBytes {
+		t.Fatal("test needs a Put that fits the empty outbox")
+	}
+	if _, err := src.Put(t.Context(), &pb.PutRequest{Key: key}); status.Code(err) != codes.ResourceExhausted ||
+		src.data.Stats().Keys != 0 || src.pendingCount.Load() != 0 {
+		t.Fatal("accepted a key that could become impossible to delete", err)
+	}
+
+	key = key[:outboxBytes-48]
+	rev := putEvent(t, src, key, nil)
+	acknowledge(t, src, key, 1, 1)
+	for _, seq := range []uint64{127, 16383, math.MaxUint64 - 1} {
+		m := roundTrip(t, src)
+		stream := m.slots[bucketID(key)].live.stream
+		stream.Sequence = seq // all intervening events have been acknowledged
+		if seq == math.MaxUint64-1 {
+			putEvent(t, m, keyIn((bucketID(key)+1)%count), make([]byte, 1024)) // LRU
+		} else if _, err := m.Delete(t.Context(), &pb.DeleteRequest{Key: key, Rev: rev}); err != nil {
+			t.Fatal(err)
+		}
+		if len(stream.Pending) != 1 || !stream.Pending[0].Delete || stream.Sequence != seq+1 || proto.Size(stream) > outboxBytes {
+			t.Fatalf("missing or oversized deletion after sequence %d", seq)
+		}
+	}
+}
+
 func TestStreamCheckpointFreezesPendingEvents(t *testing.T) {
 	src, _ := streamPair(t, store.Config{}, 10)
 	putEvent(t, src, "k", []byte("one"))
@@ -128,8 +160,8 @@ func TestStreamCheckpointFreezesPendingEvents(t *testing.T) {
 	if b.pendingBytes != 0 || src.pendingCount.Load() != 0 {
 		t.Fatal("duplicate ACK changed capacity")
 	}
-	b.stream.Sequence, b.stream.Acknowledged["b"] = math.MaxUint64, math.MaxUint64
-	if _, err := src.Put(t.Context(), &pb.PutRequest{Key: "k"}); status.Code(err) != codes.ResourceExhausted || src.data.Revision() != 2 {
+	b.stream.Sequence = math.MaxUint64
+	if _, err := src.Put(t.Context(), &pb.PutRequest{Key: "k"}); status.Code(err) != codes.ResourceExhausted || src.data.Peek("k", 0).LatestRev != 2 {
 		t.Fatal("stream sequence overflow changed state", err)
 	}
 }
@@ -171,16 +203,19 @@ func TestReplicationDropsEvictedVersions(t *testing.T) {
 		{store.Config{MaxBytes: 160, MaxValueBytes: 64}, 1},
 	} {
 		src, dst := streamPair(t, tc.cfg, 10)
-		for range 3 {
-			putEvent(t, src, "k", make([]byte, 32))
+		for i := range 3 {
+			putEvent(t, src, "k", bytes.Repeat([]byte{byte(i)}, 32))
 		}
 		r, err := src.pending(&spb.Pending{Region: "b"})
 		if err != nil {
 			t.Fatal(err)
 		}
 		apply(t, dst, &spb.Command{Route: dst.local("k"), Request: &spb.Command_Replicate{Replicate: r.Pending}})
-		if got := dst.data.Versions("k"); len(got) != tc.kept || !reflect.DeepEqual(got, src.data.Versions("k")) {
-			t.Fatalf("expected %d retained versions, got %v", tc.kept, got)
+		for rev := uint64(1); rev <= 3; rev++ {
+			got := dst.data.Peek("k", rev)
+			if (got.Status == store.GetHit) != (int(rev) > 3-tc.kept) || !reflect.DeepEqual(got, src.data.Peek("k", rev)) {
+				t.Fatalf("unexpected replica version %d: %v", rev, got)
+			}
 		}
 	}
 }
@@ -203,8 +238,7 @@ func TestPendingBatchFreesSpaceAcrossKeys(t *testing.T) {
 			t.Fatalf("unexpected bucket %d, want %d", id, wantID)
 		}
 		apply(t, dst, &spb.Command{Route: dst.local(first.Key), Request: &spb.Command_Replicate{Replicate: p.Pending}})
-		ack := &spb.Ack{Bucket: wantID, Region: "b", FirstSequence: first.Sequence, Sequence: last.Sequence}
-		apply(t, src, &spb.Command{Route: p.Source, Request: &spb.Command_Ack{Ack: ack}})
+		acknowledge(t, src, first.Key, first.Sequence, last.Sequence)
 		q.StartBucket = (wantID + 1) % count
 	}
 	add("1329")

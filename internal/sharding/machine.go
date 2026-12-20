@@ -51,8 +51,7 @@ type machine struct {
 	limit                        int
 	group, shard, region, master string
 	sourceGroupID                string
-	regions                      []string
-	revision                     uint64
+	target                       string
 	slots                        [count]slot
 	transfer                     *spb.Transfer
 	export                       *spb.Journal
@@ -71,8 +70,8 @@ func StoreConfig(c store.Config) *spb.StoreConfig {
 // after an election, including while a bucket transfer waits for evictions.
 func (m *machine) RaftConfig() string {
 	c := m.data.Config()
-	return fmt.Sprintf("sharding/v1 %q %q %q %q %q %d %d %d %d",
-		m.shard, m.region, m.master, m.regions, m.sourceGroupID, c.MaxBytes, c.MaxVersions, c.MaxValueBytes, m.limit)
+	return fmt.Sprintf("sharding/v3 %q %q %q %q %q %d %d %d %d",
+		m.shard, m.region, m.master, m.target, m.sourceGroupID, c.MaxBytes, c.MaxVersions, c.MaxValueBytes, m.limit)
 }
 
 // NewMachine binds the bucket protocol to the storage node's existing Store.
@@ -83,13 +82,8 @@ func NewMachine(data *store.Store, identity *spb.Group, limit int, pending *atom
 	}
 	m := &machine{
 		data: data, group: identity.GroupId, shard: identity.ShardId, region: identity.Region,
-		master: identity.MasterRegion, sourceGroupID: identity.SourceGroupId, limit: limit, pendingCount: pending,
-	}
-	m.regions = []string{m.master}
-	if identity.TargetRegion != "" {
-		m.regions = append(m.regions, identity.TargetRegion)
-	} else if m.master != m.region {
-		m.regions = append(m.regions, m.region)
+		master: identity.MasterRegion, sourceGroupID: identity.SourceGroupId, target: identity.TargetRegion,
+		limit: limit, pendingCount: pending,
 	}
 	if m.shard == initialShard {
 		for id := range count {
@@ -101,12 +95,6 @@ func NewMachine(data *store.Store, identity *spb.Group, limit int, pending *atom
 
 func (m *machine) emptyBucket() *bucket {
 	return &bucket{data: m.data, stream: &spb.Stream{}}
-}
-
-func (m *machine) pendingDelta(n int) {
-	if m.pendingCount != nil {
-		m.pendingCount.Add(int64(n))
-	}
 }
 
 func (m *machine) local(key string) *spb.Route {
@@ -201,7 +189,7 @@ func (m *machine) ApplyBucket(c *spb.Command) (*spb.Result, error) {
 		if err = m.ack(b, a); err != nil {
 			return nil, err
 		}
-		m.pendingDelta(len(b.stream.Pending) - before)
+		m.pendingCount.Add(int64(len(b.stream.Pending) - before))
 		m.record(a.Bucket, &spb.Change{Effect: &spb.Change_Ack{Ack: a}})
 		return &spb.Result{}, nil
 	}
@@ -233,7 +221,6 @@ func (m *machine) ApplyBucket(c *spb.Command) (*spb.Result, error) {
 			return nil, err
 		}
 		if len(applied) > 0 {
-			m.revision = max(m.revision, b.data.Revision())
 			m.recordEvents(id, applied...)
 		}
 		return &spb.Result{}, nil
@@ -243,21 +230,14 @@ func (m *machine) ApplyBucket(c *spb.Command) (*spb.Result, error) {
 	}
 
 	e := &spb.Event{Key: key}
-	events := []*spb.Event{e}
+	var events []*spb.Event
 	out := &spb.Result{}
 	if put := c.GetPut(); put != nil {
 		out.Put = &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_TOO_LARGE}
-		if int64(len(key)+len(put.Data)+96) > b.data.Config().MaxBytes {
-			return out, nil
-		}
-		e.Data, e.Rev = put.Data, m.revision+1
-		res, err := b.data.PutPlanned(key, put.Data, put.ExpectedRev, m.revision, func(keys []string, retained int, onImport []string) error {
-			e.Retained = uint32(retained)
-			// Evictions precede the Put, including when both belong to the same bucket.
-			if len(keys) > 1 {
-				events = append(appendEvictions(nil, keys[:len(keys)-1]), e)
-			}
-			return m.admit(appendEvictions(events, onImport))
+		res, err := b.data.PutPlanned(key, put.Data, put.ExpectedRev, func(p store.PutPlan) error {
+			e.Data, e.Rev, e.Retained = put.Data, p.Rev, uint32(p.Retained)
+			events = append(appendEvictions(nil, p.Evicted), e)
+			return m.admit(appendEvictions(events, p.OnImport))
 		})
 		if errors.Is(err, store.ErrRevisionsExhausted) {
 			return nil, status.Error(codes.ResourceExhausted, err.Error())
@@ -273,10 +253,10 @@ func (m *machine) ApplyBucket(c *spb.Command) (*spb.Result, error) {
 		case store.PutTooLarge:
 			return out, nil
 		}
-		m.revision = res.Rev
 		out.Put.Status = pb.PutStatus_PUT_STATUS_OK
 	} else {
 		e.Delete, e.Rev = true, c.GetDelete().Rev
+		events = []*spb.Event{e}
 		out.Delete = &pb.DeleteResponse{Status: pb.DeleteStatus_DELETE_STATUS_NOT_FOUND}
 		deleted, err := b.data.DeletePlanned(key, e.Rev, func(onImport []string) error {
 			return m.admit(appendEvictions(events, onImport))
@@ -305,16 +285,16 @@ func (m *machine) publish(events []*spb.Event) {
 	for _, change := range events {
 		bucket := bucketID(change.Key)
 		m.advance(m.slots[bucket].live, change)
-		if m.region == m.master && len(m.regions) > 1 {
-			m.pendingDelta(1)
-		}
 		m.recordEvents(bucket, change)
+	}
+	if m.target != "" {
+		m.pendingCount.Add(int64(len(events)))
 	}
 }
 
 func (m *machine) advance(b *bucket, e *spb.Event) {
 	b.stream.Sequence = e.Sequence
-	if m.region == m.master && len(m.regions) > 1 {
+	if m.target != "" {
 		b.stream.Pending = append(b.stream.Pending, e)
 		b.pendingBytes += pendingSize(e)
 	}

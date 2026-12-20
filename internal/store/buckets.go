@@ -7,25 +7,6 @@ import (
 
 var ErrNoSpace = errors.New("store: insufficient space for bucket")
 
-// Subset preserves relative LRU order, the revision floor and immutable payloads.
-func (s *Store) Subset(keep func(string) bool) *Store {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	b, _ := New(s.cfg)
-	b.seq = s.seq
-	for el := s.lru.Front(); el != nil; el = el.Next() {
-		e := el.Value.(*entry)
-		if !keep(e.key) {
-			continue
-		}
-		item := &entry{key: e.key, versions: e.versions[:len(e.versions):len(e.versions)]}
-		item.elem = b.lru.PushBack(item)
-		b.entries[e.key] = item
-		b.resize(item)
-	}
-	return b
-}
-
 func (s *Store) RemoveSubset(match func(string) bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

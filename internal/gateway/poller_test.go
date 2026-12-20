@@ -93,6 +93,54 @@ func TestPollerRetiresRoutesOnlyAfterLastRegionSwitches(t *testing.T) {
 	}
 }
 
+func TestMissingRoutesFollowRegionalBucketOwners(t *testing.T) {
+	cfg := cpconfigtest.ConfigWithCount(1, 2)
+	for i := range cfg.Partitions {
+		p := &cfg.Partitions[i]
+		p.GroupID = fmt.Sprint(p.Region, p.PartitionID)
+		if p.PartitionID == 1 {
+			p.Ready, p.Readable, p.Writable, p.ReadyReplicaNodeIDs = false, false, false, nil
+		}
+	}
+	top := &spb.Topology{Revision: 1, MasterRegion: "eu", Current: map[string]*spb.RegionMap{"us": {}, "eu": {}}}
+	for range partition.DefaultCount {
+		top.Target = append(top.Target, "0")
+		for region, current := range top.Current {
+			current.Buckets = append(current.Buckets, &spb.Route{ShardId: "0", GroupId: region + "0", Epoch: 1})
+		}
+	}
+	router, err := gateway.NewRouter("us")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := configClientFunc(func(context.Context, *controlplanev1.GetConfigRequest) (*controlplanev1.GetConfigResponse, error) {
+		return &controlplanev1.GetConfigResponse{Revision: 1, Config: cfg.ToProto(), Topology: proto.Clone(top).(*spb.Topology)}, nil
+	})
+	poller := gateway.NewPoller(client, router, "gw-us")
+	check := func(read, write int) {
+		t.Helper()
+		if err := poller.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		got := router.Routes()
+		if got.MissingReads() != read || got.MissingWrites() != write {
+			t.Fatalf("missing reads/writes = %d/%d, want %d/%d", got.MissingReads(), got.MissingWrites(), read, write)
+		}
+	}
+	check(0, 0) // shard 1 is prepared but offline
+	for _, region := range []string{"eu", "us"} {
+		top.Revision++
+		for i := range 2 {
+			top.Target[i] = "1"
+			top.Current[region].Buckets[i] = &spb.Route{ShardId: "1", GroupId: region + "1", Epoch: 2}
+		}
+		if region == "eu" {
+			check(0, 1)
+		}
+	}
+	check(1, 1)
+}
+
 func TestEmptyBatchAfterRemovingInitialShard(t *testing.T) {
 	router, finish := beforeLastCutover(t, "us", 0)
 	finish()

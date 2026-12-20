@@ -155,7 +155,9 @@ message Control {
 
 message Stream {
   uint64 sequence = 1;
-  map<string, uint64> acknowledged = 2;
+  reserved 2;
+  reserved "acknowledged";
+  // With one destination the acknowledged prefix ends at sequence - len(pending).
   repeated Event pending = 3;
 }
 
@@ -190,8 +192,8 @@ message Checkpoint {
   string group_id = 1;
   string region = 2;
   string master_region = 3;
-  repeated string regions = 4;
-  uint64 revision = 5;
+  reserved 4, 5;
+  reserved "regions", "revision";
   map<uint32, BucketState> buckets = 6;
   Transfer transfer = 7;
   Journal export = 8;
@@ -200,6 +202,7 @@ message Checkpoint {
   bool ready = 11;
   int64 outbox_limit = 12;
   string source_group_id = 13;
+  string target_region = 14;
 }
 
 // Contiguous effects from one bucket, applied atomically against the Store budget.
