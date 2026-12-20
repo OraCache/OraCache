@@ -64,8 +64,8 @@ func TestDiscoverRoutingBeforeFirstHeartbeat(t *testing.T) {
 				t.Fatal(err)
 			}
 			go server.Serve(lis)
-			got, err := bucketRouting(t.Context(), lis.Addr().String(), cfg.Nodes[0].ID)
-			if err != nil || got != tc.buckets {
+			got, err := initialShards(t.Context(), lis.Addr().String(), cfg.Nodes[0].ID)
+			if err != nil || (got > 0) != tc.buckets {
 				t.Fatalf("bucket routing = %v, want %v, err=%v", got, tc.buckets, err)
 			}
 		})

@@ -52,22 +52,6 @@ func TestHTTPMembershipReplacesLostStore(t *testing.T) {
 		t.Cleanup(func() { _ = conn.Close() })
 		clients = append(clients, pb.NewCacheGatewayClient(conn))
 	}
-	start := func(cfg node.Config) {
-		t.Helper()
-		n, err := node.New(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		nodes = append(nodes, n)
-		done := make(chan error, 1)
-		go func() { done <- n.Run(ctx) }()
-		t.Cleanup(func() {
-			n.Close()
-			if err := <-done; err != nil {
-				t.Error(err)
-			}
-		})
-	}
 	wait := func(why string, check func() bool) {
 		t.Helper()
 		tick := time.NewTicker(10 * time.Millisecond)
@@ -82,7 +66,7 @@ func TestHTTPMembershipReplacesLostStore(t *testing.T) {
 	}
 	for i := 0; i < 3; i++ {
 		configs[i].Peers = peers[:3]
-		start(configs[i])
+		nodes = append(nodes, startMembershipNode(t, ctx, configs[i]))
 	}
 	leader := -1
 	wait("leader", func() bool {
@@ -104,7 +88,7 @@ func TestHTTPMembershipReplacesLostStore(t *testing.T) {
 	nodes[lost].Close()
 	configs[3].Join = true
 	configs[3].Peers = []node.Peer{peers[leader], peers[3]}
-	start(configs[3])
+	nodes = append(nodes, startMembershipNode(t, ctx, configs[3]))
 	wait("join process running", func() bool { return nodes[3].Status().Running })
 	if _, err := clients[3].Get(ctx, &pb.GetRequest{Key: "key"}); status.Code(err) != codes.Unavailable {
 		t.Fatalf("empty node served: %v", err)
@@ -190,6 +174,23 @@ func TestHTTPMembershipReplacesLostStore(t *testing.T) {
 	}
 }
 
+func startMembershipNode(t *testing.T, ctx context.Context, cfg node.Config) *node.Node {
+	t.Helper()
+	n, err := node.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- n.Run(ctx) }()
+	t.Cleanup(func() {
+		n.Close()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+	return n
+}
+
 func TestHTTPRaftConfigurationChecks(t *testing.T) {
 	checkHTTPRaftConfiguration(t, func(configs []node.Config) {
 		// Explicit defaults and omitted settings are equivalent.
@@ -234,19 +235,7 @@ func checkHTTPRaftConfiguration(t *testing.T, configure func([]node.Config)) {
 		if cfg.Join {
 			cfg.Peers = append(peers[:3:3], peers[i])
 		}
-		n, err := node.New(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		nodes = append(nodes, n)
-		done := make(chan error, 1)
-		go func() { done <- n.Run(ctx) }()
-		t.Cleanup(func() {
-			n.Close()
-			if err := <-done; err != nil {
-				t.Error(err)
-			}
-		})
+		nodes = append(nodes, startMembershipNode(t, ctx, cfg))
 	}
 	var leader *node.Node
 	eventually(t, "compatible quorum and joining processes", func() bool {

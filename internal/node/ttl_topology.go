@@ -2,9 +2,11 @@ package node
 
 import (
 	"slices"
+	"strconv"
 
 	spb "github.com/OraCache/oracache/gen/shardraft/v1"
 	"github.com/OraCache/oracache/internal/cpconfig"
+	"github.com/OraCache/oracache/internal/partition"
 	"github.com/OraCache/oracache/internal/ttl"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -26,18 +28,19 @@ func (n *Node) readBatchingActive() bool {
 	return st.Running && st.Ready && st.Role == "StateLeader"
 }
 
-func (n *Node) resolveReadReportTarget() (ttl.Target, bool) {
-	var target ttl.Target
-	seen := make(map[string]bool)
-
-	addAddress := func(address string) {
-		if address == "" || seen[address] {
-			return
+func (n *Node) readOwner(key string) uint32 {
+	if n.agent != nil {
+		top := n.agent.Topology()
+		if routes := top.GetCurrent()[n.cfg.Replication.SourceRegion].GetBuckets(); len(routes) == int(partition.DefaultCount) {
+			id, _ := strconv.ParseUint(routes[partition.Of(key, partition.DefaultCount)].ShardId, 10, 32)
+			return uint32(id)
 		}
-		seen[address] = true
-		target.Addresses = append(target.Addresses, address)
 	}
+	return n.cfg.ShardID
+}
 
+func (n *Node) resolveReadReportTarget(shard uint32) (ttl.Target, bool) {
+	var target ttl.Target
 	if n.cfg.Replication.SourceRegion == "" {
 		if n.agent != nil {
 			cfg := n.agent.Config()
@@ -57,9 +60,17 @@ func (n *Node) resolveReadReportTarget() (ttl.Target, bool) {
 		target.Region = n.cfg.Region
 		target.GroupID = n.cfg.GroupID
 
+		seen := make(map[string]bool)
+		addAddress := func(address string) {
+			if address != "" && !seen[address] {
+				seen[address] = true
+				target.Addresses = append(target.Addresses, address)
+			}
+		}
 		for _, member := range membership.Members {
 			if member.ID == membership.LeaderID && member.Voter {
 				addAddress(member.Address)
+				break
 			}
 		}
 		for _, member := range membership.Members {
@@ -85,28 +96,17 @@ func (n *Node) resolveReadReportTarget() (ttl.Target, bool) {
 		return ttl.Target{}, false
 	}
 
-	assignment, ok := cfg.Assignment(target.Region, n.cfg.ShardID)
+	assignment, ok := cfg.Assignment(target.Region, shard)
 	if !ok {
 		return ttl.Target{}, false
 	}
 
-	if assignment.GroupID != "" && assignment.GroupID != target.GroupID {
+	if n.cfg.BucketRouting {
+		target.GroupID = assignment.GroupID
+	} else if assignment.GroupID != "" && assignment.GroupID != target.GroupID {
 		return ttl.Target{}, false
 	}
-
-	addNode := func(nodeID string) {
-		peer, ok := cfg.NodeByID(nodeID)
-		if !ok || peer.Region != target.Region || peer.State == cpconfig.NodeStateDead || peer.State == cpconfig.NodeStateDraining {
-			return
-		}
-		addAddress(peer.Address)
-	}
-
-	addNode(assignment.LeaderNodeID)
-	for _, nodeID := range assignment.ReplicaNodeIDs {
-		addNode(nodeID)
-	}
-
+	target.Addresses = n.groupAddresses(cfg, assignment, n.cfg.BucketRouting)
 	return target, len(target.Addresses) > 0
 }
 
@@ -147,6 +147,14 @@ func (n *Node) validateReadReportSource(r *spb.ReportReadsRequest) error {
 		return status.Error(codes.FailedPrecondition, "source group mismatch")
 	}
 
+	if n.cfg.BucketRouting {
+		if voters := n.agent.ReplicationTargets(r.SourceGroupId); voters != nil {
+			if slices.Contains(voters.VoterNodeIds, r.SourceNodeId) {
+				return nil
+			}
+			return status.Error(codes.FailedPrecondition, "source is not a voting member")
+		}
+	}
 	if membership, ok := cfg.Membership(r.SourceRegion, r.ShardId); ok {
 		if membership.GroupID != r.SourceGroupId {
 			return status.Error(codes.FailedPrecondition, "source membership group mismatch")

@@ -10,6 +10,8 @@ import (
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	spb "github.com/OraCache/oracache/gen/sharding/v1"
+	rpb "github.com/OraCache/oracache/gen/shardraft/v1"
+	"github.com/OraCache/oracache/internal/mutation"
 	"github.com/OraCache/oracache/internal/store"
 	"github.com/OraCache/oracache/shardraft"
 	"google.golang.org/grpc/codes"
@@ -17,17 +19,22 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func testStore() *store.Store {
-	data, err := store.New(store.Config{})
-	if err != nil {
-		panic(err)
-	}
-	return data
+func testMachines(t *testing.T) (*machine, *machine, *spb.Transfer) {
+	t.Helper()
+	return transferPair(t, store.Config{}, 0)
 }
 
-func testMachines() (*machine, *machine, *spb.Transfer) {
-	src := NewMachine(testStore(), &spb.Group{GroupId: "a1", ShardId: "1", Region: "a", MasterRegion: "a", TargetRegion: "b"}, 0, nil)
-	dst := NewMachine(testStore(), &spb.Group{GroupId: "a2", ShardId: "2", Region: "a", MasterRegion: "a", TargetRegion: "b"}, 0, nil)
+func transferPair(t *testing.T, cfg store.Config, limit int) (*machine, *machine, *spb.Transfer) {
+	t.Helper()
+	group := func(shard string) *machine {
+		t.Helper()
+		data, err := store.New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return NewMachine(data, &spb.Group{GroupId: "a" + shard, ShardId: shard, Region: "a", MasterRegion: "a", TargetRegion: "b"}, limit, nil)
+	}
+	src, dst := group("1"), group("2")
 	src.slots[0] = slot{epoch: 1, live: src.emptyBucket()}
 	return src, dst, &spb.Transfer{Id: 1, Bucket: 0, From: &spb.Route{GroupId: "a1", ShardId: "1", Epoch: 1}, To: &spb.Route{GroupId: "a2", ShardId: "2", Epoch: 2}}
 }
@@ -43,7 +50,7 @@ func apply(t *testing.T, m *machine, req *spb.Command) *spb.Result {
 
 func step(t *testing.T, m *machine, tr *spb.Transfer, phase spb.Control_Step, j *spb.Journal) *spb.Result {
 	t.Helper()
-	return apply(t, m, &spb.Command{Request: &spb.Command_Control{Control: &spb.Control{Step: phase, Transfer: tr, Journal: j}}})
+	return apply(t, m, controlCommand(tr, phase, j, 0))
 }
 
 func write(route *spb.Route, data []byte) *spb.Command {
@@ -60,14 +67,15 @@ func roundTrip(t *testing.T, m *machine) *machine {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := &machine{
-		data: data, group: m.group, shard: m.shard, region: m.region, master: m.master,
-		target: m.target, sourceGroupID: m.sourceGroupID, limit: m.limit, pendingCount: new(atomic.Int64),
-	}
+	n := &machine{machineConfig: m.machineConfig}
+	n.data, n.pendingCount = data, new(atomic.Int64)
 	if err = n.Restore(p); err != nil {
 		t.Fatal(err)
 	}
 	// Byte counters are local and must agree with the restored protobuf state.
+	if m.receiptBytes != n.receiptBytes {
+		t.Fatal("incorrect receipt size")
+	}
 	if m.changeBytes != n.changeBytes || n.changeBytes != proto.Size(&spb.Journal{Changes: n.export.GetChanges()}) {
 		t.Fatal("incorrect export journal size")
 	}
@@ -131,6 +139,120 @@ func TestMemoryNetworkRejectsIncompatibleVoters(t *testing.T) {
 	}
 }
 
+func TestTransferKeepsTouchesAndProtectedReplies(t *testing.T) {
+	src, dst, tr := testMachines(t)
+	src.receiptLimit = 2 * mutation.RecordCost(13)
+	dst.receiptLimit = src.receiptLimit
+	dst.slots[1] = slot{epoch: 1, live: dst.emptyBucket()}
+	dst.ExpireIdempotencyRecords(600) // destination logical clock is far ahead
+	seed := write(tr.From, []byte("seed"))
+	seed.ExpiresAtUnixMs = 100
+	seed.GetPut().IdempotencyKey = new("seed")
+	first, err := src.ApplyIdempotent(seed, 0, src.receiptLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev := first.(*spb.Result).Put.Rev
+	step(t, dst, tr, spb.Control_IMPORT, step(t, src, tr, spb.Control_BEGIN, nil).Journal)
+	key := seed.GetPut().Key
+	touch := &rpb.TouchBatchRequest{ExpiresAtUnixMs: 300, Touches: []*rpb.KeyTouch{{Key: key, ObservedRev: rev}}}
+	if _, err := src.TouchBatch(touch); err != nil {
+		t.Fatal(err)
+	}
+	cond := &pb.PutRequest{Key: key, ExpectedRev: new(uint64(0)), IdempotencyKey: new("conflict")}
+	rejected, err := src.ApplyIdempotent(cond, 0, src.receiptLimit)
+	if err != nil || rejected.(*pb.PutResponse).Status != pb.PutStatus_PUT_STATUS_CONFLICT {
+		t.Fatal(rejected, err)
+	}
+	src = roundTrip(t, src)
+	tail := step(t, src, tr, spb.Control_SEAL, nil).Journal
+	touch.ExpiresAtUnixMs = 500
+	if _, err := src.TouchBatch(touch); err != nil {
+		t.Fatal(err)
+	}
+	step(t, dst, tr, spb.Control_IMPORT, tail)
+	dst = roundTrip(t, dst)
+	if _, err := dst.TouchBatch(touch); !errors.Is(err, switching) {
+		t.Fatalf("reserved import accepted touch: %v", err)
+	}
+	unrelated := &pb.PutRequest{Key: keyIn(1), IdempotencyKey: new("other")}
+	if _, err := dst.ApplyIdempotent(unrelated, 600, dst.receiptLimit); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("new write consumed reserved registry capacity: %v", err)
+	}
+	step(t, dst, tr, spb.Control_ACTIVATE, nil)
+	step(t, src, tr, spb.Control_CLEANUP, nil)
+	if src.HasIdempotencyRecords() {
+		t.Fatal("cleanup retained source receipts")
+	}
+	dst = roundTrip(t, dst)
+	expire := func(cutoff int64, want int) {
+		t.Helper()
+		out, err := dst.Expire(&rpb.ExpireRequest{CutoffUnixMs: cutoff, Limit: 10})
+		if err != nil || len(out.GetExpiredKeys()) != want {
+			t.Fatalf("expiry at %d: %v %v", cutoff, out, err)
+		}
+	}
+	expire(299, 0)
+	expire(300, 1)
+	if pending := dst.slots[0].live.stream.Pending; len(pending) != 2 || !pending[1].Delete || pending[1].Sequence != 2 {
+		t.Fatal("missing replicated TTL delete", pending)
+	}
+	dst.ExpireIdempotencyRecords(600 + mutation.RetentionSeconds)
+	seed.Route = tr.To
+	seed.ExpiresAtUnixMs = 900
+	if replay, err := dst.ApplyIdempotent(seed, 900, dst.receiptLimit); err != nil || !proto.Equal(replay, first) {
+		t.Fatal("snapshot replay", replay, err)
+	}
+	if replay, err := dst.ApplyIdempotent(cond, 900, dst.receiptLimit); err != nil || !proto.Equal(replay, rejected) {
+		t.Fatal("tail replay", replay, err)
+	}
+	if dst.data.Stats().Keys != 0 {
+		t.Fatal("retry resurrected expired data")
+	}
+	dst.ExpireIdempotencyRecords(601 + mutation.RetentionSeconds)
+	if dst.HasIdempotencyRecords() {
+		t.Fatal("receipts did not expire")
+	}
+}
+
+func TestProtectedBatchRollsBackOnOutboxPressure(t *testing.T) {
+	m, _ := streamPair(t, store.Config{MaxBytes: 420, MaxVersions: 2, MaxValueBytes: 256}, 2)
+	m.receiptLimit = 4096
+	for _, key := range []string{"a", "b", "c"} {
+		putEvent(t, m, key, []byte("old"))
+		acknowledge(t, m, key, 1, 1)
+	}
+	req := &rpb.BatchPutWithExpirationRequest{ExpiresAtUnixMs: 100, Request: &pb.BatchPutRequest{
+		IdempotencyKey: new("protected-batch"),
+		Items:          []*pb.PutRequest{{Key: "b", Data: []byte("new")}, {Key: "b", Data: make([]byte, 200)}, {Key: "a"}},
+	}}
+	before, err := m.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.ApplyIdempotent(req, 0, m.receiptLimit); status.Code(err) != codes.ResourceExhausted {
+		t.Fatal(err)
+	}
+	after, err := m.Checkpoint()
+	if err != nil || !bytes.Equal(before, after) || m.pendingCount.Load() != 0 {
+		t.Fatal("partial effects on refusal", err)
+	}
+	m.limit = 10
+	result, err := m.ApplyIdempotent(req, 0, m.receiptLimit)
+	if err != nil || result.(*pb.BatchPutResponse).Items[0].Rev != 4 {
+		t.Fatal(result, err)
+	}
+	m = roundTrip(t, m)
+	replay, err := m.ApplyIdempotent(req, 0, m.receiptLimit)
+	if err != nil || !proto.Equal(replay, result) {
+		t.Fatal(replay, err)
+	}
+	req.Request.Items[0].Data = nil
+	if _, err := m.ApplyIdempotent(req, 0, m.receiptLimit); status.Code(err) != codes.AlreadyExists {
+		t.Fatal(err)
+	}
+}
+
 func TestCheckpointRequiresSameReplicationConfig(t *testing.T) {
 	src, dst := streamPair(t, store.Config{}, 2)
 	for _, original := range []*machine{src, dst} {
@@ -163,7 +285,7 @@ func TestCheckpointRequiresSameReplicationConfig(t *testing.T) {
 }
 
 func TestExportCheckpointKeepsOnlyJournal(t *testing.T) {
-	src, dst, tr := testMachines()
+	src, dst, tr := testMachines(t)
 	apply(t, src, write(tr.From, bytes.Repeat([]byte("x"), 10<<10)))
 	before, err := src.Checkpoint()
 	if err != nil {
@@ -213,7 +335,7 @@ func checkFrozen(t *testing.T, m *machine) func() {
 }
 
 func TestTransferCheckpointAndOutbox(t *testing.T) {
-	src, dst, tr := testMachines()
+	src, dst, tr := testMachines(t)
 	key := keyIn(0)
 	first := apply(t, src, write(tr.From, []byte("one"))).Put.Rev
 	snap := step(t, src, tr, spb.Control_BEGIN, nil).Journal
@@ -286,7 +408,7 @@ func TestTransferCheckpointAndOutbox(t *testing.T) {
 }
 
 func TestAbortFencesDelayedProposals(t *testing.T) {
-	src, dst, tr := testMachines()
+	src, dst, tr := testMachines(t)
 	img := step(t, src, tr, spb.Control_BEGIN, nil)
 	step(t, dst, tr, spb.Control_IMPORT, img.Journal)
 	final := step(t, src, tr, spb.Control_SEAL, nil)
@@ -305,7 +427,7 @@ func TestAbortFencesDelayedProposals(t *testing.T) {
 }
 
 func TestSealChecksOwnershipFieldsOnly(t *testing.T) {
-	src, dst, tr := testMachines()
+	src, dst, tr := testMachines(t)
 	apply(t, src, write(tr.From, []byte("before")))
 	step(t, dst, tr, spb.Control_IMPORT, step(t, src, tr, spb.Control_BEGIN, nil).Journal)
 	step(t, src, tr, spb.Control_SEAL, nil)
@@ -344,7 +466,7 @@ func TestSealChecksOwnershipFieldsOnly(t *testing.T) {
 }
 
 func TestSealAccountsForImportEnvelope(t *testing.T) {
-	src, dst, tr := testMachines()
+	src, dst, tr := testMachines(t)
 	step(t, dst, tr, spb.Control_IMPORT, step(t, src, tr, spb.Control_BEGIN, nil).Journal)
 	// All four events have the same encoded overhead. Choose the last payload
 	// so the journal fits but its full Raft proposal is one byte too large.
@@ -396,7 +518,7 @@ func TestSealAccountsForImportEnvelope(t *testing.T) {
 }
 
 func TestBucketOutboxByteLimit(t *testing.T) {
-	src, _, tr := testMachines()
+	src, _, tr := testMachines(t)
 	for range 51 {
 		apply(t, src, write(tr.From, make([]byte, 10<<10)))
 	}
@@ -417,7 +539,7 @@ func TestBucketOutboxByteLimit(t *testing.T) {
 }
 
 func TestExportBudgetPreservesWrites(t *testing.T) {
-	src, _, tr := testMachines()
+	src, _, tr := testMachines(t)
 	src.target = ""
 	step(t, src, tr, spb.Control_BEGIN, nil)
 	for i := 1; i <= 60; i++ {
@@ -437,7 +559,7 @@ func TestExportBudgetPreservesWrites(t *testing.T) {
 }
 
 func TestDeletedRevisionSurvivesTransfer(t *testing.T) {
-	src, dst, tr := testMachines()
+	src, dst, tr := testMachines(t)
 	first := apply(t, src, write(tr.From, []byte("data"))).Put.Rev
 	apply(t, src, &spb.Command{Route: tr.From, Request: &spb.Command_Delete{Delete: &pb.DeleteRequest{Key: keyIn(0)}}})
 	step(t, dst, tr, spb.Control_IMPORT, step(t, src, tr, spb.Control_BEGIN, nil).Journal)
@@ -457,7 +579,7 @@ func TestDeletedRevisionSurvivesTransfer(t *testing.T) {
 }
 
 func TestStagingCheckpointAfterJournalGrowth(t *testing.T) {
-	src, dst, tr := testMachines()
+	src, dst, tr := testMachines(t)
 	// Fill the bucket with ordinary 10 KiB values. Its base64-encoded Store
 	// fits in the initial RPC, but the final writes push it over the limit.
 	data := make([]byte, store.DefaultMaxValueBytes)
@@ -561,8 +683,8 @@ func TestFailedRestorePreservesReservedStore(t *testing.T) {
 }
 
 func TestReceiverMovesWithInFlightEvents(t *testing.T) {
-	writer, _, master := testMachines()
-	old, next, tr := testMachines()
+	writer, _, master := testMachines(t)
+	old, next, tr := testMachines(t)
 	old.region, old.group, tr.From.GroupId, old.target = "b", "b1", "b1", ""
 	next.region, next.group, tr.To.GroupId, next.target = "b", "b2", "b2", ""
 	values := []string{"before", "copying", "after"}
@@ -604,16 +726,8 @@ func TestReceiverMovesWithInFlightEvents(t *testing.T) {
 // A write to another bucket can evict an exported key from the shared LRU.
 // The deletion must reach both the temporary copy and the remote outbox.
 func TestEvictionInAnotherBucketDuringCopy(t *testing.T) {
-	src, dst, tr := testMachines()
-	data, err := store.New(store.Config{MaxVersions: 1, MaxBytes: 256, MaxValueBytes: 128})
-	if err != nil {
-		t.Fatal(err)
-	}
-	src.data = data
-	dst.data, _ = store.New(data.Config())
-	for _, id := range []uint32{0, 90} {
-		src.slots[id] = slot{live: src.emptyBucket(), epoch: 1}
-	}
+	src, dst, tr := transferPair(t, store.Config{MaxVersions: 1, MaxBytes: 256, MaxValueBytes: 128}, 0)
+	src.slots[90] = slot{live: src.emptyBucket(), epoch: 1}
 	apply(t, src, write(tr.From, make([]byte, 100)))
 	step(t, dst, tr, spb.Control_IMPORT, step(t, src, tr, spb.Control_BEGIN, nil).Journal)
 	other := write(tr.From, make([]byte, 100))
@@ -630,22 +744,10 @@ func TestEvictionInAnotherBucketDuringCopy(t *testing.T) {
 }
 
 func TestImportReservesEvictionUntilActivation(t *testing.T) {
-	src, dst, tr := testMachines()
-	cfg := store.Config{MaxVersions: 1, MaxBytes: 256, MaxValueBytes: 128}
-	for _, m := range []*machine{src, dst} {
-		var err error
-		m.data, err = store.New(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	src.slots[0] = slot{live: src.emptyBucket(), epoch: 1}
+	src, dst, tr := transferPair(t, store.Config{MaxVersions: 1, MaxBytes: 256, MaxValueBytes: 128}, 2)
 	dst.slots[90] = slot{live: dst.emptyBucket(), epoch: 1}
-	dst.limit = 2
 	key := keyIn(90)
-	resident := write(dst.local(key), make([]byte, 100))
-	resident.GetPut().Key = key
-	apply(t, dst, resident)
+	putEvent(t, dst, key, make([]byte, 100))
 	apply(t, src, write(tr.From, make([]byte, 100)))
 	step(t, dst, tr, spb.Control_IMPORT, step(t, src, tr, spb.Control_BEGIN, nil).Journal)
 	sealed := step(t, src, tr, spb.Control_SEAL, nil).Journal
@@ -678,14 +780,7 @@ func TestImportReservesEvictionUntilActivation(t *testing.T) {
 // the incoming 8 KiB bucket would evict the resident key in bucket 90.
 func stagedImport(t *testing.T, limit int, versions ...int) (*machine, *spb.Transfer) {
 	t.Helper()
-	src, dst, tr := testMachines()
-	for _, m := range []*machine{src, dst} {
-		data, err := store.New(store.Config{MaxBytes: 12 << 10})
-		if err != nil {
-			t.Fatal(err)
-		}
-		m.data, m.limit = data, limit
-	}
+	src, dst, tr := transferPair(t, store.Config{MaxBytes: 12 << 10}, limit)
 	seed := func(m *machine, id uint32, sizes ...int) {
 		t.Helper()
 		m.slots[id] = slot{live: m.emptyBucket(), epoch: 1}

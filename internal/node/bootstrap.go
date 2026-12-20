@@ -55,7 +55,7 @@ func (n *Node) restoreBootstrap() error {
 	}
 	wireLimit -= warmup.SnapshotEnvelopeReserve
 	if cfg.BootstrapManifest == "" {
-		if cfg.ShardID != 0 {
+		if cfg.ShardID != 0 || cfg.InitialShards > 1 {
 			return fmt.Errorf("a standalone snapshot supports only a single-partition deployment")
 		}
 		data, err := warmup.ReadSnapshot(cfg.BootstrapSnapshot, cfg.BootstrapSnapshotSHA256, wireLimit)
@@ -74,6 +74,9 @@ func (n *Node) restoreBootstrap() error {
 	manifest, err := warmup.ReadManifest(cfg.BootstrapManifest)
 	if err != nil {
 		return fmt.Errorf("read bootstrap manifest: %w", err)
+	}
+	if cfg.BucketRouting && manifest.PartitionCount != cfg.InitialShards {
+		return fmt.Errorf("manifest has %d partitions, bucket topology starts with %d shards", manifest.PartitionCount, cfg.InitialShards)
 	}
 	if cfg.BootstrapGeneration != manifest.Generation || cfg.ShardID >= manifest.PartitionCount ||
 		cfg.GroupID != warmup.GroupID(manifest.Generation, cfg.Region, cfg.ShardID) {

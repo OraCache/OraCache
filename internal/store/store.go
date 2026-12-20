@@ -101,6 +101,11 @@ type entry struct {
 
 func (e *entry) latest() uint64 { return e.versions[len(e.versions)-1].Rev }
 
+// SingleVersionBytes is the minimum memory budget needed to store a write.
+func SingleVersionBytes(key string, data []byte) int64 {
+	return keyOverhead + int64(len(key)) + versionOverhead + int64(len(data))
+}
+
 func (e *entry) computeSize() int64 {
 	size := int64(keyOverhead + len(e.key))
 	for _, v := range e.versions {
@@ -179,64 +184,47 @@ func (s *Store) CanAllocateRevisions(count int) bool {
 }
 
 // Put stores data without expiration metadata.
-// The master StateMachine will use PutWithExpiration instead.
 func (s *Store) Put(key string, data []byte, expectedRev *uint64) (PutResult, error) {
-	return s.put(key, data, expectedRev, 0, nil)
-}
-
-// PutWithAdmission plans the write and its evictions before changing any state.
-// After validation, admit receives evicted keys in LRU order, the written
-// key's trimmed revisions, and the assigned revision. An error leaves values,
-// revisions and LRU order unchanged. The callback runs under the store lock
-// and must not call back into Store.
-func (s *Store) PutWithAdmission(key string, data []byte, expectedRev *uint64, admit func(evicted []string, trimmed []uint64, rev uint64) error) (PutResult, error) {
-	return s.put(key, data, expectedRev, 0, admission(admit))
+	return s.PutPlanned(key, data, expectedRev, 0, nil)
 }
 
 // PutWithExpiration uses a replicated absolute deadline shared by all versions.
 func (s *Store) PutWithExpiration(key string, data []byte, expectedRev *uint64, expiresAt int64) (PutResult, error) {
-	return s.PutWithExpirationAndAdmission(key, data, expectedRev, expiresAt, nil)
-}
-
-// PutWithExpirationAndAdmission combines TTL with atomic admission of evictions and the write.
-func (s *Store) PutWithExpirationAndAdmission(key string, data []byte, expectedRev *uint64, expiresAt int64, admit func(evicted []string, trimmed []uint64, rev uint64) error) (PutResult, error) {
 	if expiresAt <= 0 {
 		return PutResult{}, fmt.Errorf("store: expiration deadline must be positive")
 	}
-	return s.put(key, data, expectedRev, expiresAt, admission(admit))
+	return s.PutPlanned(key, data, expectedRev, expiresAt, nil)
 }
 
 // PutPlan describes a write before it commits. Evicted keys are in LRU order.
 // OnImport lists additional evictions if the staged bucket is activated later.
+// PutBatchPlanned reports them once for the final LRU, separately from each plan.
 type PutPlan struct {
-	Rev      uint64
-	Trimmed  []uint64
-	Retained int
-	Evicted  []string
-	OnImport []string
+	Rev       uint64
+	ExpiresAt int64
+	Trimmed   []uint64
+	Retained  int
+	Evicted   []string
+	OnImport  []string
 }
 
-// PutPlanned calls admit under the lock. The callback must treat the plan as
-// read-only. A refusal leaves values, revision and LRU unchanged.
-func (s *Store) PutPlanned(key string, data []byte, expectedRev *uint64, admit func(PutPlan) error) (PutResult, error) {
-	return s.put(key, data, expectedRev, 0, admit)
-}
-
-func admission(admit func([]string, []uint64, uint64) error) func(PutPlan) error {
-	if admit == nil {
-		return nil
+// PutPlanned calls admit under the store lock before changing values, revision
+// or LRU. The callback must treat the plan as read-only and not reenter Store.
+// A zero deadline requests no extension. The plan reports the effective deadline.
+func (s *Store) PutPlanned(key string, data []byte, expectedRev *uint64, deadline int64, admit func(PutPlan) error) (PutResult, error) {
+	if deadline < 0 {
+		return PutResult{}, fmt.Errorf("store: invalid expiration deadline")
 	}
-	return func(p PutPlan) error { return admit(p.Evicted, p.Trimmed, p.Rev) }
-}
-
-func (s *Store) put(key string, data []byte, expectedRev *uint64, expiresAt int64, admit func(PutPlan) error) (PutResult, error) {
-	// Even a single version must fit. A long key must not bypass MaxBytes.
-	if len(data) > s.cfg.MaxValueBytes || int64(keyOverhead+len(key)+versionOverhead+len(data)) > s.cfg.MaxBytes {
-		return PutResult{Status: PutTooLarge}, nil
-	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.putLocked(key, data, expectedRev, deadline, admit, nil)
+}
+
+func (s *Store) putLocked(key string, data []byte, expectedRev *uint64, expiresAt int64, admit func(PutPlan) error, saveForBatch func(*entry)) (PutResult, error) {
+	// Even a single version must fit. A long key must not bypass MaxBytes.
+	if len(data) > s.cfg.MaxValueBytes || SingleVersionBytes(key, data) > s.cfg.MaxBytes {
+		return PutResult{Status: PutTooLarge}, nil
+	}
 
 	e := s.entries[key]
 	var latest uint64
@@ -286,8 +274,10 @@ func (s *Store) put(key string, data []byte, expectedRev *uint64, expiresAt int6
 	}
 	if admit != nil {
 		plan := PutPlan{
-			Rev: rev, Retained: len(retained) + 1, Evicted: victims,
-			OnImport: s.importVictims(used+next.size, oldest, lruChange{old: e, newest: key}),
+			Rev: rev, ExpiresAt: next.expiresAt, Retained: len(retained) + 1, Evicted: victims,
+		}
+		if saveForBatch == nil {
+			plan.OnImport = s.importVictims(used+next.size, oldest, lruChange{old: e, newest: key})
 		}
 		if e != nil {
 			for _, dropped := range e.versions[:len(e.versions)-len(retained)] {
@@ -300,9 +290,15 @@ func (s *Store) put(key string, data []byte, expectedRev *uint64, expiresAt int6
 	}
 
 	for _, victim := range victims {
+		if saveForBatch != nil {
+			saveForBatch(s.entries[victim])
+		}
 		s.remove(s.entries[victim])
 	}
 	if e != nil {
+		if saveForBatch != nil {
+			saveForBatch(e)
+		}
 		s.remove(e)
 	}
 	next.versions = make([]Version, len(retained)+1)

@@ -25,6 +25,7 @@ type ReceiverOptions struct {
 	ShardID uint32
 
 	Buffer         *Buffer
+	BucketRouting  bool
 	CanAccept      func() bool
 	ValidateSource func(*spb.ReportReadsRequest) error
 }
@@ -67,7 +68,7 @@ func (s *Receiver) ReportReads(ctx context.Context, r *spb.ReportReadsRequest) (
 
 	if r.TargetRegion != s.opts.Region ||
 		r.TargetGroupId != s.opts.GroupID ||
-		r.ShardId != s.opts.ShardID {
+		r.ShardId != s.opts.ShardID && (!s.opts.BucketRouting || r.SourceRegion == s.opts.Region) {
 		return nil, status.Error(
 			codes.FailedPrecondition,
 			"read report targets another region, group or shard",

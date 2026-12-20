@@ -26,19 +26,15 @@ func (m *machine) pending(q *spb.Pending) (*spb.Result, error) {
 	}
 	for i := range count {
 		id := (q.StartBucket + i) % count
-		s := &m.slots[id]
-		if s.live == nil || (m.export.GetSealed() && m.transfer.Bucket == id) {
-			continue
-		}
-		stream := s.live.stream
-		if len(stream.Pending) == 0 {
+		b, err := m.liveBucket(id)
+		if err != nil || len(b.stream.Pending) == 0 {
 			continue
 		}
 		// A later eviction may pay for an earlier Put in this stream. Send
 		// the entire unacknowledged suffix, bounded by the bucket outbox.
-		batch := &spb.EventBatch{Events: stream.Pending}
+		batch := &spb.EventBatch{Events: b.stream.Pending}
 		return &spb.Result{
-			Source:  &spb.Route{ShardId: m.shard, GroupId: m.group, Epoch: s.epoch},
+			Source:  &spb.Route{ShardId: m.shard, GroupId: m.group, Epoch: m.slots[id].epoch},
 			Pending: proto.Clone(batch).(*spb.EventBatch),
 		}, nil
 	}
@@ -70,67 +66,78 @@ func (m *machine) ack(b *bucket, a *spb.Ack) error {
 	return nil
 }
 
+func (m *machine) outboxSpace() int {
+	if m.target == "" || m.limit <= 0 {
+		return math.MaxInt
+	}
+	free := m.limit - int(m.pendingCount.Load())
+	if m.ready {
+		free -= len(m.staging.stream.Pending)
+	}
+	return free
+}
+
+type streamProjection struct {
+	sequence uint64
+	bytes    int
+}
+
+// Project one more event without advancing the live stream. A caller can
+// discard this projection if the event cannot be admitted.
+func (m *machine) projectEvent(id uint32, p streamProjection, e *spb.Event) (streamProjection, error) {
+	b, err := m.liveBucket(id)
+	if err != nil {
+		return p, err
+	}
+	if p.sequence == 0 {
+		p.sequence = b.stream.Sequence
+	}
+	p.sequence++
+	e.Sequence = p.sequence
+	e.StreamId = m.streamID(id)
+	if e.Sequence == 0 {
+		return p, status.Error(codes.ResourceExhausted, "bucket sequence exhausted")
+	}
+	if m.target == "" {
+		return p, nil
+	}
+	// A later Delete must fit an empty outbox even when the sequence
+	// grows to ten bytes in both the event and the stream header.
+	if !e.Delete {
+		del := &spb.Event{StreamId: e.StreamId, Sequence: math.MaxUint64, Key: e.Key, Rev: e.Rev, Delete: true}
+		if pendingSize(del)+streamHeaderSize(b.stream, math.MaxUint64) > outboxBytes {
+			return p, status.Error(codes.ResourceExhausted, "key too large for replicated deletion")
+		}
+	}
+	p.bytes += pendingSize(e)
+	size := p.bytes + streamHeaderSize(b.stream, p.sequence)
+	if size > outboxBytes {
+		return p, status.Error(codes.ResourceExhausted, "event batch exceeds bucket outbox limit")
+	}
+	if size+b.pendingBytes > outboxBytes {
+		return p, waitForOutbox
+	}
+	return p, nil
+}
+
 // A single write may evict keys in different buckets. Reserve every affected
 // stream before mutating the shared LRU. ACKs can only free space.
 func (m *machine) admit(events []*spb.Event) error {
-	required := len(events)
-	if m.ready {
-		required += len(m.staging.stream.Pending)
+	if m.target != "" && m.limit > 0 && len(events) > m.limit {
+		return status.Error(codes.ResourceExhausted, "event batch exceeds replication outbox limit")
 	}
-	full := false
-	if m.limit > 0 && m.target != "" {
-		if len(events) > m.limit {
-			return status.Error(codes.ResourceExhausted, "event batch exceeds replication outbox limit")
-		}
-		full = m.pendingCount.Load()+int64(required) > int64(m.limit)
-	}
-	// A single import can evict many keys in the same bucket. Project just
-	// the new events without mutating counters until admission succeeds.
-	type projection struct {
-		sequence uint64
-		bytes    int
-	}
-	projected := make(map[uint32]projection)
+	full := len(events) > m.outboxSpace()
+	projected := make(map[uint32]streamProjection)
 	for _, e := range events {
 		id := bucketID(e.Key)
-		b, err := m.lookup(id, m.local(e.Key))
-		if err != nil {
+		p, err := m.projectEvent(id, projected[id], e)
+		if err == waitForOutbox {
+			// A later event may make the batch too large even after ACKs.
+			full = true
+		} else if err != nil {
 			return err
 		}
-		p, ok := projected[id]
-		if !ok {
-			p.sequence = b.stream.Sequence
-		}
-		p.sequence++
-		e.Sequence = p.sequence
-		e.StreamId = m.streamID(id)
-		if e.Sequence == 0 {
-			return status.Error(codes.ResourceExhausted, "bucket sequence exhausted")
-		}
-		if m.target != "" {
-			// A later Delete must fit an empty outbox even when the sequence
-			// grows to ten bytes in both the event and the stream header.
-			if !e.Delete {
-				del := &spb.Event{StreamId: e.StreamId, Sequence: math.MaxUint64, Key: e.Key, Rev: e.Rev, Delete: true}
-				if pendingSize(del)+streamHeaderSize(b.stream, math.MaxUint64) > outboxBytes {
-					return status.Error(codes.ResourceExhausted, "key too large for replicated deletion")
-				}
-			}
-			p.bytes += pendingSize(e)
-		}
 		projected[id] = p
-	}
-	if m.target != "" {
-		for id, p := range projected {
-			b := m.slots[id].live
-			size := p.bytes + streamHeaderSize(b.stream, p.sequence)
-			if size > outboxBytes {
-				return status.Error(codes.ResourceExhausted, "event batch exceeds bucket outbox limit")
-			}
-			if size+b.pendingBytes > outboxBytes {
-				full = true
-			}
-		}
 	}
 	if full {
 		return waitForOutbox

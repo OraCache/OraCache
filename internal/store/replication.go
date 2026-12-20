@@ -8,10 +8,11 @@ import (
 // ReplicaChange contains the result assigned by the writer, including how
 // many versions survived a Put. Delete with revision zero removes the key.
 type ReplicaChange struct {
-	Key      string
-	Version  Version
-	Retained uint32
-	Delete   bool
+	Key       string
+	Version   Version
+	Retained  uint32
+	ExpiresAt int64
+	Delete    bool
 }
 
 // apply works on a private version list. Drop trimmed payload references even
@@ -98,6 +99,7 @@ func (s *Store) ApplyReplicaBatch(changes []ReplicaChange) error {
 			s.resize(e)
 		}
 		if !c.Delete && e != nil {
+			e.expiresAt = c.ExpiresAt
 			s.lru.MoveToFront(e.elem)
 		}
 	}

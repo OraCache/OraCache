@@ -1,6 +1,8 @@
 package sharding
 
 import (
+	"maps"
+
 	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/internal/store"
 	"google.golang.org/grpc/codes"
@@ -20,6 +22,7 @@ var (
 	expired          = status.Error(codes.ResourceExhausted, "export journal exhausted")
 	behind           = status.Error(codes.FailedPrecondition, "tail above cutover budget")
 	fenced           = status.Error(codes.FailedPrecondition, "unexpected transfer or phase")
+	waitForReceipts  = status.Error(codes.ResourceExhausted, "waiting for idempotency registry capacity")
 	waitForEvictions = status.Error(codes.ResourceExhausted, "waiting for replicated evictions")
 	waitForOutbox    = status.Error(codes.ResourceExhausted, "waiting for replication outbox capacity")
 )
@@ -120,7 +123,6 @@ func (m *machine) control(c *spb.Control) (*spb.Result, error) {
 // Compare the image now and after all pending events have been acknowledged.
 // Only the latter is a permanent size constraint.
 func (m *machine) exportImage(id uint32, b *bucket) (*spb.Image, error) {
-	img := &spb.Image{Stream: b.stream}
 	available := imageBytes - protowire.SizeTag(1) - protowire.SizeVarint(imageBytes)
 	// Both limits include the nested Stream framing. The length prefix
 	// can shrink when the last pending events are acknowledged.
@@ -134,7 +136,12 @@ func (m *machine) exportImage(id uint32, b *bucket) (*spb.Image, error) {
 	if err != nil {
 		return nil, err
 	}
-	if part.Size > int64(now) {
+	img := &spb.Image{Receipts: maps.Clone(b.receipts)}
+	size := part.Size + int64(proto.Size(img))
+	if size > int64(limit) {
+		return nil, waitForReceipts
+	}
+	if size > int64(now) {
 		return nil, waitForOutbox
 	}
 	img.Store, err = part.Bytes()
@@ -152,8 +159,8 @@ func (m *machine) source(c *spb.Control, s *slot) (*spb.Result, error) {
 			return nil, fenced
 		}
 		// The image belongs only to the response. A retry can rebuild it from
-		// the live bucket until TRIM. Keep the original journal: replay and ACK
-		// skip sequences already included in the retried image.
+		// the live bucket until TRIM. Keep the original journal and tell
+		// the destination how much is already included in this image.
 		img, err := m.exportImage(c.Transfer.Bucket, s.live)
 		if err != nil {
 			return nil, err
@@ -161,7 +168,7 @@ func (m *machine) source(c *spb.Control, s *slot) (*spb.Result, error) {
 		if j == nil {
 			m.transfer, m.export = c.Transfer, &spb.Journal{}
 		}
-		return &spb.Result{Journal: &spb.Journal{Snapshot: img}}, nil
+		return &spb.Result{Journal: &spb.Journal{Snapshot: img, Position: uint64(len(m.export.Changes))}}, nil
 	}
 	if j == nil && c.Step == spb.Control_RESUME {
 		// A lost BEGIN response leaves CP unsure whether export started.
@@ -197,6 +204,7 @@ func (m *machine) source(c *spb.Control, s *slot) (*spb.Result, error) {
 		}
 		m.pendingCount.Add(-int64(len(s.live.stream.Pending)))
 		s.live.data.RemoveSubset(func(key string) bool { return bucketID(key) == c.Transfer.Bucket })
+		m.receiptBytes -= s.live.receiptBytes
 		s.live = nil
 		m.finish(c.Step)
 	default:
@@ -220,7 +228,7 @@ func (m *machine) destinationStep(c *spb.Control, s *slot) (*spb.Result, error) 
 		if j.Snapshot != nil {
 			// This is an RPC limit. Staging can grow past it during catch-up
 			// and must still round-trip through a Raft checkpoint.
-			if j.Position != 0 || j.Sealed || len(j.Changes) != 0 || proto.Size(j.Snapshot) > imageBytes {
+			if j.Sealed || len(j.Changes) != 0 || proto.Size(j.Snapshot) > imageBytes {
 				return nil, invalid
 			}
 			if m.staging == nil {
@@ -228,7 +236,7 @@ func (m *machine) destinationStep(c *spb.Control, s *slot) (*spb.Result, error) 
 				if err != nil {
 					return nil, status.Error(codes.InvalidArgument, err.Error())
 				}
-				m.transfer, m.staging = c.Transfer, b
+				m.transfer, m.staging, m.applied = c.Transfer, b, j.Position
 			}
 		} else if err := m.importTail(j); err != nil {
 			return nil, err
@@ -246,6 +254,7 @@ func (m *machine) destinationStep(c *spb.Control, s *slot) (*spb.Result, error) 
 		}
 		m.data.ActivateImport(m.staging.data)
 		m.publish(evictions)
+		m.activateReceipts(m.staging)
 		m.staging.data = m.data
 		m.pendingCount.Add(int64(len(m.staging.stream.Pending)))
 		s.live, s.epoch = m.staging, c.Transfer.To.Epoch
@@ -268,7 +277,21 @@ func (m *machine) importTail(j *spb.Journal) error {
 		if m.ready {
 			return fenced
 		}
-		if a := change.GetAck(); a != nil {
+		if record := change.GetRemember(); record != nil {
+			if !validReceipt(record.Id, record.Receipt) {
+				return invalid
+			}
+			if m.staging.receipts[record.Id] != nil || !m.staging.remember(record.Id, record.Receipt, m.receiptLimit) {
+				return invalid
+			}
+		} else if cutoff := change.GetExpireThrough(); cutoff != 0 {
+			m.staging.expireThrough(cutoff)
+		} else if touch := change.GetTouch(); touch != nil {
+			if bucketID(touch.Key) != id || touch.ObservedRev == 0 || touch.ExpiresAtUnixMs <= 0 {
+				return invalid
+			}
+			_, _ = m.staging.data.TouchWithExpiration(touch.Key, touch.ObservedRev, touch.ExpiresAtUnixMs)
+		} else if a := change.GetAck(); a != nil {
 			if a.Bucket != id {
 				return invalid
 			}
@@ -283,6 +306,9 @@ func (m *machine) importTail(j *spb.Journal) error {
 	if j.Sealed {
 		if m.applied != j.Position+uint64(len(j.Changes)) {
 			return fenced
+		}
+		if m.staging.receiptBytes > m.receiptLimit-m.receiptBytes {
+			return waitForReceipts
 		}
 		if err := m.data.ReserveImport(m.staging.data, m.region == m.master); err != nil {
 			if m.region != m.master && err == store.ErrNoSpace {

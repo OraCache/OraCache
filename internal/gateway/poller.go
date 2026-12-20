@@ -121,7 +121,7 @@ func (p *Poller) Refresh(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("oracache/gateway: invalid config: %w", err)
 	}
-	if err := p.Router.apply(cfg, resp.Topology, true); err != nil {
+	if err := p.Router.ApplyTopology(cfg, resp.Topology); err != nil {
 		return fmt.Errorf("oracache/gateway: apply live view: %w", err)
 	}
 	if resp.GetRevision() == known {

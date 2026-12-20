@@ -30,6 +30,9 @@ func (c *Config) ValidateTopology(top *spb.Topology) error {
 	if c == nil || top.Revision == 0 || top.MasterRegion != c.MasterRegion() || len(top.Current) != len(c.Regions) || len(top.Target) != int(partition.DefaultCount) {
 		return fmt.Errorf("%w: incomplete bucket topology", ErrInvalidConfig)
 	}
+	if n := max(1, top.InitialShards); n > c.PartitionCount || partition.DefaultCount%n != 0 {
+		return fmt.Errorf("%w: incompatible initial shard count %d", ErrInvalidConfig, n)
+	}
 	groups := c.GroupsByShard()
 	for _, region := range c.Regions {
 		routes := top.Current[region.ID].GetBuckets()

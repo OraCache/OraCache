@@ -34,7 +34,7 @@ const shardingSnapshotEntries = 64
 
 // Real CP, two public Gateways and four three-voter groups, each replica
 // with its own gRPC and HTTP Raft listeners.
-func startShardingCluster(t *testing.T, ctx context.Context, master, secondary store.Config, poll time.Duration) (*grpc.ClientConn, *grpc.ClientConn, []*node.Node, string) {
+func startShardingCluster(t *testing.T, ctx context.Context, master, secondary store.Config, poll time.Duration, protected bool) (*grpc.ClientConn, *grpc.ClientConn, []*node.Node, string) {
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	cpLis := raftTestListener(t)
@@ -65,7 +65,7 @@ func startShardingCluster(t *testing.T, ctx context.Context, master, secondary s
 				rc = replication.Config{SourceRegion: "a", SourceGroupID: fmt.Sprintf("a%d", shard)}
 			}
 			for i, p := range peers {
-				n, err := node.New(node.Config{BucketRouting: true, NodeID: p.NodeID, Region: region.ID, GroupID: group, ShardID: shard, PeerID: p.ID, Peers: peers,
+				n, err := node.New(node.Config{BucketRouting: true, Idempotency: node.IdempotencyConfig{Enabled: region.ID == "a" && protected}, NodeID: p.NodeID, Region: region.ID, GroupID: group, ShardID: shard, PeerID: p.ID, Peers: peers,
 					GRPCListener: rpc[i], RaftListener: raft[i], CPAddr: cpLis.Addr().String(), HeartbeatInterval: 100 * time.Millisecond,
 					ConfigPullInterval: poll, TickInterval: 30 * time.Millisecond, ElectionTicks: 20, Replication: rc, Store: storage, SnapshotEntries: shardingSnapshotEntries, Logger: log})
 				if err != nil {
@@ -131,7 +131,7 @@ func TestGatewayReplicatesEvictionAcrossBuckets(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	cfg := store.Config{MaxBytes: 12 << 10}
-	ca, cb, _, _ := startShardingCluster(t, ctx, cfg, cfg, time.Minute)
+	ca, cb, _, _ := startShardingCluster(t, ctx, cfg, cfg, time.Minute, false)
 	a, b := pb.NewCacheGatewayClient(ca), pb.NewCacheGatewayClient(cb)
 	// After the seed in bucket 91, the sender visits bucket 25 first. Its
 	// value fits next to the seed, but not next to the intermediate update.
@@ -175,7 +175,7 @@ func TestGatewayReportsPartialBatchDuringCutover(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	cfg := store.Config{MaxBytes: 12 << 10}
-	ca, _, nodes, _ := startShardingCluster(t, ctx, cfg, cfg, time.Minute)
+	ca, _, nodes, _ := startShardingCluster(t, ctx, cfg, cfg, time.Minute, false)
 	client := pb.NewCacheGatewayClient(ca)
 	seed, err := client.Put(ctx, &pb.PutRequest{Key: keyIn(0), Data: make([]byte, 8192)})
 	if err != nil || seed.GetStatus() != pb.PutStatus_PUT_STATUS_OK {
@@ -245,7 +245,7 @@ func TestGatewayReportsPartialBatchDuringCutover(t *testing.T) {
 func TestGatewayRejectsIncompatibleRegionalStores(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	ca, cb, _, _ := startShardingCluster(t, ctx, store.Config{MaxBytes: 24 << 10}, store.Config{MaxBytes: 12 << 10}, time.Minute)
+	ca, cb, _, _ := startShardingCluster(t, ctx, store.Config{MaxBytes: 24 << 10}, store.Config{MaxBytes: 12 << 10}, time.Minute, false)
 	admin := spb.NewShardAdminClient(cb)
 	_, err := admin.AddShard(ctx, &spb.AddShardRequest{ShardId: "1", RaftGroupIdsByRegion: map[string]string{"a": "a1", "b": "b1"}})
 	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "incompatible Store limits") {
@@ -261,7 +261,7 @@ func TestRemoveShardThroughGateway(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 	defer cancel()
 	cfg := store.Config{MaxBytes: 12 << 10}
-	ca, cb, nodes, cpAddr := startShardingCluster(t, ctx, cfg, cfg, 200*time.Millisecond)
+	ca, cb, nodes, cpAddr := startShardingCluster(t, ctx, cfg, cfg, 200*time.Millisecond, false)
 	a, b := pb.NewCacheGatewayClient(ca), pb.NewCacheGatewayClient(cb)
 	admin, observer := spb.NewShardAdminClient(cb), spb.NewShardAdminClient(ca)
 	finish := func(op *spb.Operation, err error) {
@@ -417,7 +417,7 @@ func TestOnlineShardingThroughGateway(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 	defer cancel()
 	// A stale owner rejection has to trigger an immediate pull.
-	ca, cb, nodes, _ := startShardingCluster(t, ctx, store.Config{}, store.Config{}, time.Minute)
+	ca, cb, nodes, _ := startShardingCluster(t, ctx, store.Config{}, store.Config{}, time.Minute, true)
 	a, b := pb.NewCacheGatewayClient(ca), pb.NewCacheGatewayClient(cb)
 	admin := spb.NewShardAdminClient(cb)
 	key, keep, removed := keyIn(0), keyIn(90), keyIn(63)
@@ -428,7 +428,19 @@ func TestOnlineShardingThroughGateway(t *testing.T) {
 		}
 		return out
 	}
-	first := put(key, "seed", nil)
+	waitRaftScenario(t, ctx, "idempotency enabled on master groups", func() bool {
+		for _, n := range nodes {
+			if s := n.Status(); strings.HasPrefix(s.GroupID, "a") && !s.IdempotencyEnabled {
+				return false
+			}
+		}
+		return true
+	})
+	seed := &pb.PutRequest{Key: key, Data: []byte("seed"), IdempotencyKey: new("seed-before-add")}
+	first, err := b.Put(ctx, seed)
+	if err != nil || first.GetStatus() != pb.PutStatus_PUT_STATUS_OK {
+		t.Fatal(first, err)
+	}
 	put(keep, "retained", nil)
 	put(removed, "delete", nil)
 	waitRaftScenario(t, ctx, "initial replication", func() bool {
@@ -446,7 +458,8 @@ func TestOnlineShardingThroughGateway(t *testing.T) {
 	if _, err := admin.AddShard(ctx, req); status.Code(err) != codes.AlreadyExists {
 		t.Fatalf("duplicate accepted: %v", err)
 	}
-	if d, err := a.Delete(ctx, &pb.DeleteRequest{Key: removed}); err != nil || d.GetStatus() != pb.DeleteStatus_DELETE_STATUS_DELETED {
+	del := &pb.DeleteRequest{Key: removed, IdempotencyKey: new("delete-during-add")}
+	if d, err := a.Delete(ctx, del); err != nil || d.GetStatus() != pb.DeleteStatus_DELETE_STATUS_DELETED {
 		t.Fatalf("delete: %v %v", d, err)
 	}
 	last := first
@@ -465,6 +478,12 @@ func TestOnlineShardingThroughGateway(t *testing.T) {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+	if replay, err := a.Put(ctx, seed); err != nil || replay.GetRev() != first.Rev || !strings.HasPrefix(replay.GetServedBy().GetInstance(), "a1-") {
+		t.Fatalf("put replay on new owner: %v %v", replay, err)
+	}
+	if replay, err := b.Delete(ctx, del); err != nil || replay.GetStatus() != pb.DeleteStatus_DELETE_STATUS_DELETED {
+		t.Fatalf("delete replay on new owner: %v %v", replay, err)
 	}
 	final := put(key, "complete", &last.Rev)
 	if !strings.HasPrefix(final.GetServedBy().GetInstance(), "a1-") {

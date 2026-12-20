@@ -287,15 +287,12 @@ func TestPlanCannotPublishAfterMapChangedDuringInspect(t *testing.T) {
 
 func TestPlanRequiresCompatibleStoreLimits(t *testing.T) {
 	ctx := t.Context()
-	c, err := startWithLimits(ctx, testConfig(), store.Config{MaxBytes: 24 << 10}, 10000)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(c.Close)
+	c := testCluster(t, testConfig())
 	// Report a smaller secondary, then simulate an incompatible leader
 	// discovered after a successful add. A refusal must not reserve a plan.
 	b0 := c.groups["b0"].(*localGroup).info
 	b2 := c.groups["b2"].(*localGroup).info
+	originalBytes := b0.Store.MaxBytes
 	add := &spb.AddShardRequest{ShardId: "2", RaftGroupIdsByRegion: c.cfg.Groups["2"]}
 	for _, cfg := range []*spb.StoreConfig{
 		nil,
@@ -309,6 +306,14 @@ func TestPlanRequiresCompatibleStoreLimits(t *testing.T) {
 		}
 	}
 	b2.Store = proto.Clone(b0.Store).(*spb.StoreConfig)
+	a2 := c.groups["a2"].(*localGroup).info
+	for _, field := range []*int64{&a2.TtlMs, &a2.IdempotencyBytes} {
+		*field = 100
+		if _, err := c.AddShard(ctx, add); status.Code(err) != codes.FailedPrecondition || c.topology.Load().Revision != 1 {
+			t.Fatalf("add with incompatible master settings %v: %v", a2, err)
+		}
+		*field = 0
+	}
 	waitDone(t, c, addShard(t, c, "2"))
 	before := c.topology.Load()
 	b0.Store.MaxBytes, b2.Store.MaxBytes = 12<<10, 12<<10
@@ -316,7 +321,7 @@ func TestPlanRequiresCompatibleStoreLimits(t *testing.T) {
 	if _, err := c.RemoveShard(ctx, remove); status.Code(err) != codes.FailedPrecondition || c.topology.Load() != before {
 		t.Fatalf("remove with smaller secondary: %v", err)
 	}
-	b0.Store.MaxBytes, b2.Store.MaxBytes = 24<<10, 24<<10
+	b0.Store.MaxBytes, b2.Store.MaxBytes = originalBytes, originalBytes
 	op, err := c.RemoveShard(ctx, remove)
 	if err != nil {
 		t.Fatal(err)

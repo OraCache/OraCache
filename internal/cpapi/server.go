@@ -367,7 +367,7 @@ func replicationTargets(snapshot statestore.Snapshot) map[string]*controlplanev1
 	master := cfg.MasterRegion()
 	targets := make(map[string]*controlplanev1.ReplicationTargets)
 	for _, m := range snapshot.AppliedMemberships {
-		if m.Region == master {
+		if m.Region == master && cfg.BucketCount == 0 {
 			continue
 		}
 		a, ok := cfg.Assignment(m.Region, m.PartitionID)
@@ -386,9 +386,11 @@ func replicationTargets(snapshot statestore.Snapshot) map[string]*controlplanev1
 				continue
 			}
 			group.Addresses = append(group.Addresses, peer.Address)
+			group.VoterNodeIds = append(group.VoterNodeIds, peer.NodeID)
 			if peer.PeerID == m.ReporterID {
 				last := len(group.Addresses) - 1
 				group.Addresses[0], group.Addresses[last] = group.Addresses[last], group.Addresses[0]
+				group.VoterNodeIds[0], group.VoterNodeIds[last] = group.VoterNodeIds[last], group.VoterNodeIds[0]
 			}
 		}
 		targets[m.GroupID] = group

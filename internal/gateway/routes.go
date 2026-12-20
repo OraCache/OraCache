@@ -1,11 +1,5 @@
 package gateway
 
-import (
-	"strconv"
-
-	spb "github.com/OraCache/oracache/gen/sharding/v1"
-)
-
 // RoutesSnapshot — снимок routing map для диагностики и админ-эндпоинтов.
 // Revision относится к каталогу, TopologyRevision — к карте бакетов.
 // ReadRoutes и WriteRoutes показывают подтверждённых Control Plane лидеров.
@@ -36,15 +30,14 @@ func (s RoutesSnapshot) MissingWrites() int {
 	return s.missingWrites
 }
 
-func missingLeaders(region *spb.RegionMap, routes map[uint32]Leader, partitions int) int {
-	if region == nil {
-		return partitions - len(routes)
-	}
-	missing := make(map[uint32]struct{})
-	for _, owner := range region.Buckets {
-		id, _ := strconv.ParseUint(owner.ShardId, 10, 32) // validated by ValidateTopology
-		if _, ok := routes[uint32(id)]; !ok {
-			missing[uint32(id)] = struct{}{}
+// A paused bucket may need a different shard in the master region.
+// Count each required group once, regardless of how many buckets use it.
+func (cur *snapshot) missingBucketLeaders(region string, write bool) int {
+	missing := make(map[string]struct{})
+	for id := range cur.topology.Target {
+		p, owner, mode := cur.bucketOwner(region, uint32(id), write)
+		if cur.routesFor(mode)[p].leader.NodeID == "" {
+			missing[owner.GroupId] = struct{}{}
 		}
 	}
 	return len(missing)
@@ -75,8 +68,12 @@ func (r *Router) Routes() RoutesSnapshot {
 			snapshot.WriteRoutes[id] = route.leader
 		}
 	}
-	current := cur.topology.GetCurrent()
-	snapshot.missingReads = missingLeaders(current[r.region], snapshot.ReadRoutes, len(cur.local))
-	snapshot.missingWrites = missingLeaders(current[cur.masterRegion], snapshot.WriteRoutes, len(cur.write))
+	if cur.topology == nil {
+		snapshot.missingReads = len(cur.local) - len(snapshot.ReadRoutes)
+		snapshot.missingWrites = len(cur.write) - len(snapshot.WriteRoutes)
+	} else {
+		snapshot.missingReads = cur.missingBucketLeaders(r.region, false)
+		snapshot.missingWrites = cur.missingBucketLeaders(r.region, true)
+	}
 	return snapshot
 }

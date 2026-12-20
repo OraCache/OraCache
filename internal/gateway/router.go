@@ -46,6 +46,7 @@ type snapshot struct {
 	write          map[uint32]partitionRoute
 	admin          map[adminKey]adminRoute
 	pausedReads    map[uint32]bool
+	masterReads    map[uint32]partitionRoute
 }
 
 type adminKey struct {
@@ -101,7 +102,12 @@ func (r *Router) Apply(cfg *cpconfig.Config) error {
 // ApplyView применяет live-view с тем же revision, что и текущая конфигурация.
 // Это позволяет обновлять liveness и лидеров без изменения revision топологии.
 // Более старая revision и изменение числа партиций отклоняются.
-func (r *Router) ApplyView(cfg *cpconfig.Config) error { return r.apply(cfg, nil, true) }
+func (r *Router) ApplyView(cfg *cpconfig.Config) error { return r.ApplyTopology(cfg, nil) }
+
+// ApplyTopology publishes a complete CP view and its bucket map together.
+func (r *Router) ApplyTopology(cfg *cpconfig.Config, top *spb.Topology) error {
+	return r.apply(cfg, top, true)
+}
 
 func (r *Router) apply(cfg *cpconfig.Config, top *spb.Topology, live bool) error {
 	if err := cfg.Validate(); err != nil {
@@ -116,7 +122,7 @@ func (r *Router) apply(cfg *cpconfig.Config, top *spb.Topology, live bool) error
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	old := r.cur.Load()
-	next, err := buildSnapshotMode(r.region, cfg, live, old)
+	next, err := buildSnapshot(r.region, cfg, live, old)
 	if err != nil {
 		return err
 	}
@@ -133,6 +139,7 @@ func (r *Router) apply(cfg *cpconfig.Config, top *spb.Topology, live bool) error
 		if live {
 			keepLeaderObservations(old.local, next.local)
 			keepLeaderObservations(old.write, next.write)
+			keepLeaderObservations(old.masterReads, next.masterReads)
 		}
 	}
 	next.topology = top
@@ -160,15 +167,12 @@ func (s *snapshot) dropRetiredRoutes() {
 		if _, ok := retired[strconv.FormatUint(uint64(id), 10)]; ok {
 			delete(s.local, id)
 			delete(s.write, id)
+			delete(s.masterReads, id)
 		}
 	}
 }
 
-func buildSnapshot(localRegion string, cfg *cpconfig.Config) (*snapshot, error) {
-	return buildSnapshotMode(localRegion, cfg, false, nil)
-}
-
-func buildSnapshotMode(localRegion string, cfg *cpconfig.Config, live bool, previous *snapshot) (*snapshot, error) {
+func buildSnapshot(localRegion string, cfg *cpconfig.Config, live bool, previous *snapshot) (*snapshot, error) {
 	masterRegion := cfg.MasterRegion()
 	if masterRegion == "" {
 		return nil, fmt.Errorf("%w: config has no master region", ErrUnknownRegion)
@@ -178,11 +182,11 @@ func buildSnapshotMode(localRegion string, cfg *cpconfig.Config, live bool, prev
 		partitionCount: cfg.PartitionCount,
 		masterRegion:   masterRegion,
 		local:          make(map[uint32]partitionRoute, cfg.PartitionCount),
+		masterReads:    make(map[uint32]partitionRoute, cfg.PartitionCount),
 		write:          make(map[uint32]partitionRoute, cfg.PartitionCount),
 		admin:          make(map[adminKey]adminRoute),
 		pausedReads:    make(map[uint32]bool),
 	}
-	masterReads := make(map[uint32]partitionRoute)
 	for _, assignment := range cfg.Partitions {
 		if assignment.Region != localRegion && assignment.Region != masterRegion {
 			continue
@@ -200,24 +204,21 @@ func buildSnapshotMode(localRegion string, cfg *cpconfig.Config, live bool, prev
 		}
 		if assignment.Region == masterRegion {
 			s.write[assignment.PartitionID] = route.forOperation(live && assignment.Ready && !assignment.Writable)
-			masterReads[assignment.PartitionID] = route.forOperation(live && !assignment.Readable)
+			s.masterReads[assignment.PartitionID] = route.forOperation(live && !assignment.Readable)
 		}
 	}
 	for partition := range s.pausedReads {
-		s.local[partition] = masterReads[partition]
+		s.local[partition] = s.masterReads[partition]
 	}
 	for _, m := range cfg.Memberships {
 		route := adminRoute{}
 		var leaderAddress string
-		for _, a := range cfg.Partitions {
-			if a.Region == m.Region && a.PartitionID == m.PartitionID {
-				for _, peer := range m.Members {
-					if peer.NodeID == a.LeaderNodeID && (peer.Voter || peer.OutgoingVoter) {
-						leaderAddress = peer.Address
-						break
-					}
+		if a, ok := cfg.Assignment(m.Region, m.PartitionID); ok {
+			for _, peer := range m.Members {
+				if peer.NodeID == a.LeaderNodeID && (peer.Voter || peer.OutgoingVoter) {
+					leaderAddress = peer.Address
+					break
 				}
-				break
 			}
 		}
 		if leaderAddress != "" {
@@ -352,29 +353,64 @@ func (r *Router) MasterRegion() string {
 	return ""
 }
 
-// Partition returns the shard serving reads in the local region.
+// Partition returns the shard selected for reads, including lag fallback.
 func (r *Router) Partition(key string) (uint32, error) {
-	p, _, err := r.owner(key, false)
+	p, _, _, err := r.owner(key, false)
 	return p, err
 }
 
-func (r *Router) owner(key string, write bool) (uint32, *spb.Route, error) {
+type routeMode uint8
+
+const (
+	localRead routeMode = iota
+	masterRead
+	masterWrite
+)
+
+func (s *snapshot) routesFor(mode routeMode) map[uint32]partitionRoute {
+	switch mode {
+	case masterRead:
+		return s.masterReads
+	case masterWrite:
+		return s.write
+	default:
+		return s.local
+	}
+}
+
+func (r *Router) owner(key string, write bool) (uint32, *spb.Route, routeMode, error) {
 	return r.cur.Load().owner(r.region, key, write)
 }
 
-func (cur *snapshot) owner(region, key string, write bool) (uint32, *spb.Route, error) {
+func (cur *snapshot) owner(region, key string, write bool) (uint32, *spb.Route, routeMode, error) {
 	if cur == nil {
-		return 0, nil, ErrNoConfig
+		return 0, nil, localRead, ErrNoConfig
 	}
 	if cur.topology == nil {
-		return partition.Of(key, cur.partitionCount), nil, nil
+		mode := localRead
+		if write {
+			mode = masterWrite
+		}
+		return partition.Of(key, cur.partitionCount), nil, mode, nil
 	}
+	p, route, mode := cur.bucketOwner(region, partition.Of(key, partition.DefaultCount), write)
+	return p, route, mode, nil
+}
+
+func (cur *snapshot) bucketOwner(region string, id uint32, write bool) (uint32, *spb.Route, routeMode) {
+	master := cur.topology.Current[cur.masterRegion].Buckets[id]
+	p, _ := strconv.ParseUint(master.ShardId, 10, 32) // validated against numeric assignments
 	if write {
-		region = cur.masterRegion
+		return uint32(p), master, masterWrite
 	}
-	route := cur.topology.Current[region].Buckets[partition.Of(key, partition.DefaultCount)]
-	p, err := strconv.ParseUint(route.ShardId, 10, 32)
-	return uint32(p), route, err
+	local := cur.topology.Current[region].Buckets[id]
+	q, _ := strconv.ParseUint(local.ShardId, 10, 32)
+	// During a move the sender and receiver can have different shard IDs.
+	// Use both the master's address and its epoch when local reads are paused.
+	if cur.pausedReads[uint32(p)] || cur.pausedReads[uint32(q)] {
+		return uint32(p), master, masterRead
+	}
+	return uint32(q), local, localRead
 }
 
 // GetLeader выбирает локального лидера региона для партиции. Это путь GET:
@@ -390,11 +426,11 @@ func (r *Router) GetLeader(partitionID uint32) (Leader, error) {
 // GetLeaderForKey хэширует ключ и выбирает локального GET-лидера региона.
 func (r *Router) GetLeaderForKey(key string) (Leader, error) {
 	cur := r.cur.Load()
-	p, _, err := cur.owner(r.region, key, false)
+	p, _, mode, err := cur.owner(r.region, key, false)
 	if err != nil {
 		return Leader{}, err
 	}
-	return routeFor(cur.local, p, cur.partitionCount)
+	return routeFor(cur.routesFor(mode), p, cur.partitionCount)
 }
 
 // WriteLeader выбирает лидера master-региона для партиции. В slave-регионе это
@@ -410,7 +446,7 @@ func (r *Router) WriteLeader(partitionID uint32) (Leader, error) {
 // WriteLeaderForKey хэширует ключ и выбирает PUT-лидера master-региона.
 func (r *Router) WriteLeaderForKey(key string) (Leader, error) {
 	cur := r.cur.Load()
-	p, _, err := cur.owner(r.region, key, true)
+	p, _, _, err := cur.owner(r.region, key, true)
 	if err != nil {
 		return Leader{}, err
 	}

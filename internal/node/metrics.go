@@ -89,8 +89,21 @@ func (m *raftMetrics) ObserveDuration(stage shardraft.TimingStage, duration time
 
 func (m *raftMetrics) RecordSendError() { m.sendErrors.Inc() }
 
-func registerOutboxMetrics(reg prometheus.Registerer, cfg Config, n *Node) {
-	for target, pending := range n.machine.outboxPending {
+func registerIdempotencyMetrics(reg prometheus.Registerer) func(string) {
+	counter := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "oracache_idempotency_apply_total",
+		Help: "Raft apply decisions for repeated IDs, ID conflicts and capacity refusals, per replica.",
+	}, []string{"outcome"})
+	reg.MustRegister(counter)
+	for _, outcome := range []string{"replay", "key_conflict", "capacity_refused"} {
+		counter.WithLabelValues(outcome)
+	}
+	return func(outcome string) { counter.WithLabelValues(outcome).Inc() }
+}
+
+func registerOutboxMetrics(reg prometheus.Registerer, n *Node) {
+	cfg := n.cfg
+	for _, target := range cfg.Replication.TargetRegions {
 		labels := prometheus.Labels{
 			"node_id": cfg.NodeID, "region": cfg.Region, "partition": strconv.FormatUint(uint64(cfg.ShardID), 10),
 			"target_region": target,
@@ -99,10 +112,10 @@ func registerOutboxMetrics(reg prometheus.Registerer, cfg Config, n *Node) {
 			prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 				Name: "oracache_replication_outbox_pending", Help: "Pending replication entries on this source replica.", ConstLabels: labels,
 			}, func() float64 {
-				if cfg.BucketRouting {
-					return float64(n.bucketPending.Load())
+				if n.fixed != nil {
+					return float64(n.fixed.outboxPending[target].Load())
 				}
-				return float64(pending.Load())
+				return float64(n.bucketPending.Load())
 			}),
 			prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 				Name: "oracache_replication_outbox_limit", Help: "Maximum pending replication entries on this source replica.", ConstLabels: labels,

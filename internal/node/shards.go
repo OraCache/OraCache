@@ -28,6 +28,7 @@ func (n *Node) identity() *spb.Group {
 	return &spb.Group{
 		GroupId: cfg.GroupID, ShardId: strconv.FormatUint(uint64(cfg.ShardID), 10), Region: cfg.Region, MasterRegion: master,
 		SourceGroupId: cfg.Replication.SourceGroupID, TargetRegion: target,
+		TtlMs: cfg.TTL.Milliseconds(), IdempotencyBytes: cfg.Idempotency.MaxBytes, InitialShards: cfg.InitialShards,
 		Store: sharding.StoreConfig(n.store.Config()),
 	}
 }
@@ -70,9 +71,6 @@ func (s *cacheServer) Put(ctx context.Context, r *pb.PutRequest) (*pb.PutRespons
 	if route == nil {
 		return s.CacheGatewayServer.Put(ctx, r)
 	}
-	if r.IdempotencyKey != nil {
-		return nil, status.Error(codes.FailedPrecondition, "idempotency_v1 is unavailable for bucket groups")
-	}
 	res, err := s.n.inst.ApplyBucket(ctx, &spb.Command{Route: route, Request: &spb.Command_Put{Put: r}})
 	return res.GetPut(), err
 }
@@ -84,9 +82,6 @@ func (s *cacheServer) Delete(ctx context.Context, r *pb.DeleteRequest) (*pb.Dele
 	if route == nil {
 		return s.CacheGatewayServer.Delete(ctx, r)
 	}
-	if r.IdempotencyKey != nil {
-		return nil, status.Error(codes.FailedPrecondition, "idempotency_v1 is unavailable for bucket groups")
-	}
 	res, err := s.n.inst.ApplyBucket(ctx, &spb.Command{Route: route, Request: &spb.Command_Delete{Delete: r}})
 	return res.GetDelete(), err
 }
@@ -97,8 +92,12 @@ type transferServer struct {
 }
 
 func (s *transferServer) Inspect(context.Context, *spb.GetConfigRequest) (*spb.Group, error) {
-	if st := s.n.Status(); !st.Ready || st.Role != "StateLeader" {
+	st := s.n.Status()
+	if !st.Ready || st.Role != "StateLeader" {
 		return nil, status.Error(codes.Unavailable, "leader not ready")
+	}
+	if s.n.cfg.Idempotency.Enabled && !st.IdempotencyEnabled {
+		return nil, status.Error(codes.Unavailable, "idempotency_v1 is not ready")
 	}
 	return s.n.identity(), nil
 }

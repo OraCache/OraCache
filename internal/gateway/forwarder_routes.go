@@ -22,7 +22,7 @@ type preference struct {
 	token   routeToken
 }
 
-func (r *Router) forwardingRoute(partition uint32, write bool) (partitionRoute, routeToken, error) {
+func (r *Router) forwardingRoute(partition uint32, mode routeMode) (partitionRoute, routeToken, error) {
 	s := r.cur.Load()
 	if s == nil {
 		return partitionRoute{}, routeToken{}, ErrNoConfig
@@ -30,10 +30,7 @@ func (r *Router) forwardingRoute(partition uint32, write bool) (partitionRoute, 
 	if partition >= s.partitionCount {
 		return partitionRoute{}, routeToken{}, fmt.Errorf("%w: %d", ErrPartitionOutOfRange, partition)
 	}
-	routes := s.local
-	if write {
-		routes = s.write
-	}
+	routes := s.routesFor(mode)
 	route := routes[partition]
 	if len(route.replicas) == 0 {
 		return partitionRoute{}, routeToken{}, fmt.Errorf("%w: no ready replicas for partition %d", ErrNoLeader, partition)

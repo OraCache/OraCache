@@ -37,7 +37,7 @@ var (
 
 // A later Put can fail even after CheckBatch, for example when it needs to
 // evict a sealed key. Only successful writes make replaying the prefix unsafe.
-func batchPutError(done []*pb.PutResponse, cause error) error {
+func BatchPutError(done []*pb.PutResponse, cause error) error {
 	if !expectedApplicationError(cause) {
 		return cause
 	}

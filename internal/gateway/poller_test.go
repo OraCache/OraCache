@@ -10,6 +10,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
@@ -44,23 +45,80 @@ func fullResponse(revision uint64) *controlplanev1.GetConfigResponse {
 	}
 }
 
-func beforeLastCutover(t *testing.T, region string, bucket uint32) (*gateway.Router, func()) {
-	t.Helper()
-	router := newRouter(t)
+func shardView(owner string, epoch uint64) (*cpconfig.Config, *spb.Topology) {
 	cfg := cpconfigtest.ConfigWithCount(1, 2)
 	for i := range cfg.Partitions {
 		p := &cfg.Partitions[i]
 		p.GroupID = fmt.Sprint(p.Region, p.PartitionID)
 	}
-	top := &spb.Topology{Revision: 10, MasterRegion: "eu", LastOperationByShard: map[string]string{"0": "op-2", "1": "op-1"},
-		Current: map[string]*spb.RegionMap{"us": {}, "eu": {}}}
+	top := &spb.Topology{Revision: 1, MasterRegion: "eu", Current: map[string]*spb.RegionMap{"us": {}, "eu": {}}}
 	for range partition.DefaultCount {
-		top.Target = append(top.Target, "1")
+		top.Target = append(top.Target, owner)
 		for region, current := range top.Current {
-			current.Buckets = append(current.Buckets, &spb.Route{ShardId: "1", GroupId: region + "1", Epoch: 2})
+			current.Buckets = append(current.Buckets, &spb.Route{ShardId: owner, GroupId: region + owner, Epoch: epoch})
 		}
 	}
+	return cfg, top
+}
+
+func cutoverView(region string, bucket uint32) (*cpconfig.Config, *spb.Topology) {
+	cfg, top := shardView("1", 2)
+	top.Revision = 10
+	top.LastOperationByShard = map[string]string{"0": "op-2", "1": "op-1"}
 	top.Current[region].Buckets[bucket] = &spb.Route{ShardId: "0", GroupId: region + "0", Epoch: 1}
+	return cfg, top
+}
+
+type fallbackReader struct {
+	pb.CacheGatewayClient
+	route spb.Route
+}
+
+func (r *fallbackReader) Get(ctx context.Context, _ *pb.GetRequest, _ ...grpc.CallOption) (*pb.GetResponse, error) {
+	md, _ := metadata.FromOutgoingContext(ctx)
+	values := md.Get("oracache-route-bin")
+	if len(values) != 1 {
+		return nil, errors.New("missing route")
+	}
+	return &pb.GetResponse{}, proto.Unmarshal([]byte(values[0]), &r.route)
+}
+
+func TestLaggedBucketReadsUseMasterEpochDuringTransfer(t *testing.T) {
+	const key = "transferring"
+	cfg, top := cutoverView("us", partition.Of(key, partition.DefaultCount))
+	router, err := gateway.NewRouter("us")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := &fallbackReader{}
+	var addr string
+	f := &gateway.Forwarder{Router: router, Dial: func(a string) (pb.CacheGatewayClient, error) { addr = a; return reader, nil }}
+	for _, paused := range []bool{true, false} {
+		for i := range cfg.Partitions {
+			p := &cfg.Partitions[i]
+			if p.GroupID == "us1" {
+				p.ReplicationReadObserved, p.ReplicationReadPaused, p.Readable = true, paused, !paused
+			}
+		}
+		if err := router.ApplyTopology(cfg, top); err != nil {
+			t.Fatal(err)
+		}
+		res, err := f.Get(t.Context(), &pb.GetRequest{Key: key})
+		region := "us"
+		if paused {
+			region = "eu"
+		}
+		want := top.Current[region].Buckets[partition.Of(key, partition.DefaultCount)]
+		if err != nil || res.GetServedBy().GetRegion() != region || !proto.Equal(want, &reader.route) {
+			t.Fatalf("paused=%t addr=%s got %v route %v err %v", paused, addr, res, &reader.route, err)
+		}
+	}
+}
+
+func beforeLastCutover(t *testing.T, region string, bucket uint32) (*gateway.Router, func()) {
+	t.Helper()
+	router := newRouter(t)
+	cfg, top := cutoverView(region, bucket)
 	client := configClientFunc(func(context.Context, *controlplanev1.GetConfigRequest) (*controlplanev1.GetConfigResponse, error) {
 		return &controlplanev1.GetConfigResponse{Revision: 1, Config: cfg.ToProto(), Topology: top}, nil
 	})
@@ -94,19 +152,11 @@ func TestPollerRetiresRoutesOnlyAfterLastRegionSwitches(t *testing.T) {
 }
 
 func TestMissingRoutesFollowRegionalBucketOwners(t *testing.T) {
-	cfg := cpconfigtest.ConfigWithCount(1, 2)
+	cfg, top := shardView("0", 1)
 	for i := range cfg.Partitions {
 		p := &cfg.Partitions[i]
-		p.GroupID = fmt.Sprint(p.Region, p.PartitionID)
 		if p.PartitionID == 1 {
 			p.Ready, p.Readable, p.Writable, p.ReadyReplicaNodeIDs = false, false, false, nil
-		}
-	}
-	top := &spb.Topology{Revision: 1, MasterRegion: "eu", Current: map[string]*spb.RegionMap{"us": {}, "eu": {}}}
-	for range partition.DefaultCount {
-		top.Target = append(top.Target, "0")
-		for region, current := range top.Current {
-			current.Buckets = append(current.Buckets, &spb.Route{ShardId: "0", GroupId: region + "0", Epoch: 1})
 		}
 	}
 	router, err := gateway.NewRouter("us")
@@ -136,6 +186,18 @@ func TestMissingRoutesFollowRegionalBucketOwners(t *testing.T) {
 		}
 		if region == "eu" {
 			check(0, 1)
+			// The same two buckets now need the offline master for reads,
+			// although the local owner is still the healthy shard 0.
+			for i := range cfg.Partitions {
+				p := &cfg.Partitions[i]
+				if p.GroupID == "us1" {
+					p.ReplicationReadObserved, p.ReplicationReadPaused = true, true
+				}
+			}
+			check(1, 1)
+			if _, err := router.GetLeaderForKey("1187"); !errors.Is(err, gateway.ErrNoLeader) {
+				t.Fatalf("bucket 0 must follow the missing master: %v", err)
+			}
 		}
 	}
 	check(1, 1)

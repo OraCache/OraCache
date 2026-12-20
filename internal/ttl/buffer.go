@@ -18,7 +18,8 @@ type Buffer struct {
 	mu       sync.Mutex
 	capacity int
 	byKey    map[string]*list.Element
-	order    *list.List // first pending observation first
+	order    *list.List        // first pending observation first
+	canDrain func(string) bool // eligibility at the last drain, nil if unrestricted
 }
 
 func NewBuffer(capacity int) *Buffer {
@@ -47,7 +48,15 @@ func (b *Buffer) Record(key string, observedRev uint64) bool {
 	}
 
 	if b.order.Len() >= b.capacity {
-		return false
+		// If the head can drain, the next batch will free space. Otherwise
+		// let a ready owner displace it without scanning the queue on Get.
+		head := b.order.Front()
+		oldest := head.Value.(ReadEvent)
+		if b.canDrain == nil || !b.canDrain(key) || b.canDrain(oldest.Key) {
+			return false
+		}
+		delete(b.byKey, oldest.Key)
+		b.order.Remove(head)
 	}
 
 	b.byKey[key] = b.order.PushBack(event)
@@ -55,6 +64,12 @@ func (b *Buffer) Record(key string, observedRev uint64) bool {
 }
 
 func (b *Buffer) Drain(limit int) []ReadEvent {
+	return b.drain(limit, nil)
+}
+
+// Keep observations for busy owners in the bounded buffer, where later
+// reads can still update their revision without changing their order.
+func (b *Buffer) drain(limit int, eligible func(string) bool) []ReadEvent {
 	if b == nil || limit <= 0 {
 		return nil
 	}
@@ -62,17 +77,17 @@ func (b *Buffer) Drain(limit int) []ReadEvent {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	b.canDrain = eligible
 	var batch []ReadEvent
-	for len(batch) < limit {
-		el := b.order.Front()
-		if el == nil {
-			break
-		}
-
+	for el := b.order.Front(); el != nil && len(batch) < limit; {
+		next := el.Next()
 		event := el.Value.(ReadEvent)
-		batch = append(batch, event)
-		delete(b.byKey, event.Key)
-		b.order.Remove(el)
+		if eligible == nil || eligible(event.Key) {
+			batch = append(batch, event)
+			delete(b.byKey, event.Key)
+			b.order.Remove(el)
+		}
+		el = next
 	}
 	return batch
 }

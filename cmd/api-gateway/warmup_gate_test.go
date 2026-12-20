@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc"
 
 	controlplanev1 "github.com/OraCache/oracache/gen/controlplane/v1"
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/internal/cpconfig"
 	"github.com/OraCache/oracache/internal/cpconfig/cpconfigtest"
 	"github.com/OraCache/oracache/internal/gateway"
@@ -56,6 +57,28 @@ func TestWarmupGateRejectsDifferentPartitionCount(t *testing.T) {
 	cfg := warmupGateTestView(t)
 	if err := checkWarmupView(cfg, gateTestGeneration, cfg.PartitionCount*2, 2); err == nil {
 		t.Fatal("admitted a manifest covering more Partitions than the Control Plane config")
+	}
+}
+
+func TestWarmupGateChecksCurrentOwnersAfterRemoval(t *testing.T) {
+	cfg := warmupGateTestView(t)
+	top := &spb.Topology{InitialShards: 1, Current: map[string]*spb.RegionMap{}}
+	for i := range cfg.Partitions {
+		p := &cfg.Partitions[i]
+		if p.PartitionID == 0 {
+			p.Ready = false // original warmup group has retired
+			continue
+		}
+		p.GroupID = p.Region + "1"
+		cfg.Memberships[i].GroupID = p.GroupID
+		top.Current[p.Region] = &spb.RegionMap{Buckets: []*spb.Route{{GroupId: p.GroupID}}}
+	}
+	if err := checkWarmupTopology(cfg, top, gateTestGeneration, 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Partitions[2].Ready = false
+	if err := checkWarmupTopology(cfg, top, gateTestGeneration, 1, 2); err == nil {
+		t.Fatal("accepted unavailable current owner")
 	}
 }
 

@@ -168,6 +168,12 @@ func validateRequest(message proto.Message) error {
 			return status.Error(codes.InvalidArgument, "empty bucket query")
 		}
 	case *bpb.Command:
+		if put := r.GetPut(); put != nil {
+			return validateRequest(put)
+		}
+		if del := r.GetDelete(); del != nil {
+			return validateRequest(del)
+		}
 		if r.Request == nil {
 			return status.Error(codes.InvalidArgument, "empty bucket command")
 		}
@@ -371,7 +377,7 @@ func (n *Instance) execute(message proto.Message) (response proto.Message, err e
 		for _, item := range r.Items {
 			response, err := n.cache.Put(ctx, item)
 			if err != nil {
-				return nil, batchPutError(out.Items, err)
+				return nil, BatchPutError(out.Items, err)
 			}
 			if response == nil {
 				return nil, fmt.Errorf("cache returned a nil Put response")

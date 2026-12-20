@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,8 +24,9 @@ const (
 )
 
 // Config describes prepared groups, keyed first by logical shard, then by
-// region. Shard 0 owns all buckets at bootstrap, as in NewMachine.
+// region. The first InitialShards groups own buckets at bootstrap.
 type Config struct {
+	InitialShards  uint32
 	Master         string
 	Groups         map[string]map[string]string
 	CutoverTimeout time.Duration
@@ -82,6 +84,15 @@ func (cfg Config) validate() error {
 }
 
 func NewController(parent context.Context, cfg Config, groups map[string]Group) (*Cluster, error) {
+	cfg.InitialShards = max(1, cfg.InitialShards)
+	if count%cfg.InitialShards != 0 {
+		return nil, fmt.Errorf("initial shard count must divide %d buckets", count)
+	}
+	for i := range cfg.InitialShards {
+		if cfg.Groups[strconv.Itoa(int(i))] == nil {
+			return nil, fmt.Errorf("missing initial shard %d", i)
+		}
+	}
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
@@ -96,7 +107,7 @@ func NewController(parent context.Context, cfg Config, groups map[string]Group) 
 	c := &Cluster{ctx: ctx, stop: stop, cfg: cfg, regions: slices.Sorted(maps.Keys(cfg.Groups[initialShard])),
 		groups:     maps.Clone(groups),
 		operations: make(map[string]*spb.Operation)}
-	top := &spb.Topology{Revision: 1, MasterRegion: cfg.Master, Current: make(map[string]*spb.RegionMap)}
+	top := &spb.Topology{Revision: 1, InitialShards: cfg.InitialShards, MasterRegion: cfg.Master, Current: make(map[string]*spb.RegionMap)}
 	for _, regions := range cfg.Groups {
 		for _, group := range regions {
 			if c.groups[group] == nil {
@@ -105,15 +116,15 @@ func NewController(parent context.Context, cfg Config, groups map[string]Group) 
 			}
 		}
 	}
-	for region, group := range cfg.Groups[initialShard] {
+	for id := range count {
+		top.Target = append(top.Target, strconv.Itoa(int(id%cfg.InitialShards)))
+	}
+	for region := range cfg.Groups[initialShard] {
 		local := &spb.RegionMap{}
-		for range count {
-			local.Buckets = append(local.Buckets, &spb.Route{ShardId: initialShard, GroupId: group, Epoch: 1})
+		for _, shard := range top.Target {
+			local.Buckets = append(local.Buckets, &spb.Route{ShardId: shard, GroupId: cfg.Groups[shard][region], Epoch: 1})
 		}
 		top.Current[region] = local
-	}
-	for range count {
-		top.Target = append(top.Target, initialShard)
 	}
 	c.topology.Store(top)
 	return c, nil
@@ -239,7 +250,7 @@ func (c *Cluster) checkGroups(ctx context.Context, current []string, id string) 
 	for _, owner := range current {
 		active[owner] = true
 	}
-	var baseline *spb.Group
+	var baseline, master *spb.Group
 	for _, shard := range slices.Sorted(maps.Keys(active)) {
 		regions := c.cfg.Groups[shard]
 		for _, region := range c.regions {
@@ -259,7 +270,14 @@ func (c *Cluster) checkGroups(ctx context.Context, current []string, id string) 
 			} else if !proto.Equal(baseline.Store, info.Store) {
 				return status.Errorf(codes.FailedPrecondition, "incompatible Store limits: %s (%v), %s (%v)", baseline.GroupId, baseline.Store, gid, info.Store)
 			}
+			if max(1, info.InitialShards) != c.cfg.InitialShards {
+				return status.Errorf(codes.FailedPrecondition, "incompatible initial shard count for %s", gid)
+			}
 			if region == c.cfg.Master {
+				if master != nil && (info.TtlMs != master.TtlMs || info.IdempotencyBytes != master.IdempotencyBytes) {
+					return status.Errorf(codes.FailedPrecondition, "incompatible TTL or idempotency settings for %s", gid)
+				}
+				master = info
 				if len(regions) == 1 && info.TargetRegion == "" || len(regions) == 2 && info.TargetRegion != region && regions[info.TargetRegion] != "" {
 					continue
 				}

@@ -134,6 +134,8 @@ message GetConfigResponse {
 message ReplicationTargets {
   // The reporting leader is first. Delivery still requires a Raft commit.
   repeated string addresses = 1;
+  // Voters allowed to report remote reads after membership changes.
+  repeated string voter_node_ids = 2;
 }
 
 message ClusterConfig {

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 
 	spb "github.com/OraCache/oracache/gen/sharding/v1"
@@ -20,7 +21,7 @@ func (m *machine) ValidateCheckpointBudget(limit int64) error {
 	header := m.checkpointHeader()
 	// 128 bytes per bucket covers epoch, fence, step, sequence and all
 	// nested protobuf tags and length prefixes, even with 64-bit counters.
-	metadata := int64(8 + proto.Size(header) + int(count)*128)
+	metadata := int64(8+proto.Size(header)+11+int(count)*128) + m.receiptLimit
 	var outbox int64
 	if m.target != "" {
 		outbox = int64(count) * outboxBytes
@@ -32,19 +33,38 @@ func (m *machine) ValidateCheckpointBudget(limit int64) error {
 }
 
 func (m *machine) restoreImage(id uint32, img *spb.Image) (*bucket, error) {
-	s := img.GetStream()
-	if s == nil {
-		return nil, fmt.Errorf("invalid bucket image")
-	}
-	b := &bucket{stream: s}
-	if err := m.restoreStream(id, b); err != nil {
+	b, err := m.restoreBucket(id, img)
+	if err != nil {
 		return nil, err
 	}
-	b.data, _ = store.New(m.data.Config())
+	b.data, err = store.New(m.data.Config())
+	if err != nil {
+		return nil, err
+	}
 	if err := b.data.Restore(img.Store); err != nil {
 		return nil, err
 	}
 	return b, nil
+}
+
+func (m *machine) restoreBucket(id uint32, img *spb.Image) (*bucket, error) {
+	if img.GetStream() == nil {
+		return nil, fmt.Errorf("invalid bucket image")
+	}
+	b := &bucket{data: m.data, stream: img.Stream}
+	if err := m.restoreStream(id, b); err != nil {
+		return nil, err
+	}
+	for id, record := range img.Receipts {
+		if !validReceipt(id, record) || !b.remember(id, record, m.receiptLimit) {
+			return nil, fmt.Errorf("invalid idempotency record")
+		}
+	}
+	return b, nil
+}
+
+func validReceipt(id string, r *spb.Receipt) bool {
+	return len(id) == 64 && len(r.GetFingerprint()) == 32 && r.Expires > 0
 }
 
 func (m *machine) restoreStream(id uint32, b *bucket) error {
@@ -70,13 +90,17 @@ func (m *machine) TransferID() uint64 { return m.transfer.GetId() }
 
 // Events are immutable after admission. ACK and TRIM clear pointers in the
 // live slices, so the worker must own the slices.
-func freezeStream(s *spb.Stream) *spb.Stream {
+func (b *bucket) freezeMetadata() *spb.Image {
+	if b == nil {
+		return nil
+	}
+	s := b.stream
 	frozen := &spb.Stream{
 		Sequence: s.Sequence,
 		Pending:  slices.Clone(s.Pending),
 	}
 	frozen.ProtoReflect().SetUnknown(s.ProtoReflect().GetUnknown())
-	return frozen
+	return &spb.Image{Stream: frozen, Receipts: maps.Clone(b.receipts)}
 }
 
 // Capture both LRUs at the same Raft index. JSON and protobuf encoding,
@@ -86,7 +110,7 @@ func (m *machine) CaptureCheckpoint() func(context.Context, io.Writer) error {
 	p := m.freezeMetadata()
 	var staging func(context.Context, io.Writer) error
 	if m.staging != nil {
-		p.Staging = &spb.Image{Stream: freezeStream(m.staging.stream)}
+		p.Staging = m.staging.freezeMetadata()
 		staging = m.staging.data.CaptureBucketCheckpoint()
 	}
 	return func(ctx context.Context, w io.Writer) error {
@@ -126,6 +150,7 @@ func (m *machine) checkpointHeader() *spb.Checkpoint {
 
 func (m *machine) freezeMetadata() *spb.Checkpoint {
 	p := m.checkpointHeader()
+	p.LogicalClock = m.clock
 	p.Buckets = make(map[uint32]*spb.BucketState)
 	p.Transfer, p.Applied, p.Ready = m.transfer, m.applied, m.ready
 	if j := m.export; j != nil {
@@ -135,11 +160,7 @@ func (m *machine) freezeMetadata() *spb.Checkpoint {
 		if s.live == nil && s.last == 0 {
 			continue
 		}
-		var img *spb.Image
-		if s.live != nil {
-			img = &spb.Image{Stream: freezeStream(s.live.stream)}
-		}
-		p.Buckets[uint32(i)] = &spb.BucketState{Epoch: s.epoch, Image: img, LastTransfer: s.last, LastStep: s.step}
+		p.Buckets[uint32(i)] = &spb.BucketState{Epoch: s.epoch, Image: s.live.freezeMetadata(), LastTransfer: s.last, LastStep: s.step}
 	}
 	return p
 }
@@ -163,8 +184,7 @@ func (m *machine) Restore(data []byte) error {
 		return fmt.Errorf("checkpoint outbox limit %d differs from local limit %d", p.OutboxLimit, m.limit)
 	}
 	next := machine{
-		data: m.data, pendingCount: m.pendingCount, limit: m.limit, group: m.group, region: m.region,
-		shard: m.shard, master: m.master, target: m.target, sourceGroupID: m.sourceGroupID,
+		machineConfig: m.machineConfig, clock: p.LogicalClock,
 		transfer: p.Transfer, export: p.Export, applied: p.Applied, ready: p.Ready,
 	}
 	pending := 0
@@ -175,14 +195,16 @@ func (m *machine) Restore(data []byte) error {
 		s := &next.slots[id]
 		s.epoch, s.last, s.step = state.Epoch, state.LastTransfer, state.LastStep
 		if state.Image != nil {
-			if s.epoch == 0 || state.Image.Stream == nil {
+			if s.epoch == 0 {
 				return fmt.Errorf("invalid live bucket")
 			}
-			s.live = &bucket{data: next.data, stream: state.Image.Stream}
-			if err := m.restoreStream(id, s.live); err != nil {
+			live, err := m.restoreBucket(id, state.Image)
+			if err != nil {
 				return err
 			}
-			pending += len(s.live.stream.Pending)
+			s.live = live
+			next.receiptBytes += live.receiptBytes
+			pending += len(live.stream.Pending)
 		}
 	}
 	t := p.Transfer
@@ -214,6 +236,9 @@ func (m *machine) Restore(data []byte) error {
 			return fmt.Errorf("missing reserved bucket")
 		}
 		reserved = next.staging.data
+	}
+	if next.reservedReceipts() > next.receiptLimit {
+		return fmt.Errorf("checkpoint exceeds idempotency budget")
 	}
 	if err := next.data.RestoreWithImport(data[end:], reserved, next.region == next.master); err != nil {
 		return err

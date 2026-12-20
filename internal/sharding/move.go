@@ -295,7 +295,7 @@ func (c *Cluster) move(region string, id uint32) error {
 			return err
 		}
 		if !transient(err) && !errors.Is(err, expired) && !errors.Is(err, behind) &&
-			!errors.Is(err, waitForEvictions) && !errors.Is(err, waitForOutbox) {
+			!errors.Is(err, waitForReceipts) && !errors.Is(err, waitForEvictions) && !errors.Is(err, waitForOutbox) {
 			return err
 		}
 		c.retry(a, "ABORTED", err)

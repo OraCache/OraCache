@@ -28,6 +28,9 @@ message Group {
   string target_region = 5;
   string source_group_id = 6;
   StoreConfig store = 7;
+  int64 ttl_ms = 8;
+  int64 idempotency_bytes = 9;
+  uint32 initial_shards = 10;
 }
 
 message AddShardRequest {
@@ -70,6 +73,7 @@ message Topology {
   map<string, RegionMap> current = 4;
   // Retained after removal so an operator can find a lost response and IDs stay reserved.
   map<string, string> last_operation_by_shard = 5;
+  uint32 initial_shards = 6;
 }
 
 // Internal Raft API. A query always passes a ReadIndex barrier.
@@ -88,6 +92,7 @@ message Pending {
 }
 
 message Command {
+  int64 expires_at_unix_ms = 7;
   Route route = 1;
   oneof request {
     gateway.v1.PutRequest put = 2;
@@ -118,6 +123,7 @@ message Event {
   bool delete = 6;
   // Number of versions retained by the source after a Put.
   uint32 retained = 7;
+  int64 expires_at_unix_ms = 8;
 }
 
 message Ack {
@@ -161,15 +167,38 @@ message Stream {
   repeated Event pending = 3;
 }
 
+// Receipts are local to the master region. They travel with the first
+// key of the mutation, even when it has been deleted or evicted.
+message Receipt {
+  bytes fingerprint = 1;
+  bytes response = 2;
+  uint64 expires = 3;
+}
+
+message Remember {
+  string id = 1;
+  Receipt receipt = 2;
+}
+
+message Touch {
+  string key = 1;
+  uint64 observed_rev = 2;
+  int64 expires_at_unix_ms = 3;
+}
+
 message Image {
   bytes store = 1;
   Stream stream = 2;
+  map<string, Receipt> receipts = 3;
 }
 
 message Change {
   oneof effect {
     EventBatch batch = 1;
     Ack ack = 2;
+    Touch touch = 3;
+    Remember remember = 4;
+    uint64 expire_through = 5;
   }
 }
 
@@ -203,6 +232,7 @@ message Checkpoint {
   int64 outbox_limit = 12;
   string source_group_id = 13;
   string target_region = 14;
+  uint64 logical_clock = 15;
 }
 
 // Contiguous effects from one bucket, applied atomically against the Store budget.

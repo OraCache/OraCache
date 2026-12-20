@@ -5,12 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync/atomic"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/internal/partition"
 	"github.com/OraCache/oracache/internal/store"
+	"github.com/OraCache/oracache/internal/ttl"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -33,6 +35,8 @@ func bucketID(key string) uint32 { return partition.Of(key, count) }
 type bucket struct {
 	data         *store.Store
 	stream       *spb.Stream
+	receipts     map[string]*spb.Receipt
+	receiptBytes int64
 	pendingBytes int // encoded Stream.pending fields, rebuilt on restore
 }
 
@@ -43,22 +47,34 @@ type slot struct {
 	step        spb.Control_Step
 }
 
-// All access, including reads, is serialized by the Raft owner loop.
-// Each group participates in at most one transfer at a time.
-type machine struct {
+// Node configuration and local handles survive every checkpoint restore.
+type machineConfig struct {
 	data                         *store.Store
 	pendingCount                 *atomic.Int64
+	reads                        *ttl.Buffer
+	observe                      func(string)
+	ttlMillis                    int64
+	initial                      uint32
+	receiptLimit                 int64
 	limit                        int
 	group, shard, region, master string
 	sourceGroupID                string
 	target                       string
-	slots                        [count]slot
-	transfer                     *spb.Transfer
-	export                       *spb.Journal
-	changeBytes                  int // encoded Journal.changes fields
-	staging                      *bucket
-	applied                      uint64
-	ready                        bool
+}
+
+// All access, including reads, is serialized by the Raft owner loop.
+// Each group participates in at most one transfer at a time.
+type machine struct {
+	machineConfig
+	clock        uint64
+	receiptBytes int64
+	slots        [count]slot
+	transfer     *spb.Transfer
+	export       *spb.Journal
+	changeBytes  int // encoded Journal.changes fields
+	staging      *bucket
+	applied      uint64
+	ready        bool
 }
 
 // StoreConfig reports effective limits, including defaults resolved by Store.
@@ -70,8 +86,8 @@ func StoreConfig(c store.Config) *spb.StoreConfig {
 // after an election, including while a bucket transfer waits for evictions.
 func (m *machine) RaftConfig() string {
 	c := m.data.Config()
-	return fmt.Sprintf("sharding/v3 %q %q %q %q %q %d %d %d %d",
-		m.shard, m.region, m.master, m.target, m.sourceGroupID, c.MaxBytes, c.MaxVersions, c.MaxValueBytes, m.limit)
+	return fmt.Sprintf("sharding/v5 %q %q %q %q %q %d %d %d %d %d %d %d",
+		m.shard, m.region, m.master, m.target, m.sourceGroupID, c.MaxBytes, c.MaxVersions, c.MaxValueBytes, m.limit, m.ttlMillis, m.receiptLimit, m.initial)
 }
 
 // NewMachine binds the bucket protocol to the storage node's existing Store.
@@ -80,17 +96,22 @@ func NewMachine(data *store.Store, identity *spb.Group, limit int, pending *atom
 	if pending == nil {
 		pending = new(atomic.Int64)
 	}
-	m := &machine{
+	m := &machine{machineConfig: machineConfig{
 		data: data, group: identity.GroupId, shard: identity.ShardId, region: identity.Region,
 		master: identity.MasterRegion, sourceGroupID: identity.SourceGroupId, target: identity.TargetRegion,
-		limit: limit, pendingCount: pending,
-	}
-	if m.shard == initialShard {
-		for id := range count {
+		limit: limit, pendingCount: pending, ttlMillis: identity.TtlMs, receiptLimit: identity.IdempotencyBytes, initial: max(1, identity.InitialShards),
+	}}
+	for id := range count {
+		if m.shard == strconv.Itoa(int(id%m.initial)) {
 			m.slots[id] = slot{live: m.emptyBucket(), epoch: 1}
 		}
 	}
 	return m
+}
+
+// Bind attaches node-local telemetry and the read buffer before Raft starts.
+func (m *machine) Bind(reads *ttl.Buffer, observe func(string)) {
+	m.reads, m.observe = reads, observe
 }
 
 func (m *machine) emptyBucket() *bucket {
@@ -111,18 +132,28 @@ func (m *machine) lookup(id uint32, r *spb.Route) (*bucket, error) {
 	if id >= count || !m.owns(r) {
 		return nil, stale
 	}
-	s := &m.slots[id]
 	// Ownership depends only on group, shard and epoch. Unknown protobuf
 	// fields must never let a request bypass the sealed source.
-	if t := m.transfer; t != nil && t.Bucket == id {
-		if (m.export.GetSealed() && r.Epoch == s.epoch) || (m.staging != nil && r.Epoch == t.To.Epoch) {
-			return nil, switching
-		}
+	if m.staging != nil && m.transfer.Bucket == id && r.Epoch == m.transfer.To.Epoch {
+		return nil, switching
 	}
-	if s.live == nil || r.Epoch != s.epoch {
+	if r.Epoch != m.slots[id].epoch {
 		return nil, stale
 	}
-	return s.live, nil
+	return m.liveBucket(id)
+}
+
+// Internally generated operations already know the bucket ID and have no
+// external route to validate. They still respect the cutover fence.
+func (m *machine) liveBucket(id uint32) (*bucket, error) {
+	if m.export.GetSealed() && m.transfer.Bucket == id {
+		return nil, switching
+	}
+	b := m.slots[id].live
+	if b == nil {
+		return nil, stale
+	}
+	return b, nil
 }
 
 // Direct node RPCs and batch entries are fenced by the same live slots.
@@ -141,7 +172,7 @@ func (m *machine) Delete(_ context.Context, r *pb.DeleteRequest, _ ...grpc.CallO
 
 func (m *machine) CheckBatch(req *pb.BatchPutRequest) error {
 	for _, r := range req.Items {
-		if _, err := m.lookup(bucketID(r.Key), m.local(r.Key)); err != nil {
+		if _, err := m.liveBucket(bucketID(r.Key)); err != nil {
 			return err
 		}
 	}
@@ -162,6 +193,7 @@ func (m *machine) ReadBucket(q *spb.Query) (*spb.Result, error) {
 		res := &pb.GetResponse{Rev: v.Version.Rev, Data: v.Version.Data, LatestRev: v.LatestRev, Status: pb.GetStatus_GET_STATUS_MISS}
 		switch v.Status {
 		case store.GetHit:
+			m.reads.Record(r.Get.Key, v.Version.Rev)
 			res.Status = pb.GetStatus_GET_STATUS_HIT
 		case store.GetVersionNotFound:
 			res.Status = pb.GetStatus_GET_STATUS_VERSION_NOT_FOUND
@@ -204,7 +236,7 @@ func (m *machine) ApplyBucket(c *spb.Command) (*spb.Result, error) {
 			key = events[0].GetKey()
 		}
 	}
-	if key == "" {
+	if key == "" || c.ExpiresAtUnixMs < 0 {
 		return nil, invalid
 	}
 	id := bucketID(key)
@@ -229,14 +261,11 @@ func (m *machine) ApplyBucket(c *spb.Command) (*spb.Result, error) {
 		return nil, status.Error(codes.FailedPrecondition, "client mutations require master region")
 	}
 
-	e := &spb.Event{Key: key}
 	var events []*spb.Event
 	out := &spb.Result{}
 	if put := c.GetPut(); put != nil {
-		out.Put = &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_TOO_LARGE}
-		res, err := b.data.PutPlanned(key, put.Data, put.ExpectedRev, func(p store.PutPlan) error {
-			e.Data, e.Rev, e.Retained = put.Data, p.Rev, uint32(p.Retained)
-			events = append(appendEvictions(nil, p.Evicted), e)
+		res, err := b.data.PutPlanned(key, put.Data, put.ExpectedRev, c.ExpiresAtUnixMs, func(p store.PutPlan) error {
+			events = appendWrite(nil, put, p)
 			return m.admit(appendEvictions(events, p.OnImport))
 		})
 		if errors.Is(err, store.ErrRevisionsExhausted) {
@@ -245,20 +274,12 @@ func (m *machine) ApplyBucket(c *spb.Command) (*spb.Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		out.Put.Rev = res.Rev
-		switch res.Status {
-		case store.PutConflict:
-			out.Put.Status = pb.PutStatus_PUT_STATUS_CONFLICT
-			return out, nil
-		case store.PutTooLarge:
-			return out, nil
-		}
-		out.Put.Status = pb.PutStatus_PUT_STATUS_OK
+		out.Put = putResponse(res)
 	} else {
-		e.Delete, e.Rev = true, c.GetDelete().Rev
-		events = []*spb.Event{e}
+		rev := c.GetDelete().Rev
+		events = []*spb.Event{{Key: key, Delete: true, Rev: rev}}
 		out.Delete = &pb.DeleteResponse{Status: pb.DeleteStatus_DELETE_STATUS_NOT_FOUND}
-		deleted, err := b.data.DeletePlanned(key, e.Rev, func(onImport []string) error {
+		deleted, err := b.data.DeletePlanned(key, rev, func(onImport []string) error {
 			return m.admit(appendEvictions(events, onImport))
 		})
 		if err != nil {
@@ -272,6 +293,23 @@ func (m *machine) ApplyBucket(c *spb.Command) (*spb.Result, error) {
 	// onImport is admission-only until ACTIVATE. DISCARD needs no rollback.
 	m.publish(events)
 	return out, nil
+}
+
+func appendWrite(events []*spb.Event, put *pb.PutRequest, p store.PutPlan) []*spb.Event {
+	return append(appendEvictions(events, p.Evicted), &spb.Event{
+		Key: put.Key, Data: put.Data, Rev: p.Rev, Retained: uint32(p.Retained), ExpiresAtUnixMs: p.ExpiresAt,
+	})
+}
+
+func putResponse(res store.PutResult) *pb.PutResponse {
+	out := &pb.PutResponse{Rev: res.Rev, Status: pb.PutStatus_PUT_STATUS_OK}
+	switch res.Status {
+	case store.PutConflict:
+		out.Status = pb.PutStatus_PUT_STATUS_CONFLICT
+	case store.PutTooLarge:
+		out.Status = pb.PutStatus_PUT_STATUS_TOO_LARGE
+	}
+	return out
 }
 
 func appendEvictions(events []*spb.Event, keys []string) []*spb.Event {
@@ -313,7 +351,7 @@ func (m *machine) replay(b *bucket, id uint32, batch *spb.EventBatch) ([]*spb.Ev
 	}
 	stream := m.streamID(id)
 	for i, e := range events {
-		if e.GetKey() == "" || bucketID(e.Key) != id || e.StreamId != stream ||
+		if e.GetKey() == "" || e.ExpiresAtUnixMs < 0 || bucketID(e.Key) != id || e.StreamId != stream ||
 			e.Sequence == 0 || e.Sequence != first+uint64(i) {
 			return nil, status.Error(codes.FailedPrecondition, "unexpected stream or sequence gap")
 		}
@@ -325,7 +363,7 @@ func (m *machine) replay(b *bucket, id uint32, batch *spb.EventBatch) ([]*spb.Ev
 	changes := make([]store.ReplicaChange, len(events))
 	for i, e := range events {
 		changes[i] = store.ReplicaChange{
-			Key: e.Key, Version: store.Version{Rev: e.Rev, Data: e.Data}, Retained: e.Retained, Delete: e.Delete,
+			Key: e.Key, Version: store.Version{Rev: e.Rev, Data: e.Data}, Retained: e.Retained, Delete: e.Delete, ExpiresAt: e.ExpiresAtUnixMs,
 		}
 	}
 	if err := b.data.ApplyReplicaBatch(changes); err != nil {

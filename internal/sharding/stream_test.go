@@ -9,6 +9,7 @@ import (
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	spb "github.com/OraCache/oracache/gen/sharding/v1"
+	rpb "github.com/OraCache/oracache/gen/shardraft/v1"
 	"github.com/OraCache/oracache/internal/store"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -91,6 +92,40 @@ func TestOutboxCapacityAndOnlySuccessfulChanges(t *testing.T) {
 			t.Fatalf("events for %q: %v", k, events)
 		}
 	}
+}
+
+func TestExpireSkipsFullBucketAndRetriesAfterAck(t *testing.T) {
+	src, _ := streamPair(t, store.Config{}, 2)
+	// Either the Put or its Delete fits this stream, but not both.
+	blocked := strings.Repeat("x", outboxBytes/2)
+	other := keyIn((bucketID(blocked) + 1) % count)
+	for _, key := range []string{blocked, other} {
+		res, err := src.PutWithExpiration(&rpb.PutWithExpirationRequest{
+			Request: &pb.PutRequest{Key: key}, ExpiresAtUnixMs: 100,
+		})
+		if err != nil || res.GetStatus() != pb.PutStatus_PUT_STATUS_OK {
+			t.Fatal(res, err)
+		}
+	}
+	acknowledge(t, src, other, 1, 1)
+	req := &rpb.ExpireRequest{CutoffUnixMs: 100, Limit: 1}
+	expire := func(want string) {
+		t.Helper()
+		out, err := src.Expire(req)
+		if err != nil || len(out.GetExpiredKeys()) != 1 || out.ExpiredKeys[0] != want {
+			t.Fatalf("expected one expiration in bucket %d, got %d: %v", bucketID(want), len(out.GetExpiredKeys()), err)
+		}
+		events := src.slots[bucketID(want)].live.stream.Pending
+		if len(events) != 1 || !events[0].Delete || events[0].Sequence != 2 || src.data.Peek(want, 0).Status != store.GetMiss {
+			t.Fatal("expiration and replicated deletion disagree")
+		}
+	}
+	expire(other)
+	if src.data.Peek(blocked, 0).Status != store.GetHit || src.pendingCount.Load() != 2 {
+		t.Fatal("blocked key was deleted without space for its event")
+	}
+	acknowledge(t, src, blocked, 1, 1)
+	expire(blocked)
 }
 
 func TestReplicatedKeyMustRemainDeletable(t *testing.T) {
