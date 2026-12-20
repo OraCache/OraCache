@@ -75,7 +75,7 @@ func (s *Store) CaptureCheckpoint() func(context.Context, io.Writer) error {
 		if _, err = w.Write(header[:len(header)-2]); err != nil {
 			return err
 		}
-		var versions []checkpointVersion
+		versions := make([]checkpointVersion, 0)
 		for i, k := range keys {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -235,7 +235,7 @@ func (s *Store) restore(data []byte, mode checkpointRestoreMode, target *snapsho
 		if target != nil && partition.Of(k.Key, target.count) != target.id {
 			return fmt.Errorf("store: checkpoint entry %d belongs to another partition", i+1)
 		}
-		if n := len(k.Versions); n == 0 || n > c.Config.MaxVersions {
+		if n := len(k.Versions); k.Versions == nil || n > c.Config.MaxVersions || (target != nil && n == 0) {
 			return fmt.Errorf("store: checkpoint entry %d has %d versions", i+1, n)
 		}
 		if k.ExpiresAt < 0 {
@@ -265,7 +265,7 @@ func (s *Store) restore(data []byte, mode checkpointRestoreMode, target *snapsho
 			// Legacy checkpoints only retained the surviving versions.
 			k.LatestRev = prev
 		}
-		if k.LatestRev < prev || k.LatestRev > c.Seq {
+		if k.LatestRev == 0 || k.LatestRev < prev || k.LatestRev > c.Seq {
 			return fmt.Errorf("store: checkpoint entry %d has an invalid latest revision", i+1)
 		}
 		e.latestRev = k.LatestRev
@@ -277,7 +277,7 @@ func (s *Store) restore(data []byte, mode checkpointRestoreMode, target *snapsho
 	sourceBytes := used + trimmedBytes
 	if mode != restoreLocalReplica &&
 		sourceBytes > c.Config.MaxBytes &&
-		!(target == nil && len(entries) == 1 && len(c.Keys[0].Versions) == 1) {
+		!(target == nil && len(entries) == 1 && len(c.Keys[0].Versions) <= 1) {
 		return fmt.Errorf("store: checkpoint uses %d bytes, over the %d limit", sourceBytes, c.Config.MaxBytes)
 	}
 

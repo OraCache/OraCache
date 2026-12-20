@@ -399,7 +399,7 @@ type GetResponse struct {
 	Status    GetStatus `protobuf:"varint,1,opt,name=status,proto3,enum=gateway.v1.GetStatus" json:"status,omitempty"`
 	Rev       uint64    `protobuf:"varint,2,opt,name=rev,proto3" json:"rev,omitempty"`                              // какая версия отдана
 	Data      []byte    `protobuf:"bytes,3,opt,name=data,proto3" json:"data,omitempty"`                             // упакованный Profile, только при HIT
-	LatestRev uint64    `protobuf:"varint,4,opt,name=latest_rev,json=latestRev,proto3" json:"latest_rev,omitempty"` // ревизия для CAS, в том числе при MISS; 0, если версий нет
+	LatestRev uint64    `protobuf:"varint,4,opt,name=latest_rev,json=latestRev,proto3" json:"latest_rev,omitempty"` // ревизия для CAS, в том числе при MISS; 0, если нет ключа (даже метаданных)
 	// Срок жизни после этого чтения (TTL уже продлён) и потолок,
 	// после которого версия удалится в любом случае.
 	ExpiresAt     *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
@@ -497,7 +497,7 @@ type PutRequest struct {
 	Data []byte `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"` // упакованный Profile, до 10 КБ
 	// Без поля запись безусловна. Иначе expected_rev должен совпадать с latest_rev.
 	// Для заполнения после MISS передавайте latest_rev из ответа Get, включая 0.
-	// Удаление одной версии при наличии истории не меняет latest_rev.
+	// Удаление конкретной версии не меняет latest_rev, даже если версий больше нет.
 	ExpectedRev *uint64       `protobuf:"varint,3,opt,name=expected_rev,json=expectedRev,proto3,oneof" json:"expected_rev,omitempty"`
 	Hints       *RoutingHints `protobuf:"bytes,4,opt,name=hints,proto3" json:"hints,omitempty"`
 	// Use 1..128 UTF-8 bytes to identify one mutation in the master Partition's

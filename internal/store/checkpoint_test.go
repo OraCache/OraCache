@@ -57,6 +57,51 @@ func TestCheckpointRestorePreservesEverything(t *testing.T) {
 	}
 }
 
+func TestOversizedKeyTombstoneCheckpoint(t *testing.T) {
+	s := newStore(t, Config{MaxBytes: 100, MaxValueBytes: 1})
+	key := string(bytes.Repeat([]byte("k"), 101))
+	rev := put(t, s, key, "x", nil).Rev
+	s.Delete(key, rev)
+	data, err := s.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Restore(data); err != nil || s.Peek(key, 0).LatestRev != rev {
+		t.Fatal("restore oversized singleton", err)
+	}
+}
+
+func TestTombstoneCheckpoint(t *testing.T) {
+	s := newStore(t, Config{})
+	p, err := s.PutWithExpiration("k", nil, nil, 1000)
+	if err != nil || !s.Delete("k", p.Rev) {
+		t.Fatal(p, err)
+	}
+	data, err := s.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var streamed bytes.Buffer
+	if err := s.WriteCheckpoint(&streamed); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RestorePartition(data, 0, 1, 1); err == nil {
+		t.Fatal("bootstrap counted a tombstone as a warm row")
+	}
+	for _, image := range [][]byte{data, streamed.Bytes()} {
+		dst := newStore(t, s.Config())
+		if err := dst.Restore(image); err != nil {
+			t.Fatal(err)
+		}
+		if got := dst.Peek("k", 0); got.Status != GetMiss || got.LatestRev != p.Rev {
+			t.Fatal(got)
+		}
+		if keys, err := dst.Expire(1000, 1); err != nil || len(keys) != 1 {
+			t.Fatal(keys, err)
+		}
+	}
+}
+
 func TestRestoreLegacyLatestRev(t *testing.T) {
 	s := newStore(t, Config{})
 	cfg, err := json.Marshal(s.Config())
@@ -88,6 +133,8 @@ func TestRestoreRejectsBadCheckpointsAndKeepsState(t *testing.T) {
 	)
 	bad := map[string]string{
 		"garbage":              "{",
+		"empty without CAS":    fmt.Sprintf(`{%s,"seq":2,"keys":[{"key":"k","versions":[]}]}`, hdr),
+		"missing versions":     fmt.Sprintf(`{%s,"seq":2,"keys":[{"key":"k","latest_rev":2}]}`, hdr),
 		"missing latest":       fmt.Sprintf(`{%s,"seq":2,"keys":[{"key":"k","versions":[{"rev":1}]}]}`, hdr),
 		"latest below history": fmt.Sprintf(`{%s,"seq":2,"keys":[{"key":"k","latest_rev":1,"versions":[{"rev":2}]}]}`, hdr),
 		"latest above seq":     fmt.Sprintf(`{%s,"seq":2,"keys":[{"key":"k","latest_rev":3,"versions":[{"rev":1}]}]}`, hdr),

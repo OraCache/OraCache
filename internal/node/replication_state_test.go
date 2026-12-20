@@ -645,6 +645,29 @@ func TestReplicaPreservesContentsOverBudgetAndRestores(t *testing.T) {
 	}
 }
 
+func TestTombstoneExpiryReplicates(t *testing.T) {
+	a := replicationMachine(t, true, 10)
+	b := replicationMachine(t, false, 10)
+	p, err := a.PutWithExpiration(&spb.PutWithExpirationRequest{Request: &pb.PutRequest{Key: "k"}, ExpiresAtUnixMs: 1000})
+	if err != nil || p.GetRev() == 0 {
+		t.Fatal(p, err)
+	}
+	if _, err := a.Delete(t.Context(), &pb.DeleteRequest{Key: "k", Rev: p.Rev}); err != nil {
+		t.Fatal(err)
+	}
+	drainReplication(t, a, b)
+	if got := b.s.Peek("k", 0); got.Status != store.GetMiss || got.LatestRev != p.Rev {
+		t.Fatal(got)
+	}
+	if _, err := a.Expire(&spb.ExpireRequest{CutoffUnixMs: 1000, Limit: 1}); err != nil {
+		t.Fatal(err)
+	}
+	drainReplication(t, a, b)
+	if got := b.s.Peek("k", 0); got.Status != store.GetMiss || got.LatestRev != 0 {
+		t.Fatal("replica retained expired tombstone", got)
+	}
+}
+
 func TestTTLDeletionReplicatesAfterSourceRestore(t *testing.T) {
 	source := replicationMachine(t, true, 10)
 	target := replicationMachine(t, false, 10)

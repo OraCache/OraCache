@@ -303,7 +303,13 @@ func TestChaosReplicationVersions(t *testing.T) {
 				s.expectVersion(region.client, region.name, key, revs[1], revs[3], pb.GetStatus_GET_STATUS_HIT, values[1])
 				s.expectVersion(region.client, region.name, key, revs[3], revs[3], pb.GetStatus_GET_STATUS_VERSION_NOT_FOUND, nil)
 			}
-			r.measure("retained_revisions", []uint64{revs[1]})
+			remove(key, revs[1])
+			s.waitPending(0)
+			for _, region := range regions {
+				s.expectVersion(region.client, region.name, key, 0, revs[3], pb.GetStatus_GET_STATUS_MISS, nil)
+				s.expectVersion(region.client, region.name, key, revs[1], revs[3], pb.GetStatus_GET_STATUS_VERSION_NOT_FOUND, nil)
+			}
+			r.measure("retained_revisions", []uint64{})
 			r.phase("retention, version delete, key delete and duplicate delivery verified")
 		}},
 	)

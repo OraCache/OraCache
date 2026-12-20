@@ -17,8 +17,9 @@ const MaxBatch = 1000
 var errIdempotencyUnsupported = status.Error(codes.Unimplemented, "idempotent writes require the Raft data plane")
 
 type entry struct {
-	sequence uint64
-	versions map[uint64][]byte
+	sequence  uint64
+	versions  map[uint64][]byte
+	tombstone bool
 }
 
 // Server serializes RPC state access. No TTL, retention limit or replication
@@ -37,7 +38,7 @@ func validKey(key string) error {
 	return nil
 }
 func latest(e *entry) uint64 {
-	if e == nil || len(e.versions) == 0 {
+	if e == nil || (len(e.versions) == 0 && !e.tombstone) {
 		return 0
 	}
 	return e.sequence
@@ -78,6 +79,7 @@ func (s *Server) put(r *pb.PutRequest) (*pb.PutResponse, error) {
 		return nil, status.Error(codes.ResourceExhausted, "revision sequence exhausted")
 	}
 	e.sequence++
+	e.tombstone = false
 	e.versions[e.sequence] = append([]byte(nil), r.Data...)
 	return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_OK, Rev: e.sequence}, nil
 }
@@ -116,11 +118,13 @@ func (s *Server) Delete(_ context.Context, r *pb.DeleteRequest) (*pb.DeleteRespo
 	}
 	if r.Rev == 0 {
 		clear(e.versions)
+		e.tombstone = false
 	} else {
 		if _, ok := e.versions[r.Rev]; !ok {
 			return result, nil
 		}
 		delete(e.versions, r.Rev)
+		e.tombstone = len(e.versions) == 0
 	}
 	result.Status = pb.DeleteStatus_DELETE_STATUS_DELETED
 	return result, nil

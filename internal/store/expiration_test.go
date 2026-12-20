@@ -108,3 +108,23 @@ func TestExpireAdmissionRejectsWithoutChangingStore(t *testing.T) {
 	}
 	checkInvariants(t, s)
 }
+
+func TestTombstoneKeepsOriginalDeadline(t *testing.T) {
+	s := newStore(t, Config{})
+	p, err := s.PutWithExpiration("k", []byte("old"), nil, 1000)
+	if err != nil || !s.Delete("k", p.Rev) || s.Delete("k", p.Rev) {
+		t.Fatal("targeted delete", p, err)
+	}
+	if touched, err := s.TouchWithExpiration("k", p.Rev, 2000); err != nil || touched {
+		t.Fatal("late touch", touched, err)
+	}
+	if keys, err := s.Expire(999, 1); err != nil || len(keys) != 0 {
+		t.Fatal(keys, err)
+	}
+	if got := s.Get("k", 0); got.Status != GetMiss || got.LatestRev != p.Rev {
+		t.Fatalf("before deadline: %+v", got)
+	}
+	if keys, err := s.Expire(1000, 1); err != nil || len(keys) != 1 || keys[0] != "k" || s.Peek("k", 0).LatestRev != 0 {
+		t.Fatal("tombstone did not expire", keys, err)
+	}
+}

@@ -93,7 +93,7 @@ type Stats struct {
 type entry struct {
 	key       string
 	versions  []Version
-	latestRev uint64 // CAS revision survives a targeted delete while history remains.
+	latestRev uint64 // CAS revision survives a targeted delete, even with no history.
 	expiresAt int64  // Unix milliseconds. Used by master region only.
 	size      int64
 	elem      *list.Element
@@ -153,7 +153,7 @@ func (s *Store) lookup(key string, rev uint64, touch bool) GetResult {
 
 	latest := e.latestRev
 	if rev == 0 {
-		if e.versions[len(e.versions)-1].Rev != latest {
+		if len(e.versions) == 0 || e.versions[len(e.versions)-1].Rev != latest {
 			return GetResult{Status: GetMiss, LatestRev: latest}
 		}
 		rev = latest
@@ -310,12 +310,12 @@ func (s *Store) Delete(key string, rev uint64) bool {
 	}
 	for i, v := range e.versions {
 		if v.Rev == rev {
-			e.versions = append(e.versions[:i:i], e.versions[i+1:]...)
-			if len(e.versions) == 0 {
-				s.remove(e)
-			} else {
-				s.resize(e)
-			}
+			// Detach from frozen checkpoints and release the deleted payload, even for the last version.
+			kept := make([]Version, len(e.versions)-1)
+			copy(kept, e.versions[:i])
+			copy(kept[i:], e.versions[i+1:])
+			e.versions = kept
+			s.resize(e)
 			return true
 		}
 	}
