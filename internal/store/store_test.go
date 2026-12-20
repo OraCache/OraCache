@@ -90,8 +90,14 @@ func TestGetPutDelete(t *testing.T) {
 	if !s.Delete("k", 2) {
 		t.Fatal("delete latest")
 	}
-	if r := s.Get("k", 0); r.Version.Rev != 1 || r.LatestRev != 1 {
+	if r := s.Get("k", 0); r.Status != GetMiss || r.LatestRev != 2 || r.Version.Rev != 0 || r.Version.Data != nil {
 		t.Fatalf("after delete latest: %+v", r)
+	}
+	if r := s.Get("k", 1); r.Status != GetHit || r.LatestRev != 2 || string(r.Version.Data) != "v1" {
+		t.Fatalf("history: %+v", r)
+	}
+	if r := s.Get("k", 2); r.Status != GetVersionNotFound || r.LatestRev != 2 {
+		t.Fatalf("deleted version: %+v", r)
 	}
 	if s.Delete("k", 2) {
 		t.Fatal("repeated delete must report not found")
@@ -100,7 +106,7 @@ func TestGetPutDelete(t *testing.T) {
 	if !s.Delete("k", 1) {
 		t.Fatal("delete last version")
 	}
-	if r := s.Get("k", 0); r.Status != GetMiss {
+	if r := s.Get("k", 0); r.Status != GetMiss || r.LatestRev != 0 {
 		t.Fatalf("key must be gone: %+v", r)
 	}
 	if st := s.Stats(); st.Keys != 0 || st.Bytes != 0 {

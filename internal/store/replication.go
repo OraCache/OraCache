@@ -23,6 +23,7 @@ func (s *Store) PutReplicated(key string, version Version) error {
 	}
 	version.Data = clone(version.Data)
 	e.versions = append(e.versions, version)
+	e.latestRev = version.Rev
 	if extra := len(e.versions) - s.cfg.MaxVersions; extra > 0 {
 		e.versions = append([]Version(nil), e.versions[extra:]...)
 	}
@@ -64,6 +65,7 @@ func (s *Store) ReplaceVersions(key string, versions []Version) error {
 	if len(versions) == 0 {
 		return nil
 	}
+	e.latestRev = prev
 	e.elem = s.lru.PushFront(e)
 	s.entries[key] = e
 	s.resize(e)

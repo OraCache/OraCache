@@ -84,10 +84,16 @@ func TestVersionsAndConditions(t *testing.T) {
 	if e != nil || r.Status != pb.DeleteStatus_DELETE_STATUS_DELETED {
 		t.Fatal(r, e)
 	}
-	if get(0).Rev != 4 {
-		t.Fatal("latest must resolve to highest remaining revision")
+	if r := get(0); r.Status != pb.GetStatus_GET_STATUS_MISS || r.LatestRev != 5 {
+		t.Fatal("deleted latest", r)
 	}
-	if r := put(ptr(4)); r.Rev != 6 {
+	if r := get(4); r.Status != pb.GetStatus_GET_STATUS_HIT || r.LatestRev != 5 {
+		t.Fatal("history", r)
+	}
+	if r := put(ptr(4)); r.Status != pb.PutStatus_PUT_STATUS_CONFLICT || r.Rev != 5 {
+		t.Fatal("stale CAS", r)
+	}
+	if r := put(ptr(5)); r.Rev != 6 {
 		t.Fatal("must not reuse deleted revision", r)
 	}
 	s.Delete(ctx, &pb.DeleteRequest{Key: "k"})

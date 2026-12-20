@@ -93,12 +93,11 @@ type Stats struct {
 type entry struct {
 	key       string
 	versions  []Version
-	expiresAt int64 // Unix milliseconds. Used by master region only.
+	latestRev uint64 // CAS revision survives a targeted delete while history remains.
+	expiresAt int64  // Unix milliseconds. Used by master region only.
 	size      int64
 	elem      *list.Element
 }
-
-func (e *entry) latest() uint64 { return e.versions[len(e.versions)-1].Rev }
 
 func (e *entry) computeSize() int64 {
 	size := int64(keyOverhead + len(e.key))
@@ -152,8 +151,11 @@ func (s *Store) lookup(key string, rev uint64, touch bool) GetResult {
 		return GetResult{Status: GetMiss}
 	}
 
-	latest := e.latest()
+	latest := e.latestRev
 	if rev == 0 {
+		if e.versions[len(e.versions)-1].Rev != latest {
+			return GetResult{Status: GetMiss, LatestRev: latest}
+		}
 		rev = latest
 	}
 	for _, v := range e.versions {
@@ -215,7 +217,7 @@ func (s *Store) put(key string, data []byte, expectedRev *uint64, expiresAt int6
 	e := s.entries[key]
 	var latest uint64
 	if e != nil {
-		latest = e.latest()
+		latest = e.latestRev
 	}
 	if expectedRev != nil && *expectedRev != latest {
 		return PutResult{Status: PutConflict, Rev: latest}, nil
@@ -234,7 +236,7 @@ func (s *Store) put(key string, data []byte, expectedRev *uint64, expiresAt int6
 // putVersion plans and applies an assigned revision while the caller holds s.mu.
 func (s *Store) putVersion(key string, version Version, expiresAt int64, admit func([]string, []uint64, uint64) error) error {
 	old := s.entries[key]
-	next := &entry{key: key, expiresAt: expiresAt}
+	next := &entry{key: key, latestRev: version.Rev, expiresAt: expiresAt}
 	used := s.used
 	if old != nil {
 		next.expiresAt = max(next.expiresAt, old.expiresAt)

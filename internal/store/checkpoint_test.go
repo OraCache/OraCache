@@ -18,6 +18,7 @@ func TestCheckpointRestorePreservesEverything(t *testing.T) {
 		put(t, src, k, v, nil)
 	}
 	src.Delete("b", 0) // seq keeps counting past deleted revisions
+	src.Delete("a", 5)
 
 	data, err := src.Checkpoint()
 	if err != nil {
@@ -29,6 +30,9 @@ func TestCheckpointRestorePreservesEverything(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkInvariants(t, dst)
+	if got := dst.Peek("a", 0); got.Status != GetMiss || got.LatestRev != 5 {
+		t.Fatalf("restored deleted latest: %+v", got)
+	}
 	again, _ := dst.Checkpoint()
 	if !bytes.Equal(data, again) {
 		t.Fatalf("restore is not lossless:\n%s\n%s", data, again)
@@ -53,6 +57,23 @@ func TestCheckpointRestorePreservesEverything(t *testing.T) {
 	}
 }
 
+func TestRestoreLegacyLatestRev(t *testing.T) {
+	s := newStore(t, Config{})
+	cfg, err := json.Marshal(s.Config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, format := range []int{1, 2} {
+		data := fmt.Sprintf(`{"format":%d,"config":%s,"seq":9,"keys":[{"key":"k","versions":[{"rev":2},{"rev":7}]}]}`, format, cfg)
+		if err := s.Restore([]byte(data)); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.Peek("k", 0); got.Status != GetHit || got.Version.Rev != 7 || got.LatestRev != 7 {
+			t.Fatalf("format %d: %+v", format, got)
+		}
+	}
+}
+
 func TestRestoreRejectsBadCheckpointsAndKeepsState(t *testing.T) {
 	s := newStore(t, Config{MaxVersions: 2})
 	put(t, s, "k", "v", nil)
@@ -66,13 +87,16 @@ func TestRestoreRejectsBadCheckpointsAndKeepsState(t *testing.T) {
 		s.Config().MaxBytes,
 	)
 	bad := map[string]string{
-		"garbage":      "{",
-		"format":       `{"format":9}`,
-		"config":       string(otherData),
-		"empty key":    fmt.Sprintf(`{%s,"seq":1,"keys":[{"key":"","versions":[{"rev":1}]}]}`, hdr),
-		"rev over seq": fmt.Sprintf(`{%s,"seq":1,"keys":[{"key":"k","versions":[{"rev":2}]}]}`, hdr),
-		"unordered":    fmt.Sprintf(`{%s,"seq":3,"keys":[{"key":"k","versions":[{"rev":3},{"rev":2}]}]}`, hdr),
-		"too many":     fmt.Sprintf(`{%s,"seq":3,"keys":[{"key":"k","versions":[{"rev":1},{"rev":2},{"rev":3}]}]}`, hdr),
+		"garbage":              "{",
+		"missing latest":       fmt.Sprintf(`{%s,"seq":2,"keys":[{"key":"k","versions":[{"rev":1}]}]}`, hdr),
+		"latest below history": fmt.Sprintf(`{%s,"seq":2,"keys":[{"key":"k","latest_rev":1,"versions":[{"rev":2}]}]}`, hdr),
+		"latest above seq":     fmt.Sprintf(`{%s,"seq":2,"keys":[{"key":"k","latest_rev":3,"versions":[{"rev":1}]}]}`, hdr),
+		"format":               `{"format":9}`,
+		"config":               string(otherData),
+		"empty key":            fmt.Sprintf(`{%s,"seq":1,"keys":[{"key":"","latest_rev":1,"versions":[{"rev":1}]}]}`, hdr),
+		"rev over seq":         fmt.Sprintf(`{%s,"seq":1,"keys":[{"key":"k","latest_rev":1,"versions":[{"rev":2}]}]}`, hdr),
+		"unordered":            fmt.Sprintf(`{%s,"seq":3,"keys":[{"key":"k","latest_rev":3,"versions":[{"rev":3},{"rev":2}]}]}`, hdr),
+		"too many":             fmt.Sprintf(`{%s,"seq":3,"keys":[{"key":"k","latest_rev":3,"versions":[{"rev":1},{"rev":2},{"rev":3}]}]}`, hdr),
 	}
 	for name, data := range bad {
 		if err := s.Restore([]byte(data)); err == nil {
@@ -92,7 +116,8 @@ func TestWriteCheckpointRoundTripsThroughRestore(t *testing.T) {
 	if _, err := src.PutWithExpiration("ttl", []byte("expiry"), nil, 1234); err != nil {
 		t.Fatal(err)
 	}
-	put(t, src, "a", "three", nil)
+	last := put(t, src, "a", "three", nil)
+	src.Delete("a", last.Rev)
 	var data bytes.Buffer
 
 	if err := src.WriteCheckpoint(&data); err != nil {
@@ -102,6 +127,9 @@ func TestWriteCheckpointRoundTripsThroughRestore(t *testing.T) {
 	dst := newStore(t, Config{})
 	if err := dst.Restore(data.Bytes()); err != nil {
 		t.Fatal(err)
+	}
+	if got := dst.Peek("a", 0); got.Status != GetMiss || got.LatestRev != last.Rev {
+		t.Fatalf("restored deleted latest: %+v", got)
 	}
 	want, err := src.Checkpoint()
 	if err != nil {

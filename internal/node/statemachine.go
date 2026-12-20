@@ -80,7 +80,7 @@ func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOp
 	case store.GetVersionNotFound:
 		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_VERSION_NOT_FOUND, LatestRev: res.LatestRev}, nil
 	default:
-		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_MISS}, nil
+		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_MISS, LatestRev: res.LatestRev}, nil
 	}
 }
 
@@ -241,7 +241,7 @@ func (m *StateMachine) Restore(data []byte) error {
 	if err := json.Unmarshal(data, &c); err != nil {
 		return err
 	}
-	if len(c.Store) == 0 && (c.Format == 1 || c.Format == 2) {
+	if len(c.Store) == 0 && c.Format >= 1 && c.Format <= 3 {
 		// Store checkpoints are bare; only V1 was supported for a legacy
 		// upgrade into a replication-configured group.
 		if !m.replication.Configured() || c.Format == 1 {

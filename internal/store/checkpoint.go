@@ -12,7 +12,7 @@ import (
 	"github.com/OraCache/oracache/internal/partition"
 )
 
-const checkpointFormat = 2
+const checkpointFormat = 3
 
 type checkpoint struct {
 	Format int    `json:"format"`
@@ -26,6 +26,7 @@ type checkpoint struct {
 type checkpointKey struct {
 	Key       string              `json:"key"`
 	Versions  []checkpointVersion `json:"versions"`
+	LatestRev uint64              `json:"latest_rev"`
 	ExpiresAt int64               `json:"expires_at"`
 }
 
@@ -43,6 +44,7 @@ func (s *Store) CaptureCheckpoint() func(context.Context, io.Writer) error {
 	type frozenKey struct {
 		key       string
 		versions  []Version
+		latestRev uint64
 		expiresAt int64
 	}
 	keys := make([]frozenKey, 0, len(s.entries))
@@ -53,6 +55,7 @@ func (s *Store) CaptureCheckpoint() func(context.Context, io.Writer) error {
 		keys = append(keys, frozenKey{
 			key:       e.key,
 			versions:  e.versions,
+			latestRev: e.latestRev,
 			expiresAt: e.expiresAt,
 		})
 	}
@@ -81,7 +84,7 @@ func (s *Store) CaptureCheckpoint() func(context.Context, io.Writer) error {
 			for _, v := range k.versions {
 				versions = append(versions, checkpointVersion{Rev: v.Rev, Data: v.Data})
 			}
-			data, err := json.Marshal(checkpointKey{Key: k.key, Versions: versions, ExpiresAt: k.expiresAt})
+			data, err := json.Marshal(checkpointKey{Key: k.key, Versions: versions, LatestRev: k.latestRev, ExpiresAt: k.expiresAt})
 			if err != nil {
 				return err
 			}
@@ -154,7 +157,7 @@ func (s *Store) WriteCheckpoint(w io.Writer) error {
 }
 
 func checkpointEntry(e *entry) checkpointKey {
-	k := checkpointKey{Key: e.key, Versions: make([]checkpointVersion, len(e.versions)), ExpiresAt: e.expiresAt}
+	k := checkpointKey{Key: e.key, Versions: make([]checkpointVersion, len(e.versions)), LatestRev: e.latestRev, ExpiresAt: e.expiresAt}
 	for i, v := range e.versions {
 		k.Versions[i] = checkpointVersion{Rev: v.Rev, Data: v.Data}
 	}
@@ -209,7 +212,7 @@ func (s *Store) restore(data []byte, mode checkpointRestoreMode, target *snapsho
 	if err := json.Unmarshal(data, &c); err != nil {
 		return fmt.Errorf("store: decode checkpoint: %w", err)
 	}
-	if c.Format != 1 && c.Format != checkpointFormat {
+	if c.Format < 1 || c.Format > checkpointFormat {
 		return fmt.Errorf("store: unsupported checkpoint format %d", c.Format)
 	}
 	if mode == importReplicationSnapshot {
@@ -258,6 +261,14 @@ func (s *Store) restore(data []byte, mode checkpointRestoreMode, target *snapsho
 			}
 			e.versions = append(e.versions, Version{Rev: v.Rev, Data: v.Data})
 		}
+		if c.Format < 3 {
+			// Legacy checkpoints only retained the surviving versions.
+			k.LatestRev = prev
+		}
+		if k.LatestRev < prev || k.LatestRev > c.Seq {
+			return fmt.Errorf("store: checkpoint entry %d has an invalid latest revision", i+1)
+		}
+		e.latestRev = k.LatestRev
 		e.size = e.computeSize()
 		used += e.size
 		e.elem = lru.PushBack(e)

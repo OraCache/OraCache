@@ -343,7 +343,7 @@ func (db profileSource) read(ctx context.Context, t *testing.T, site profileRegi
 		}
 		write, stop := context.WithTimeout(ctx, 5*time.Second)
 		defer stop()
-		put, err := site.api.Put(write, &pb.PutRequest{Key: key, Data: payload, ExpectedRev: proto.Uint64(0)})
+		put, err := site.api.Put(write, &pb.PutRequest{Key: key, Data: payload, ExpectedRev: proto.Uint64(res.GetLatestRev())})
 		if err != nil || put.GetServedBy().GetRegion() != "region-a" || put.GetRev() == 0 {
 			t.Fatalf("%s: cache-aside fill failed: RPC=%s", site.name, status.Code(err))
 		}

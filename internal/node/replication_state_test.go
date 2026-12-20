@@ -367,9 +367,8 @@ func TestSourceCheckpointIncludesQueueAndCounter(t *testing.T) {
 func TestRestoreSingleTargetCheckpointWithKeyReferences(t *testing.T) {
 	ctx := context.Background()
 	m := replicationMachine(t, true, 10)
-	if _, err := m.Put(ctx, &pb.PutRequest{Key: "key", Data: []byte("first")}); err != nil {
-		t.Fatal(err)
-	}
+	first := putReplicationKey(t, m, "key", []byte("first"))
+	latest := putReplicationKey(t, m, "key", []byte("second"))
 	storeData, err := m.s.Checkpoint()
 	if err != nil {
 		t.Fatal(err)
@@ -392,19 +391,46 @@ func TestRestoreSingleTargetCheckpointWithKeyReferences(t *testing.T) {
 	}
 	read := &rpb.ReadOutboxRequest{TargetRegion: "b"}
 	before, err := restored.ReadOutbox(read)
-	if err != nil || len(before.GetEntry().GetVersions()) != 1 || string(before.Entry.Versions[0].Data) != "first" {
+	if err != nil || len(before.GetEntry().GetVersions()) != 2 || string(before.Entry.Versions[0].Data) != "first" {
 		t.Fatal(before, err)
 	}
 	// A committed ACK from the previous format omitted the target region.
 	if _, err := restored.AckOutbox(&rpb.AckOutboxRequest{Id: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := restored.Put(ctx, &pb.PutRequest{Key: "key", Data: []byte("second")}); err != nil {
-		t.Fatal(err)
-	}
+	putReplicationKey(t, restored, "key", []byte("third"))
 	after, err := restored.ReadOutbox(read)
 	if err != nil || after.GetEntry().GetId() != 2 || after.Entry.GetMutation() != rpb.Mutation_MUTATION_PUT {
 		t.Fatal(after, err)
+	}
+
+	if err := restored.Restore(data); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restored.Delete(ctx, &pb.DeleteRequest{Key: "key", Rev: latest}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := restored.ReadOutbox(read)
+	if err != nil || out.GetEntry() != nil || !out.GetNeedsSnapshot() || !restored.replication.ReadPaused("b") {
+		t.Fatalf("expected snapshot instead of stale legacy history: %v, %v", out, err)
+	}
+	point, err := restored.BeginResync(&rpb.BeginResyncRequest{TargetRegion: "b", PreviousGeneration: out.Generation})
+	if err != nil || point.GetPosition() != 2 {
+		t.Fatal(point, err)
+	}
+	var snapshot bytes.Buffer
+	if err := restored.snapshots["b"].encode(ctx, &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	replica := replicationMachine(t, false, 10)
+	if err := replica.s.ImportReplicationSnapshot(snapshot.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if got := replica.s.Peek("key", 0); got.Status != store.GetMiss || got.LatestRev != latest {
+		t.Fatalf("replica resurrected deleted latest revision: %+v", got)
+	}
+	if got := replica.s.Peek("key", first); got.Status != store.GetHit || string(got.Version.Data) != "first" {
+		t.Fatalf("replica lost retained history: %+v", got)
 	}
 }
 

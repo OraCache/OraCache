@@ -275,7 +275,7 @@ func TestIdempotencyUpgradeRestoresRawStoreAndFormat2(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacyRaw := bytes.Replace(raw, []byte(`"format":2`), []byte(`"format":1`), 1)
+	legacyRaw := bytes.Replace(raw, []byte(`"format":3`), []byte(`"format":1`), 1)
 	for i, checkpoint := range [][]byte{legacyRaw, format2} {
 		restored := replicationMachine(t, true, 10)
 		if err := restored.Restore(checkpoint); err != nil {

@@ -37,15 +37,10 @@ func validKey(key string) error {
 	return nil
 }
 func latest(e *entry) uint64 {
-	var rev uint64
-	if e != nil {
-		for r := range e.versions {
-			if r > rev {
-				rev = r
-			}
-		}
+	if e == nil || len(e.versions) == 0 {
+		return 0
 	}
-	return rev
+	return e.sequence
 }
 func (s *Server) get(r *pb.GetRequest) *pb.GetResponse {
 	e := s.keys[r.Key]
@@ -59,6 +54,9 @@ func (s *Server) get(r *pb.GetRequest) *pb.GetResponse {
 	}
 	data, ok := e.versions[rev]
 	if !ok {
+		if r.Rev == 0 {
+			return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_MISS, LatestRev: last}
+		}
 		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_VERSION_NOT_FOUND, LatestRev: last}
 	}
 	return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_HIT, Rev: rev, LatestRev: last, Data: append([]byte(nil), data...)}

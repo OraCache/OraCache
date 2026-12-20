@@ -281,10 +281,11 @@ func TestChaosReplicationVersions(t *testing.T) {
 				t.Fatalf("duplicate delivery: grpc=%v watermark=%d, want %d", status.Code(err), out.GetAppliedId(), 1+pendingEvents)
 			}
 			r.measure("watermark_after_duplicate", out.GetAppliedId())
-			for _, region := range []struct {
+			regions := []struct {
 				name   string
 				client pb.CacheGatewayClient
-			}{{"region-a", s.a}, {"region-b", s.b}} {
+			}{{"region-a", s.a}, {"region-b", s.b}}
+			for _, region := range regions {
 				s.expectVersion(region.client, region.name, removed, 0, 0, pb.GetStatus_GET_STATUS_MISS, nil)
 				for i, rev := range revs {
 					if i == 0 || i == 2 { // dropped by retention, then explicitly deleted
@@ -295,7 +296,14 @@ func TestChaosReplicationVersions(t *testing.T) {
 				}
 				s.expectVersion(region.client, region.name, key, 0, revs[3], pb.GetStatus_GET_STATUS_HIT, values[3])
 			}
-			r.measure("retained_revisions", []uint64{revs[1], revs[3]})
+			remove(key, revs[3])
+			s.waitPending(0)
+			for _, region := range regions {
+				s.expectVersion(region.client, region.name, key, 0, revs[3], pb.GetStatus_GET_STATUS_MISS, nil)
+				s.expectVersion(region.client, region.name, key, revs[1], revs[3], pb.GetStatus_GET_STATUS_HIT, values[1])
+				s.expectVersion(region.client, region.name, key, revs[3], revs[3], pb.GetStatus_GET_STATUS_VERSION_NOT_FOUND, nil)
+			}
+			r.measure("retained_revisions", []uint64{revs[1]})
 			r.phase("retention, version delete, key delete and duplicate delivery verified")
 		}},
 	)
