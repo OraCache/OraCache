@@ -22,6 +22,27 @@ func (m snapshotTestMachine) CaptureCheckpoint() func(context.Context, io.Writer
 	return m.encode
 }
 
+func TestCheckpointRetainsLogTail(t *testing.T) {
+	n := Instance{storage: raft.NewMemoryStorage()}
+	entries := make([]raftpb.Entry, 501)
+	for i := range entries {
+		entries[i] = raftpb.Entry{Index: uint64(i + 1), Term: 1}
+	}
+	if err := n.storage.Append(entries); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ index, first uint64 }{{500, 1}, {501, 2}} {
+		if err := n.finishCheckpoint(checkpointResult{index: tc.index}); err != nil {
+			t.Fatal(err)
+		}
+		first, _ := n.storage.FirstIndex()
+		snap, _ := n.storage.Snapshot()
+		if first != tc.first || snap.Metadata.Index != tc.index {
+			t.Fatalf("checkpoint %d: first=%d snapshot=%d", tc.index, first, snap.Metadata.Index)
+		}
+	}
+}
+
 func TestRegisterCapturedIndexAndCompactOnlyAfterSuccess(t *testing.T) {
 	for _, mode := range []string{"success", "encode-error", "wire-limit"} {
 		t.Run(mode, func(t *testing.T) {
@@ -73,7 +94,7 @@ func TestRegisterCapturedIndexAndCompactOnlyAfterSuccess(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || n.applied != 3 || n.snapshotIndex != 2 || first != 3 || snap.Metadata.Index != 2 || snap.Metadata.Term != 1 || !slices.Equal(snap.Metadata.ConfState.Voters, []uint64{1}) {
+			if err != nil || n.applied != 3 || n.snapshotIndex != 2 || first != 1 || snap.Metadata.Index != 2 || snap.Metadata.Term != 1 || !slices.Equal(snap.Metadata.ConfState.Voters, []uint64{1}) {
 				t.Fatalf("wrong snapshot: %v %+v first=%d", err, snap.Metadata, first)
 			}
 			var meta snapshotMetadata

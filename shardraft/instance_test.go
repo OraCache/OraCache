@@ -223,10 +223,10 @@ func TestPartitionAndSnapshotCatchup(t *testing.T) {
 	}
 	leader := c.leader(t, oldID)
 	var last *pb.PutResponse
-	for i := 0; i < 24; i++ {
+	for i := range 524 {
 		last = put(t, leader, "key", fmt.Sprintf("value-%d", i))
 	}
-	eventually(t, "leader compacted log", func() bool { return leader.Status().SnapshotIndex > old.Status().AppliedIndex })
+	eventually(t, "leader compacted log", func() bool { return leader.Status().SnapshotIndex > old.Status().AppliedIndex+500 })
 	for _, n := range c.nodes {
 		if n != old {
 			c.network.Cut(old.Status().GroupID, oldID, n.Status().PeerID, false)
@@ -235,7 +235,7 @@ func TestPartitionAndSnapshotCatchup(t *testing.T) {
 	eventually(t, "old leader restored snapshot and caught up", func() bool {
 		backend := c.caches[oldID-1]
 		g, _ := backend.Get(context.Background(), &pb.GetRequest{Key: "key"})
-		return backend.restores.Load() > 0 && g.Rev == last.Rev && string(g.Data) == "value-23"
+		return backend.restores.Load() > 0 && g.Rev == last.Rev && string(g.Data) == "value-523"
 	})
 }
 

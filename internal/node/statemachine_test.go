@@ -253,13 +253,13 @@ func TestLaggingFollowerRestoresStoreSnapshot(t *testing.T) {
 		}
 	}
 	val := bytes.Repeat([]byte("y"), 100)
-	for i := 0; i < 30; i++ {
+	for i := range 530 {
 		if _, err := leader.Put(ctx, &pb.PutRequest{Key: fmt.Sprintf("k%d", i%4), Data: val}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	eventually(t, "leader compacted its log beyond the lagging follower", func() bool {
-		return leader.Status().SnapshotIndex > c.nodes[lagID-1].Status().AppliedIndex
+		return leader.Status().SnapshotIndex > c.nodes[lagID-1].Status().AppliedIndex+500
 	})
 	for _, n := range c.nodes {
 		if id := n.Status().PeerID; id != lagID {

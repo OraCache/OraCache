@@ -160,8 +160,21 @@ func (n *Instance) finishCheckpoint(r checkpointResult) error {
 	if _, err := n.storage.CreateSnapshot(r.index, &r.conf, r.data); err != nil {
 		return err
 	}
-	if err := n.storage.Compact(r.index); err != nil {
+	// Let slightly lagging followers replay entries instead of fetching the whole store.
+	const retain = 500
+	compact := r.index - min(r.index, retain)
+	if n.awaitingBootstrapCheckpoint() {
+		// A prepared seed contains data that was never in the log.
+		compact = r.index
+	}
+	first, err := n.storage.FirstIndex()
+	if err != nil {
 		return err
+	}
+	if compact >= first {
+		if err := n.storage.Compact(compact); err != nil {
+			return err
+		}
 	}
 	n.snapshotIndex = r.index
 	n.lastCheckpoint = CheckpointStats{Index: r.index, Bytes: len(r.data), StartUnixNano: r.start.UnixNano(), EndUnixNano: time.Now().UnixNano(), CaptureNanos: r.capture.Nanoseconds()}

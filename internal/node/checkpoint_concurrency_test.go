@@ -135,10 +135,10 @@ func TestCheckpointDuringRaftTraffic(t *testing.T) {
 				}
 				return false
 			})
-			for rev := 17; rev <= 40; rev++ {
+			for rev := 17; rev <= 540; rev++ {
 				put(next, rev)
 			}
-			eventually(t, "new leader compacted beyond old log", func() bool { return next.Status().SnapshotIndex > l.Status().AppliedIndex })
+			eventually(t, "new leader compacted beyond old log", func() bool { return next.Status().SnapshotIndex > l.Status().AppliedIndex+500 })
 			cut(false)
 			eventually(t, "remote snapshot installed while old encoder is paused", func() bool {
 				return l.Status().SnapshotIndex > 20 && l.Status().AppliedIndex == next.Status().AppliedIndex
@@ -146,7 +146,7 @@ func TestCheckpointDuringRaftTraffic(t *testing.T) {
 			remote := l.Status().SnapshotIndex
 			close(m.release)
 			<-m.finished
-			for rev := 41; rev <= 52; rev++ {
+			for rev := 541; rev <= 552; rev++ {
 				put(next, rev)
 			}
 			want, err := c.stores[next.Status().PeerID-1].Checkpoint()

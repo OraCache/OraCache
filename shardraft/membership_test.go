@@ -64,8 +64,17 @@ func promoteWhenCaughtUp(t *testing.T, leader *shardraft.Instance, op shardraft.
 }
 
 func TestAddLearnerLogAndSnapshot(t *testing.T) {
-	for _, snapshots := range []uint64{1000, 8} {
-		t.Run(fmt.Sprintf("snapshot_entries_%d", snapshots), func(t *testing.T) {
+	for _, tc := range []struct {
+		snapshots uint64
+		writes    int
+		restore   bool
+	}{
+		{1000, 24, false}, // no checkpoint
+		{8, 24, false},    // checkpoint, but all entries retained
+		{8, 524, true},    // log prefix compacted
+	} {
+		snapshots := tc.snapshots
+		t.Run(fmt.Sprintf("snapshot_entries_%d_writes_%d", snapshots, tc.writes), func(t *testing.T) {
 			c := &cluster{network: shardraft.NewMemoryNetwork()}
 			for id := uint64(1); id <= 3; id++ {
 				cfg := testConfig(id, 3)
@@ -82,8 +91,13 @@ func TestAddLearnerLogAndSnapshot(t *testing.T) {
 				runNode(t, n)
 			}
 			leader := c.leader(t, 0)
-			for i := 0; i < 24; i++ {
+			for i := range tc.writes {
 				put(t, leader, "before-join", fmt.Sprint(i))
+			}
+			if snapshots <= uint64(tc.writes) {
+				eventually(t, "published checkpoint before join", func() bool {
+					return leader.Status().SnapshotIndex >= uint64(tc.writes)-snapshots
+				})
 			}
 			joining, backend := joinNode(t, c, 4, snapshots)
 			group := joining.Status().GroupID
@@ -130,13 +144,13 @@ func TestAddLearnerLogAndSnapshot(t *testing.T) {
 			if _, err := joining.Get(context.Background(), &pb.GetRequest{Key: "before-join"}); status.Code(err) != codes.Unavailable {
 				t.Fatalf("learner served local read: %v", err)
 			}
-			if (backend.restores.Load() > 0) != (snapshots == 8) {
+			if (backend.restores.Load() > 0) != tc.restore {
 				t.Fatalf("unexpected restore count %d", backend.restores.Load())
 			}
 			promoteWhenCaughtUp(t, leader, promote)
 			eventually(t, "promoted node serves applied data", func() bool {
 				got, err := joining.Get(context.Background(), &pb.GetRequest{Key: "before-join"})
-				return err == nil && string(got.GetData()) == "23" && joining.Status().Ready && !joining.Status().IsLearner
+				return err == nil && string(got.GetData()) == fmt.Sprint(tc.writes-1) && joining.Status().Ready && !joining.Status().IsLearner
 			})
 			leader.Close()
 			next := c.leader(t, leader.Status().PeerID)
@@ -160,7 +174,7 @@ func TestReplaceLostNodeWithTwoSurvivors(t *testing.T) {
 	}
 	put(t, leader, "confirmed", "survives")
 	lost.Close()
-	for i := 0; i < 24; i++ {
+	for i := range 524 {
 		put(t, leader, "after-loss", fmt.Sprint(i))
 	}
 	op := shardraft.MembershipChange{OperationID: "replace-lost", Action: "replace", PeerID: 4, RemoveID: lost.Status().PeerID}

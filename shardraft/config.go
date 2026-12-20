@@ -85,7 +85,8 @@ type Config struct {
 	// Zero delegates validation to the caller, which can use dynamic routing.
 	PartitionCount uint32
 	// SnapshotEntries triggers an in-memory checkpoint and log compaction.
-	// Zero selects the default (1000 applied entries).
+	// Zero selects the default (1000 applied entries). Normal checkpoints
+	// retain up to 500 preceding log entries for follower catch-up.
 	SnapshotEntries uint64
 	// SnapshotOnBootstrap checkpoints a prepared state machine before the first
 	// learner joins a fresh, single-voter group.
