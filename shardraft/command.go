@@ -8,6 +8,7 @@ import (
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	rpb "github.com/OraCache/oracache/gen/replication/v1"
+	bpb "github.com/OraCache/oracache/gen/sharding/v1"
 	spb "github.com/OraCache/oracache/gen/shardraft/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -42,6 +43,8 @@ const (
 	// Appended after the existing version-1 operations; do not reuse IDs 9–12.
 	opEnableIdempotency
 	opExpireIdempotency
+	opBucketQuery
+	opBucketCommand
 )
 
 // A versioned 18-byte header precedes the unmodified protobuf request:
@@ -77,7 +80,7 @@ func decodeCommand(data []byte) (operation, requestID, []byte, error) {
 		}
 	case opPut, opDelete, opBatchPut, opAckOutbox, opReplicate,
 		opBeginResync, opConfirmSnapshot, opInstallSnapshot,
-		opPutWithExpiration, opBatchPutWithExpiration, opTouchBatch, opExpire, opEnableIdempotency, opExpireIdempotency:
+		opPutWithExpiration, opBatchPutWithExpiration, opTouchBatch, opExpire, opEnableIdempotency, opExpireIdempotency, opBucketCommand:
 	default:
 		return 0, id, nil, fmt.Errorf("invalid replicated operation %d", op)
 	}
@@ -139,6 +142,10 @@ func decodeRequest(op operation, data []byte) (proto.Message, error) {
 		message = &spb.TouchBatchRequest{}
 	case opExpire:
 		message = &spb.ExpireRequest{}
+	case opBucketQuery:
+		message = &bpb.Query{}
+	case opBucketCommand:
+		message = &bpb.Command{}
 	default:
 		return nil, fmt.Errorf("unknown operation")
 	}
@@ -156,6 +163,20 @@ func validateRequest(message proto.Message) error {
 		return bad()
 	}
 	switch r := message.(type) {
+	case *bpb.Query:
+		if r.Request == nil {
+			return status.Error(codes.InvalidArgument, "empty bucket query")
+		}
+	case *bpb.Command:
+		if put := r.GetPut(); put != nil {
+			return validateRequest(put)
+		}
+		if del := r.GetDelete(); del != nil {
+			return validateRequest(del)
+		}
+		if r.Request == nil {
+			return status.Error(codes.InvalidArgument, "empty bucket command")
+		}
 	case *rpb.ReadOutboxRequest:
 	case *rpb.AckOutboxRequest:
 		if r.Id == 0 {
@@ -284,6 +305,16 @@ func (n *Instance) execute(message proto.Message) (response proto.Message, err e
 	}()
 	ctx := context.Background()
 	switch r := message.(type) {
+	case *bpb.Query:
+		if sm, ok := n.cache.(BucketStateMachine); ok {
+			return sm.ReadBucket(r)
+		}
+		return nil, status.Error(codes.FailedPrecondition, "sharding is not configured")
+	case *bpb.Command:
+		if sm, ok := n.cache.(BucketStateMachine); ok {
+			return sm.ApplyBucket(r)
+		}
+		return nil, status.Error(codes.FailedPrecondition, "sharding is not configured")
 	case *rpb.ReadOutboxRequest:
 		if sm, ok := n.cache.(ReplicationStateMachine); ok {
 			return sm.ReadOutbox(r)
@@ -334,11 +365,19 @@ func (n *Instance) execute(message proto.Message) (response proto.Message, err e
 		}
 		return out, nil
 	case *pb.BatchPutRequest:
+		// Validate all bucket owners in the same apply before the first Put.
+		if sm, ok := n.cache.(interface {
+			CheckBatch(*pb.BatchPutRequest) error
+		}); ok {
+			if err := sm.CheckBatch(r); err != nil {
+				return nil, err
+			}
+		}
 		out := &pb.BatchPutResponse{Items: make([]*pb.PutResponse, 0, len(r.Items))}
 		for _, item := range r.Items {
 			response, err := n.cache.Put(ctx, item)
 			if err != nil {
-				return nil, err
+				return nil, BatchPutError(out.Items, err)
 			}
 			if response == nil {
 				return nil, fmt.Errorf("cache returned a nil Put response")

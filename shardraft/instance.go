@@ -2,6 +2,7 @@ package shardraft
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -23,14 +24,15 @@ type result struct {
 	err        error
 }
 type request struct {
-	ctx        context.Context
-	op         operation
-	data       []byte
-	idempotent bool
-	reply      chan result
-	change     *MembershipChange
-	capability bool
-	proof      *idempotencyProof
+	ctx            context.Context
+	op             operation
+	data           []byte
+	idempotent     bool
+	reply          chan result
+	change         *MembershipChange
+	capability     bool
+	proof          *idempotencyProof
+	learnerChecked bool
 }
 type pendingRequest struct {
 	request
@@ -59,6 +61,7 @@ type heartbeatSnapshot struct {
 // by Run. An Instance is single-use: restarting without term/vote is unsafe.
 type Instance struct {
 	cfg              Config
+	wireGroup        string
 	cache            StateMachine
 	transport        Transport
 	raw              *raft.RawNode
@@ -97,6 +100,7 @@ type Instance struct {
 	clockAnchor        time.Time
 	workerCtx          context.Context
 	workers            sync.WaitGroup
+	deferredFor        uint64
 }
 
 // NewInstance bootstraps a group, or prepares an empty joining member.
@@ -126,6 +130,11 @@ func NewInstance(cfg Config, cache StateMachine, transport Transport) (*Instance
 		}
 	}
 
+	if sm, ok := cache.(interface{ ValidateCheckpointBudget(int64) error }); ok {
+		if err := sm.ValidateCheckpointBudget(cfg.MaxWireBytes - wireOverhead - membershipReserve); err != nil {
+			return nil, fmt.Errorf("MaxWireBytes=%d too small: %w", cfg.MaxWireBytes, err)
+		}
+	}
 	storage := raft.NewMemoryStorage()
 	raw, err := raft.NewRawNode(&raft.Config{
 		ID: cfg.PeerID, Storage: storage,
@@ -139,13 +148,16 @@ func NewInstance(cfg Config, cache StateMachine, transport Transport) (*Instance
 		return nil, err
 	}
 	n := &Instance{
-		cfg: cfg, cache: cache, transport: transport, raw: raw, storage: storage, clockAnchor: time.Now(),
+		cfg: cfg, wireGroup: cfg.GroupID, cache: cache, transport: transport, raw: raw, storage: storage, clockAnchor: time.Now(),
 		peers: make(map[uint64]Peer), requests: make(chan request),
 		incoming: make(chan raftpb.Message, 64), deliveries: make(chan delivery, 64),
 		outbound: make(map[uint64]chan outgoing), stop: make(chan struct{}), done: make(chan struct{}),
 		pending: make(map[requestID]*pendingRequest),
 		removed: make(map[uint64]bool), operations: make(map[string]membershipRecord),
 		membershipEvents: make(chan struct{}, 1),
+	}
+	if sm, ok := cache.(ConfiguredStateMachine); ok {
+		n.wireGroup = fmt.Sprintf("%s/fsm/%x/%d", cfg.GroupID, sha256.Sum256([]byte(sm.RaftConfig())), cfg.MaxWireBytes)
 	}
 	initial := make([]raft.Peer, 0, len(cfg.Peers))
 	for _, p := range cfg.Peers {
@@ -340,8 +352,8 @@ func (n *Instance) Close() error {
 // Step is the receiving transport boundary. It accepts only messages addressed
 // to this peer from configured peers in this group, never local control messages.
 func (n *Instance) Step(ctx context.Context, group string, data []byte) error {
-	if group != n.cfg.GroupID {
-		return status.Error(codes.InvalidArgument, "wrong Raft group")
+	if group != n.wireGroup {
+		return status.Error(codes.InvalidArgument, "wrong Raft group or incompatible FSM configuration")
 	}
 	if int64(len(data)) > n.cfg.MaxWireBytes {
 		return status.Error(codes.ResourceExhausted, "Raft message too large")
@@ -380,7 +392,7 @@ func (n *Instance) sendLoop(ctx context.Context, peer uint64, queue <-chan outgo
 				timeout = n.cfg.SnapshotSendTimeout
 			}
 			attempt, cancel := context.WithTimeout(ctx, timeout)
-			err := n.transport.Send(attempt, n.cfg.GroupID, peer, m.data)
+			err := n.transport.Send(attempt, n.wireGroup, peer, m.data)
 			cancel()
 			if err != nil && ctx.Err() == nil && n.cfg.Observer != nil {
 				n.cfg.Observer.RecordSendError()
@@ -400,7 +412,7 @@ func (n *Instance) accept(r request) {
 		return
 	}
 	if len(n.pending) >= n.cfg.MaxPending {
-		r.reply <- result{err: status.Error(codes.ResourceExhausted, "too many pending requests")}
+		r.reply <- result{err: errPendingFull}
 		return
 	}
 	s := n.raw.BasicStatus()
@@ -413,7 +425,7 @@ func (n *Instance) accept(r request) {
 		return
 	}
 	localRead := r.op == opGet || r.op == opBatchGet
-	read := localRead || r.op == opReadOutbox || r.op == opProbeSnapshot
+	read := localRead || r.op == opReadOutbox || r.op == opProbeSnapshot || r.op == opBucketQuery
 	if localRead && n.cfg.ReadMode == Local {
 		if s.Lead == 0 || n.applied < s.Commit {
 			r.reply <- result{err: unavailable("replica is not ready")}
@@ -456,7 +468,7 @@ func (n *Instance) accept(r request) {
 		n.raw.ReadIndex(id[:])
 	} else if err := n.raw.Propose(encodeCommand(r.op, id, r.data)); err != nil {
 		delete(n.pending, id)
-		r.reply <- result{err: status.Error(codes.ResourceExhausted, "Raft rejected proposal")}
+		r.reply <- result{err: errProposalDropped}
 	}
 }
 

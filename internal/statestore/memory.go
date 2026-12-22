@@ -125,11 +125,11 @@ func (s *MemoryStore) Config(ctx context.Context) (Snapshot, error) {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	var config *cpconfig.Config
-	if s.snapshot.Config != nil {
-		config = s.snapshot.Config.Clone()
+	out := Snapshot{Revision: s.snapshot.Revision, Config: s.snapshot.Config.Clone()}
+	for _, m := range s.memberships {
+		out.AppliedMemberships = append(out.AppliedMemberships, m.Clone())
 	}
-	return Snapshot{Revision: s.snapshot.Revision, Config: config}, nil
+	return out, nil
 }
 
 // ApplyConfig реализует Store.
@@ -142,13 +142,8 @@ func (s *MemoryStore) ApplyConfig(ctx context.Context, config *cpconfig.Config) 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.snapshot.Config != nil {
-		if config.Revision <= s.snapshot.Revision {
-			return fmt.Errorf("%w: have %d, got %d", cpconfig.ErrStaleRevision, s.snapshot.Revision, config.Revision)
-		}
-		if config.PartitionCount != s.snapshot.Config.PartitionCount {
-			return fmt.Errorf("%w: have %d, got %d", cpconfig.ErrPartitionCountChanged, s.snapshot.Config.PartitionCount, config.PartitionCount)
-		}
+	if err := validateConfigTransition(s.snapshot, config); err != nil {
+		return err
 	}
 	for key, m := range s.memberships {
 		if assignment, ok := config.Assignment(key.region, key.partition); !ok || (assignment.GroupID != "" && assignment.GroupID != m.GroupID) {
@@ -350,10 +345,8 @@ func acceptedMemberships(config *cpconfig.Config, current map[groupKey]cpconfig.
 			}
 		}
 
-		copyOf := *m
+		copyOf := m.Clone()
 		copyOf.Term = p.Term
-		copyOf.Members = append([]cpconfig.GroupMember(nil), m.Members...)
-		copyOf.RemovedIDs = append([]uint64(nil), m.RemovedIDs...)
 		updates[key] = copyOf
 	}
 	return updates, nil

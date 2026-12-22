@@ -72,7 +72,7 @@ func TestPartitionedFileWarmup(t *testing.T) {
 	t.Run("BatchPut", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 		defer cancel()
-		cluster := newPartitionedWarmupCluster(t, ctx, budget, "", network.outbox)
+		cluster := newPartitionedWarmupCluster(t, ctx, budget, "", network.outbox, false)
 		cluster.startGroups(t, ctx, nil)
 		cluster.openGateway(t, ctx, warmup.Manifest{})
 
@@ -165,7 +165,7 @@ func TestPartitionedFileWarmup(t *testing.T) {
 		for _, part := range manifest.Partitions {
 			encoded += part.Size
 		}
-		cluster := newPartitionedWarmupCluster(t, ctx, budget, manifest.Generation, network.outbox)
+		cluster := newPartitionedWarmupCluster(t, ctx, budget, manifest.Generation, network.outbox, false)
 		var sources [2]*httptest.Server
 		for r := range sources {
 			sources[r] = servePartitionedWarmupBundle(bundle, network.from[r])
@@ -221,6 +221,11 @@ func TestPartitionedFileWarmup(t *testing.T) {
 }
 
 func TestSnapshotWarmupWithIdempotencyAndReplication(t *testing.T) {
+	t.Run("fixed", func(t *testing.T) { checkSnapshotWarmup(t, false) })
+	t.Run("buckets", func(t *testing.T) { checkSnapshotWarmup(t, true) })
+}
+
+func checkSnapshotWarmup(t *testing.T, buckets bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	const budget = 20 << 10 // Two 8 KiB keys per Partition.
@@ -248,7 +253,7 @@ func TestSnapshotWarmupWithIdempotencyAndReplication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cluster := newPartitionedWarmupCluster(t, ctx, budget, manifest.Generation, warmupLink{})
+	cluster := newPartitionedWarmupCluster(t, ctx, budget, manifest.Generation, warmupLink{}, buckets)
 	for i := range cluster.groups[:warmupTestPartitions] {
 		for j := range cluster.groups[i].configs {
 			cfg := &cluster.groups[i].configs[j]
@@ -339,7 +344,7 @@ func TestPartitionedWarmupGateRejectsMissingOutgoingReplication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cluster := newPartitionedWarmupCluster(t, ctx, budget, manifest.Generation, warmupLink{})
+	cluster := newPartitionedWarmupCluster(t, ctx, budget, manifest.Generation, warmupLink{}, false)
 	broken := &cluster.groups[0]
 	for i := range broken.configs {
 		broken.configs[i].Replication.TargetRegions = nil
@@ -427,15 +432,12 @@ type partitionedWarmupStages struct {
 	ready                                 time.Time
 }
 
-func newPartitionedWarmupCluster(t *testing.T, ctx context.Context, budget int64, generation string, outbox warmupLink) *partitionedWarmupCluster {
+func newPartitionedWarmupCluster(t *testing.T, ctx context.Context, budget int64, generation string, outbox warmupLink, buckets bool) *partitionedWarmupCluster {
 	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	memory := statestore.NewMemory()
 	cpListener := raftTestListener(t)
 	cpServer := grpc.NewServer()
-	cpb.RegisterControlPlaneAPIServer(cpServer, cpapi.New(memory, cpapi.WithLogger(logger)))
-	go cpServer.Serve(cpListener)
-	t.Cleanup(cpServer.Stop)
 	config := &cpconfig.Config{Revision: 1, PartitionCount: warmupTestPartitions,
 		Regions: []cpconfig.Region{{ID: "a", Role: cpconfig.RegionRoleMaster}, {ID: "b", Role: cpconfig.RegionRoleSlave}}}
 	cluster := &partitionedWarmupCluster{generation: generation, logger: logger, cp: cpb.NewControlPlaneAPIClient(raftTestClient(t, cpListener)), store: memory}
@@ -488,9 +490,26 @@ func newPartitionedWarmupCluster(t *testing.T, ctx context.Context, budget int64
 			}
 		}
 	}
+	if buckets {
+		config.BucketCount = partition.DefaultCount
+		for i := range cluster.groups {
+			for j := range cluster.groups[i].configs {
+				cfg := &cluster.groups[i].configs[j]
+				cfg.BucketRouting, cfg.InitialShards = true, warmupTestPartitions
+			}
+		}
+	}
 	if err := memory.ApplyConfig(ctx, config); err != nil {
 		t.Fatal(err)
 	}
+	api := cpapi.New(memory, cpapi.WithLogger(logger))
+	cpb.RegisterControlPlaneAPIServer(cpServer, api)
+	if err := api.RegisterShards(ctx, cpServer); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(api.Close)
+	go cpServer.Serve(cpListener)
+	t.Cleanup(cpServer.Stop)
 	t.Cleanup(func() {
 		for _, g := range cluster.groups {
 			for _, stop := range g.stops {

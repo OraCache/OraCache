@@ -8,7 +8,9 @@ import (
 	"net/http"
 
 	"github.com/OraCache/oracache/shardraft"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 )
 
@@ -33,8 +35,17 @@ func (n *Node) Replace(ctx context.Context, operationID string, oldPeerID, learn
 }
 
 func (n *Node) ChangeMembership(ctx context.Context, c shardraft.MembershipChange) (*shardraft.MembershipResult, error) {
-	if c.Action == "add-learner" && (c.Peer.NodeID == "" || c.Peer.Address == "" || c.Peer.RaftAddress == "") {
-		return nil, status.Error(codes.InvalidArgument, "peer needs node_id, address and raft_address")
+	if c.Action == "add-learner" {
+		if c.Peer.NodeID == "" || c.Peer.Address == "" || c.Peer.RaftAddress == "" {
+			return nil, status.Error(codes.InvalidArgument, "peer needs node_id, address and raft_address")
+		}
+		// NewClient parses the advertised gRPC target without dialing it.
+		// The separate Raft probe only checks the peer's HTTP endpoint.
+		conn, err := grpc.NewClient(c.Peer.Address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "invalid learner gRPC address: %v", err)
+		}
+		_ = conn.Close()
 	}
 	return n.inst.ChangeMembership(ctx, c)
 }

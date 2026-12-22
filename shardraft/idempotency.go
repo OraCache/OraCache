@@ -8,6 +8,7 @@ import (
 	"time"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
+	bpb "github.com/OraCache/oracache/gen/sharding/v1"
 	spb "github.com/OraCache/oracache/gen/shardraft/v1"
 	"github.com/OraCache/oracache/internal/partition"
 	"go.etcd.io/raft/v3"
@@ -51,6 +52,11 @@ func HasIdempotencyKey(req any) bool {
 
 func idempotencyRequest(req any) any {
 	switch r := req.(type) {
+	case *bpb.Command:
+		if r.GetPut() != nil {
+			return r.GetPut()
+		}
+		return r.GetDelete()
 	case *spb.PutWithExpirationRequest:
 		return r.GetRequest()
 	case *spb.BatchPutWithExpirationRequest:

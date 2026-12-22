@@ -17,7 +17,7 @@ type IdempotencyConfig struct {
 	MaxBytes int64 // zero selects 8 MiB
 }
 
-func (c IdempotencyConfig) policy(wire int64, sc store.Config, rc replication.Config) (string, int64, error) {
+func (c IdempotencyConfig) policy(wire int64, sc store.Config, rc replication.Config, buckets bool) (string, int64, error) {
 	if !c.Enabled {
 		return "", 0, nil
 	}
@@ -37,13 +37,16 @@ func (c IdempotencyConfig) policy(wire int64, sc store.Config, rc replication.Co
 	if wire <= reserved {
 		return "", 0, fmt.Errorf("idempotency: registry budget exceeds Raft snapshot limit")
 	}
-	remaining := wire - reserved
-	if sc.MaxBytes > remaining/6 {
-		return "", 0, fmt.Errorf("idempotency: Store and registry budgets exceed Raft snapshot limit")
-	}
-	remaining -= 6 * sc.MaxBytes
-	if len(rc.TargetRegions) != 0 && rc.OutboxBytesLimit > remaining {
-		return "", 0, fmt.Errorf("idempotency: outbox budget exceeds Raft snapshot limit")
+	// Bucket snapshots use base64 keys and a protobuf envelope. Their
+	// own ValidateCheckpointBudget accounts for all three components.
+	if !buckets {
+		remaining := wire - reserved
+		if sc.MaxBytes > remaining/6 {
+			return "", 0, fmt.Errorf("idempotency: Store and registry budgets exceed Raft snapshot limit")
+		}
+		if len(rc.TargetRegions) != 0 && rc.OutboxBytesLimit > remaining-6*sc.MaxBytes {
+			return "", 0, fmt.Errorf("idempotency: outbox budget exceeds Raft snapshot limit")
+		}
 	}
 	// Keep the v1 fingerprint used by existing groups and snapshots. The
 	// legacy field retains its original default. Routing uses the CP view.

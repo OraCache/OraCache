@@ -14,10 +14,14 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
+	cpb "github.com/OraCache/oracache/gen/controlplane/v1"
 	"github.com/OraCache/oracache/internal/node"
 	"github.com/OraCache/oracache/internal/partition"
 	"github.com/OraCache/oracache/shardraft"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 type peerFlags []node.Peer
@@ -74,7 +78,7 @@ func main() {
 	flag.StringVar(&readMode, "read-mode", "linearizable", "linearizable (leader ReadIndex) or local (possibly stale)")
 	flag.IntVar(&cfg.Store.MaxVersions, "max-versions", 0, "versions kept per key (0: store default)")
 	flag.Int64Var(&cfg.Store.MaxBytes, "max-bytes", 0, "store budget in bytes (0: 1280 MiB)")
-	flag.DurationVar(&cfg.TTL, "ttl", node.DefaultTTL, "shared sliding key TTL in the master region; whole milliseconds, e.g. 30s or 5m")
+	flag.DurationVar(&cfg.TTL, "ttl", 0, "sliding key TTL in the master region (defaults to "+node.DefaultTTL.String()+")")
 	flag.Int64Var(&cfg.MaxRaftWireBytes, "max-raft-wire-bytes", 0, "Raft message limit in bytes (0: 2 GiB)")
 	flag.DurationVar(&cfg.TickInterval, "tick", 0, "Raft tick (0: default 100ms)")
 	flag.IntVar(&cfg.ElectionTicks, "election-ticks", 0, "Raft election ticks (0: default 10)")
@@ -110,15 +114,48 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	cfg.Logger = logger
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if cfg.CPAddr != "" {
+		initial, err := initialShards(ctx, cfg.CPAddr, cfg.NodeID)
+		if err != nil {
+			logger.Error("discover storage topology", "error", err)
+			os.Exit(1)
+		}
+		cfg.BucketRouting, cfg.InitialShards = initial > 0, initial
+	}
 	n, err := node.New(cfg)
 	if err != nil {
 		logger.Error("configure node", "error", err)
 		os.Exit(2)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	if err := n.Run(ctx); err != nil {
 		logger.Error("node stopped", "error", err)
 		os.Exit(1)
 	}
+}
+
+// The FSM and its checkpoint format must be fixed before Raft starts.
+// GetConfig serves the catalog before the first storage heartbeat.
+func initialShards(parent context.Context, address, nodeID string) (uint32, error) {
+	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableServiceConfig())
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+	defer cancel()
+	cfg, err := cpb.NewControlPlaneAPIClient(conn).GetConfig(ctx, &cpb.GetConfigRequest{
+		NodeId: nodeID, Kind: cpb.AgentKind_AGENT_KIND_STORAGE_NODE,
+	}, grpc.WaitForReady(true))
+	if err != nil {
+		return 0, err
+	}
+	if cfg.Config == nil {
+		return 0, errors.New("cannot select storage routing mode before Control Plane publishes the initial catalog")
+	}
+	if cfg.Topology == nil {
+		return 0, nil
+	}
+	return max(1, cfg.Topology.InitialShards), nil
 }

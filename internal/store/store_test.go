@@ -298,33 +298,57 @@ func TestPutAdmissionPreservesStateOnRejection(t *testing.T) {
 	}
 	refused := errors.New("outbox cannot hold the eviction and write")
 	calls := 0
-	admit := func(evicted []string, trimmed []uint64, rev uint64) error {
+	admit := func(p PutPlan) error {
 		calls++
-		if !slices.Equal(evicted, []string{"b"}) || len(trimmed) != 0 || rev != 3 {
-			t.Fatalf("evicted = %v, trimmed = %v, rev = %d", evicted, trimmed, rev)
+		if !slices.Equal(p.Evicted, []string{"b"}) || len(p.Trimmed) != 0 || p.Rev != 3 {
+			t.Fatalf("unexpected plan: %+v", p)
 		}
-		return refused
+		if calls == 1 {
+			return refused
+		}
+		return nil
 	}
-	if _, err := s.PutWithAdmission("a", data, nil, admit); !errors.Is(err, refused) {
+	if _, err := s.PutPlanned("a", data, nil, 0, admit); !errors.Is(err, refused) {
 		t.Fatalf("admission error = %v", err)
 	}
 	after, err := s.Checkpoint()
 	if err != nil || !bytes.Equal(before, after) || calls != 1 {
 		t.Fatalf("rejected write changed values, rev or LRU: calls=%d, err=%v", calls, err)
 	}
-	result, err := s.PutWithAdmission("a", data, nil, func(evicted []string, trimmed []uint64, rev uint64) error {
-		if !slices.Equal(evicted, []string{"b"}) || len(trimmed) != 0 || rev != 3 {
-			t.Fatalf("retry planned different changes: evicted = %v, trimmed = %v, rev = %d", evicted, trimmed, rev)
-		}
-		return nil
-	})
-	if err != nil || result.Status != PutOK || result.Rev != 3 || s.Peek("b", 0).Status != GetMiss {
+	result, err := s.PutPlanned("a", data, nil, 0, admit)
+	if err != nil || calls != 2 || result.Status != PutOK || result.Rev != 3 || s.Peek("b", 0).Status != GetMiss {
 		t.Fatal(result, err)
 	}
 	if s.Peek("a", 1).Status != GetHit || s.Peek("a", 3).Status != GetHit {
 		t.Fatal("admitted update lost retained versions")
 	}
 	checkInvariants(t, s)
+}
+
+func TestBatchProjectsImportOnlyForFinalLRU(t *testing.T) {
+	cfg := Config{MaxBytes: 400, MaxValueBytes: 180, MaxVersions: 1}
+	s, incoming := newStore(t, cfg), newStore(t, cfg)
+	put(t, s, "a", "1", nil)
+	put(t, s, "b", "2", nil)
+	put(t, incoming, "seed", string(make([]byte, 180)), nil)
+	if err := s.ReserveImport(incoming, true); err != nil {
+		t.Fatal(err)
+	}
+	// Only the newest resident fits after activation. Each write changes it.
+	_, err := s.PutBatchPlanned([]Write{{Key: "a"}, {Key: "b"}}, 100, func(plans []PutPlan, onImport []string) error {
+		for _, p := range plans {
+			if len(p.OnImport) != 0 {
+				t.Fatal("batch retained an intermediate import projection")
+			}
+		}
+		if !slices.Equal(onImport, []string{"a"}) {
+			t.Fatalf("unexpected final import victims: %v", onImport)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestConfigValidation(t *testing.T) {

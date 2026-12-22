@@ -19,22 +19,25 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	controlplanev1 "github.com/OraCache/oracache/gen/controlplane/v1"
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	membershipv1 "github.com/OraCache/oracache/gen/membership/v1"
 	replicationv1 "github.com/OraCache/oracache/gen/replication/v1"
+	bpb "github.com/OraCache/oracache/gen/sharding/v1"
 	spb "github.com/OraCache/oracache/gen/shardraft/v1"
 	"github.com/OraCache/oracache/internal/cpagent"
 	"github.com/OraCache/oracache/internal/cpconfig"
 	"github.com/OraCache/oracache/internal/cpmetrics"
+	"github.com/OraCache/oracache/internal/partition"
 	"github.com/OraCache/oracache/internal/replication"
+	"github.com/OraCache/oracache/internal/sharding"
 	"github.com/OraCache/oracache/internal/store"
 	"github.com/OraCache/oracache/internal/ttl"
 	"github.com/OraCache/oracache/internal/warmup"
 	"github.com/OraCache/oracache/shardraft"
-	"github.com/prometheus/client_golang/prometheus"
 	"go.etcd.io/raft/v3"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -69,6 +72,8 @@ type Config struct {
 
 	// CPAddr enables the CP agent. Empty disables heartbeats.
 	CPAddr             string
+	InitialShards      uint32 // Number of groups owning buckets at bootstrap, zero defaults to one.
+	BucketRouting      bool   // CP has published a bucket map for the prepared groups.
 	HeartbeatInterval  time.Duration
 	ConfigPullInterval time.Duration
 
@@ -96,20 +101,24 @@ type Config struct {
 
 // Node is one storage-node module. Create with New, run with Run.
 type Node struct {
-	cfg                     Config
-	log                     *slog.Logger
-	store                   *store.Store
-	machine                 *StateMachine
-	inst                    *shardraft.Instance
-	grpcLis                 net.Listener
-	raftLis                 net.Listener
-	httpSrv                 *http.Server
-	grpcSrv                 *grpc.Server
-	agent                   *cpagent.Agent
-	cpConn                  *grpc.ClientConn
-	httpCli                 *http.Client
-	once                    sync.Once
-	senders                 []*replication.Sender
+	cfg     Config
+	log     *slog.Logger
+	store   *store.Store
+	fixed   *StateMachine // only for fixed partition routing
+	inst    *shardraft.Instance
+	grpcLis net.Listener
+	raftLis net.Listener
+	httpSrv *http.Server
+	grpcSrv *grpc.Server
+	agent   *cpagent.Agent
+	cpConn  *grpc.ClientConn
+	httpCli *http.Client
+	once    sync.Once
+	senders []interface {
+		Run(context.Context)
+		Close()
+	}
+	bucketPending           atomic.Int64
 	ttlBatcher              *ttl.Batcher
 	ttlExpirer              *ttl.Expirer
 	reads                   *ttl.Buffer
@@ -167,6 +176,12 @@ func New(cfg Config) (*Node, error) {
 	cfg.Replication = replState.Config()
 	rc := &cfg.Replication
 
+	if cfg.BucketRouting {
+		cfg.InitialShards = max(1, cfg.InitialShards)
+		if len(rc.TargetRegions) > 1 || partition.DefaultCount%cfg.InitialShards != 0 {
+			return nil, errors.New("node: bucket routing requires at most one target and an initial shard count dividing the bucket count")
+		}
+	}
 	if cfg.TTL < 0 {
 		return nil, errors.New("node: TTL must be nonnegative")
 	}
@@ -198,7 +213,7 @@ func New(cfg Config) (*Node, error) {
 	if n.store, err = store.New(cfg.Store); err != nil {
 		return nil, err
 	}
-	policy, registryBytes, err := cfg.Idempotency.policy(cfg.MaxRaftWireBytes, n.store.Config(), cfg.Replication)
+	policy, registryBytes, err := cfg.Idempotency.policy(cfg.MaxRaftWireBytes, n.store.Config(), cfg.Replication, cfg.BucketRouting)
 	if err != nil {
 		return nil, err
 	}
@@ -215,21 +230,23 @@ func New(cfg Config) (*Node, error) {
 	metrics := cpmetrics.NewRegistry()
 	metrics.RegisterProcessCollectors()
 	raftMetrics := newRaftMetrics(metrics.Prometheus(), n)
-	sm := NewStateMachine(n.store, replState)
-	sm.idempotencyMetrics = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "oracache_idempotency_apply_total",
-		Help: "Raft apply decisions for repeated IDs, ID conflicts and capacity refusals, per replica.",
-	}, []string{"outcome"})
-	metrics.Prometheus().MustRegister(sm.idempotencyMetrics)
-	for _, outcome := range []string{"replay", "key_conflict", "capacity_refused"} {
-		sm.idempotencyMetrics.WithLabelValues(outcome)
+	observe := registerIdempotencyMetrics(metrics.Prometheus())
+	var machine shardraft.StateMachine
+	if cfg.BucketRouting {
+		n.cfg.Idempotency.MaxBytes = registryBytes
+		n.reads = ttl.NewBuffer(ttl.DefaultBufferCapacity)
+		buckets := sharding.NewMachine(n.store, n.identity(), rc.OutboxLimit, &n.bucketPending)
+		buckets.Bind(n.reads, observe)
+		machine = buckets
+	} else {
+		n.fixed = NewStateMachine(n.store, replState)
+		n.fixed.observeIdempotency = observe
+		if cfg.MaxRaftWireBytes > 0 {
+			n.fixed.snapshotLimit = uint64(cfg.MaxRaftWireBytes)
+		}
+		n.reads, machine = n.fixed.reads, n.fixed
 	}
-	if cfg.MaxRaftWireBytes > 0 {
-		sm.snapshotLimit = uint64(cfg.MaxRaftWireBytes)
-	}
-	n.machine = sm
-	n.reads = sm.reads
-	registerOutboxMetrics(metrics.Prometheus(), cfg, sm)
+	registerOutboxMetrics(metrics.Prometheus(), n)
 	n.inst, err = shardraft.NewInstance(shardraft.Config{
 		RegionID: cfg.Region, ShardID: cfg.ShardID, GroupID: cfg.GroupID,
 		PeerID: cfg.PeerID, Peers: raftPeers, Join: cfg.Join, ReadMode: cfg.ReadMode,
@@ -241,9 +258,13 @@ func New(cfg Config) (*Node, error) {
 		Observer:            raftMetrics,
 		Logger:              &raft.DefaultLogger{Logger: log.New(io.Discard, "", 0)},
 		TTL:                 cfg.TTL,
-	}, sm, transport)
+	}, machine, transport)
 	if err != nil {
 		return nil, err
+	}
+	var readOwner func(string) uint32
+	if cfg.BucketRouting && rc.SourceRegion != "" {
+		readOwner = n.readOwner
 	}
 	n.ttlBatcher, err = ttl.NewBatcher(ttl.BatcherOptions{
 		NodeID:          cfg.NodeID,
@@ -253,6 +274,7 @@ func New(cfg Config) (*Node, error) {
 		TTL:             cfg.TTL,
 		Buffer:          n.reads,
 		Raft:            n.inst,
+		Owner:           readOwner,
 		ResolveTarget:   n.resolveReadReportTarget,
 		CanApplyLocally: n.readBatchingActive,
 		Logger:          n.log,
@@ -273,6 +295,7 @@ func New(cfg Config) (*Node, error) {
 		GroupID:        cfg.GroupID,
 		ShardID:        cfg.ShardID,
 		Buffer:         n.reads,
+		BucketRouting:  cfg.BucketRouting,
 		CanAccept:      n.readBatchingActive,
 		ValidateSource: n.validateReadReportSource,
 	})
@@ -323,15 +346,28 @@ func New(cfg Config) (*Node, error) {
 	n.grpcSrv = grpc.NewServer(grpc.MaxRecvMsgSize(16<<20), grpc.ChainUnaryInterceptor(
 		cpmetrics.CacheRPCInterceptor(metrics.Prometheus()), n.requireCacheRoute, n.identifyProtectedResult,
 	))
-	pb.RegisterCacheGatewayServer(n.grpcSrv, shardraft.GatewayServer(n.inst))
+	gateway := shardraft.GatewayServer(n.inst)
+	if cfg.BucketRouting {
+		bpb.RegisterBucketTransferServer(n.grpcSrv, &transferServer{n: n})
+		gateway = &cacheServer{CacheGatewayServer: gateway, n: n}
+	}
+	pb.RegisterCacheGatewayServer(n.grpcSrv, gateway)
 	membershipv1.RegisterMembershipAdminServer(n.grpcSrv, &membershipServer{n: n})
 	spb.RegisterReadBatchServiceServer(n.grpcSrv, ttlReceiver)
 	if rc.SourceRegion != "" {
-		replicationv1.RegisterReplicationServiceServer(n.grpcSrv, &replication.Receiver{Destination: n.inst})
+		var receiver replicationv1.ReplicationServiceServer = &replication.Receiver{Destination: n.inst}
+		if cfg.BucketRouting {
+			receiver = &bucketReceiver{Node: n}
+		}
+		replicationv1.RegisterReplicationServiceServer(n.grpcSrv, receiver)
 	}
 	for _, target := range rc.TargetRegions {
+		if cfg.BucketRouting {
+			n.senders = append(n.senders, replication.NewBucketSender(&bucketSource{Node: n}, n.log))
+			continue
+		}
 		sender, err := replication.NewSender(
-			replicationSource{Instance: n.inst, machine: sm},
+			replicationSource{Instance: n.inst, machine: n.fixed},
 			cfg.Region,
 			target,
 			cfg.GroupID,
@@ -378,7 +414,7 @@ func (n *Node) PartitionStatuses(context.Context) ([]*controlplanev1.PartitionSt
 	ready := s.Ready && s.Running
 	if n.agent != nil {
 		config := n.agent.Config()
-		ready = ready && config != nil && (n.bootstrapPartitionCount == 0 || n.bootstrapPartitionCount == config.PartitionCount) &&
+		ready = ready && config != nil && n.matchesLayout(config) &&
 			n.warmupReplicationReady(config)
 	}
 	ps := &controlplanev1.PartitionStatus{
@@ -407,8 +443,14 @@ func (n *Node) PartitionStatuses(context.Context) ([]*controlplanev1.PartitionSt
 		}
 		ps.Membership = wire
 		for _, region := range n.cfg.Replication.TargetRegions {
+			var paused bool
+			if n.fixed != nil {
+				paused = n.fixed.readPaused[region].Load()
+			} else {
+				paused = n.bucketPending.Load() >= int64(n.cfg.Replication.ReadLagLimit)
+			}
 			ps.ReplicaReads = append(ps.ReplicaReads, &controlplanev1.ReplicaReadStatus{
-				Region: region, Paused: n.machine.readPaused[region].Load(),
+				Region: region, Paused: paused,
 			})
 		}
 	}
@@ -442,6 +484,10 @@ func (n *Node) Run(ctx context.Context) error {
 	go func() { serveErr <- n.grpcSrv.Serve(n.grpcLis) }()
 	go func() { serveErr <- n.httpSrv.Serve(n.raftLis) }()
 	if n.agent != nil {
+		var readChanged <-chan struct{}
+		if n.fixed != nil {
+			readChanged = n.fixed.readChanged
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -451,7 +497,7 @@ func (n *Node) Run(ctx context.Context) error {
 					return
 				case <-n.inst.MembershipEvents():
 					n.agent.TriggerHeartbeat()
-				case <-n.machine.readChanged:
+				case <-readChanged:
 					n.agent.TriggerHeartbeat()
 				}
 			}
@@ -521,11 +567,13 @@ func (n *Node) shutdown() {
 	})
 }
 
-// replicationAddresses uses the existing CP agent's last-known-good GetConfig
-// snapshot. STORAGE_NODE views contain placement, not fresh leader observations:
-// try the configured leader first, then the remaining replicas of this shard.
-// This tolerates elections without changing the config revision or CP API.
+// Use the last observed voters, falling back to bootstrap addresses until
+// the destination has reported its Raft membership.
 func (n *Node) replicationAddresses(target string) []string {
+	return n.replicationTargets(target, n.cfg.ShardID)
+}
+
+func (n *Node) replicationTargets(target string, shard uint32) []string {
 	c := n.agent.Config()
 	if c == nil || c.MasterRegion() != n.cfg.Region {
 		return nil
@@ -534,15 +582,26 @@ func (n *Node) replicationAddresses(target string) []string {
 	if !ok || r.Role != cpconfig.RegionRoleSlave {
 		return nil
 	}
-	a, ok := c.Assignment(target, n.cfg.ShardID)
+	a, ok := c.Assignment(target, shard)
 	if !ok {
 		return nil
+	}
+	return n.groupAddresses(c, a, true)
+}
+
+// Replication and cross-region TTL reports use the same leader-first
+// bootstrap list until CP has observed the group's actual voters.
+func (n *Node) groupAddresses(c *cpconfig.Config, a cpconfig.PartitionAssignment, useVoters bool) []string {
+	if useVoters {
+		if voters := n.agent.ReplicationTargets(a.GroupID); voters != nil {
+			return voters.Addresses
+		}
 	}
 	var addresses []string
 	seen := make(map[string]bool)
 	for _, id := range append([]string{a.LeaderNodeID}, a.ReplicaNodeIDs...) {
 		node, ok := c.NodeByID(id)
-		if !ok || node.Region != target || node.Address == "" || node.State == cpconfig.NodeStateDead || node.State == cpconfig.NodeStateDraining || seen[node.Address] {
+		if !ok || node.Region != a.Region || node.Address == "" || node.State == cpconfig.NodeStateDead || node.State == cpconfig.NodeStateDraining || seen[node.Address] {
 			continue
 		}
 		seen[node.Address] = true

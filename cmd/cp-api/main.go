@@ -9,6 +9,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -27,19 +28,24 @@ import (
 
 const defaultMetricsListen = "127.0.0.1:9464"
 
-func newServer(store statestore.Store, logger *slog.Logger, opts ...cpapi.Option) (*grpc.Server, *cpapi.Server) {
+func newServer(ctx context.Context, store statestore.Store, logger *slog.Logger, opts ...cpapi.Option) (*grpc.Server, *cpapi.Server, error) {
 	api := cpapi.New(store, append([]cpapi.Option{cpapi.WithLogger(logger)}, opts...)...)
 	server := grpc.NewServer(grpc.MaxRecvMsgSize(16 << 20))
 	controlplanev1.RegisterControlPlaneAPIServer(server, api)
-	return server, api
+	if err := api.RegisterShards(ctx, server); err != nil {
+		return nil, nil, err
+	}
+	return server, api, nil
 }
 
-// serveMetrics поднимает /metrics. Ошибка listener'а возвращается, чтобы main
-// завершился с понятным диагнозом, а не потерял endpoint молча.
-func serveMetrics(listen string, api *cpapi.Server, logger *slog.Logger) error {
-	if listen == "" {
-		return nil
+func listenMetrics(address string) (net.Listener, error) {
+	if address == "" {
+		return nil, nil
 	}
+	return net.Listen("tcp", address)
+}
+
+func serveMetrics(listener net.Listener, api *cpapi.Server, logger *slog.Logger) {
 	api.Metrics().RegisterProcessCollectors()
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", api.Metrics().Handler())
@@ -49,18 +55,13 @@ func serveMetrics(listen string, api *cpapi.Server, logger *slog.Logger) error {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
-	metricsListener, err := net.Listen("tcp", listen)
-	if err != nil {
-		return err
-	}
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 2 * time.Second}
 	go func() {
-		if err := server.Serve(metricsListener); err != nil {
-			logger.Error("metrics server stopped", "address", listen, "error", err)
+		if err := server.Serve(listener); err != nil && !errors.Is(err, net.ErrClosed) {
+			logger.Error("metrics server stopped", "address", listener.Addr(), "error", err)
 		}
 	}()
-	logger.Info("cp-api metrics listening", "address", metricsListener.Addr().String())
-	return nil
+	logger.Info("cp-api metrics listening", "address", listener.Addr().String())
 }
 
 func main() {
@@ -89,37 +90,54 @@ func main() {
 	}
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
-	if err := run(*listen, *metricsListen, options, logger); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, *listen, *metricsListen, options, logger); err != nil && ctx.Err() == nil {
 		logger.Error("cp-api stopped", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(listen, metricsListen string, options storeOptions, logger *slog.Logger) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	store, revision, closeStore, err := openStore(ctx, options)
+func run(ctx context.Context, listen, metricsListen string, options storeOptions, logger *slog.Logger) error {
+	// newServer claims the shard coordinator in etcd. Bind both ports first
+	// so a local startup failure cannot displace the serving process.
+	listener, err := net.Listen("tcp", listen)
+	if err != nil {
+		return fmt.Errorf("gRPC listen: %w", err)
+	}
+	defer listener.Close()
+	metrics, err := listenMetrics(metricsListen)
+	if err != nil {
+		return fmt.Errorf("metrics listen: %w", err)
+	}
+	if metrics != nil {
+		defer metrics.Close()
+	}
+
+	startup, cancel := context.WithTimeout(ctx, 10*time.Second)
+	store, revision, closeStore, err := openStore(startup, options)
 	cancel()
 	if err != nil {
 		return err
 	}
 	defer closeStore()
 
-	listener, err := net.Listen("tcp", listen)
+	server, api, err := newServer(ctx, store, logger, cpapi.WithNodeTTL(options.nodeTTL))
 	if err != nil {
-		return fmt.Errorf("gRPC listen: %w", err)
+		return fmt.Errorf("initialize shard catalog: %w", err)
 	}
-	defer listener.Close()
-	server, api := newServer(store, logger, cpapi.WithNodeTTL(options.nodeTTL))
-	if err := serveMetrics(metricsListen, api, logger); err != nil {
-		return fmt.Errorf("metrics listen: %w", err)
+	defer api.Close()
+	if ctx.Err() != nil {
+		return nil
+	}
+	if metrics != nil {
+		serveMetrics(metrics, api, logger)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	go func() {
-		<-ctx.Done()
-		server.GracefulStop()
-	}()
+	// The coordinator shares ctx, so pending reconciliation also stops
+	// while gRPC drains the handlers waiting for it.
+	stopServer := context.AfterFunc(ctx, server.GracefulStop)
+	defer stopServer()
 
 	logger.Info("cp-api listening", "address", listener.Addr().String(), "store", options.backend, "config_revision", revision)
 	return server.Serve(listener)

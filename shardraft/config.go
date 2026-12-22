@@ -223,7 +223,16 @@ func (a localCacheAdapter) Delete(ctx context.Context, r *pb.DeleteRequest, _ ..
 	return a.LocalCache.Delete(ctx, r)
 }
 
+// ConfiguredStateMachine declares the immutable settings that determine the
+// result of applying log entries. RaftConfig must be identical across the group.
+type ConfiguredStateMachine interface {
+	StateMachine
+	RaftConfig() string
+}
+
 // Transport delivers serialized raftpb.Message bytes to the target's Step.
+// Pass the group token through unchanged. For ConfiguredStateMachine it
+// includes a fingerprint, while public membership and status keep GroupID.
 // Send must honor ctx; nil means the receiver accepted the message, not commit.
 // Instance owns bounded per-peer send queues; Transport may perform blocking IO.
 // The caller owns transport resources and closes them after Instance stops.
@@ -239,6 +248,12 @@ type MembershipTransport interface {
 	Transport
 	ValidatePeer(Peer) error
 	SetPeer(Peer) error
+}
+
+// LearnerChecker probes a new peer before admitting it to a configured FSM.
+// Network I/O runs on the caller, outside the Raft owner loop.
+type LearnerChecker interface {
+	CheckLearner(ctx context.Context, group string, peer Peer) error
 }
 
 // CheckpointStats describes the last successfully published local checkpoint.

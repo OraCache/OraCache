@@ -30,6 +30,7 @@ import (
 	"github.com/OraCache/oracache/internal/cpconfig/cpconfigtest"
 	"github.com/OraCache/oracache/internal/cpmetrics"
 	"github.com/OraCache/oracache/internal/gateway"
+	"github.com/OraCache/oracache/internal/partition"
 	"github.com/OraCache/oracache/internal/statestore"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -78,6 +79,140 @@ func TestEtcdControlPlane(t *testing.T) {
 		options.prefix = "/membership"
 		options.nodeTTL = 30 * time.Second
 		testEtcdHeartbeatMembership(t, options)
+	})
+	bucketCatalog := func() *cpconfig.Config {
+		cfg := cpconfigtest.ConfigWithCount(1, 1)
+		cfg.BucketCount = partition.DefaultCount
+		cfg.Partitions[0].GroupID, cfg.Partitions[1].GroupID = "eu-0", "us-0"
+		return cfg
+	}
+	t.Run("bucket_storage_uses_applied_voters_at_known_revision", func(t *testing.T) {
+		options.prefix = "/buckets"
+		store, _, _ := openTestStore(t, options)
+		cfg := bucketCatalog()
+		publishConfig(t, store, cfg)
+		client, _, _ := startTestCP(t, store)
+		// The leader replaced us-2 with a voter outside the bootstrap catalog.
+		m := &cpconfig.GroupMembership{GroupID: "us-0", Region: "us", Index: 20, ReporterID: 1, Members: []cpconfig.GroupMember{
+			{PeerID: 1, NodeID: "us-1", Address: "10.0.1.1:7000", RaftAddress: "r1", Voter: true},
+			{PeerID: 3, NodeID: "us-3", Address: "10.0.1.3:7000", RaftAddress: "r3", Voter: true},
+		}}
+		if _, err := store.UpsertHeartbeat(t.Context(), statestore.Heartbeat{
+			NodeID: "us-1", Region: "us", ReceivedAt: time.Now(),
+			Partitions: []statestore.PartitionStatus{{Role: statestore.RaftRoleLeader, Ready: true, Membership: m}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.GetConfig(t.Context(), &controlplanev1.GetConfigRequest{
+			NodeId: "eu-1", Kind: controlplanev1.AgentKind_AGENT_KIND_STORAGE_NODE, KnownRevision: cfg.Revision,
+		})
+		if err != nil || resp.Topology == nil || resp.Config != nil ||
+			!slices.Equal(resp.ReplicationTargets["us-0"].GetAddresses(), []string{"10.0.1.1:7000", "10.0.1.3:7000"}) {
+			t.Fatalf("replication targets after voter replacement: %v, %v", resp.GetReplicationTargets(), err)
+		}
+	})
+	t.Run("bucket_catalog_published_after_startup", func(t *testing.T) {
+		options.prefix = "/late-catalog"
+		store, _, _ := openTestStore(t, options)
+		early, _, _ := startTestCP(t, store)
+		cfg := bucketCatalog()
+		publishConfig(t, store, cfg)
+		for _, req := range []*controlplanev1.GetConfigRequest{
+			{NodeId: "gw-eu", Kind: controlplanev1.AgentKind_AGENT_KIND_GATEWAY},
+			{NodeId: "eu-1", Kind: controlplanev1.AgentKind_AGENT_KIND_STORAGE_NODE},
+		} {
+			if _, err := early.GetConfig(t.Context(), req); status.Code(err) != codes.Unavailable {
+				t.Fatalf("%s received a catalog without a bucket map: %v", req.NodeId, err)
+			}
+		}
+		restarted, _, _ := startTestCP(t, store)
+		req := &controlplanev1.GetConfigRequest{NodeId: "eu-1", Kind: controlplanev1.AgentKind_AGENT_KIND_STORAGE_NODE}
+		resp, err := restarted.GetConfig(t.Context(), req)
+		if err != nil || resp.GetConfig() == nil || resp.GetTopology().GetRevision() != 1 {
+			t.Fatalf("missing catalog or initial map after restart: %v, %v", resp, err)
+		}
+	})
+	t.Run("bucket_coordinator_takeover", func(t *testing.T) {
+		options.prefix = "/takeover"
+		store, _, _ := openTestStore(t, options)
+		cfg := bucketCatalog()
+		publishConfig(t, store, cfg)
+		first, _, _ := startTestCP(t, store)
+		state := store.(*statestore.EtcdStore)
+		old, revision, err := state.LoadShards(t.Context())
+		if err != nil || revision == 0 {
+			t.Fatalf("bucket snapshot not created: %d, %v", revision, err)
+		}
+		next, _, _ := openTestStore(t, options)
+		second, _, _ := startTestCP(t, next)
+		got, rev, err := state.SaveShards(t.Context(), revision, old)
+		if err != nil || rev <= revision || bytes.Equal(got, old) {
+			t.Fatalf("stale CAS did not return the new coordinator's snapshot: %d, %v", rev, err)
+		}
+		req := &controlplanev1.GetConfigRequest{NodeId: "eu-1", Kind: controlplanev1.AgentKind_AGENT_KIND_STORAGE_NODE, KnownRevision: cfg.Revision}
+		if _, err := first.GetConfig(t.Context(), req); status.Code(err) != codes.Unavailable {
+			t.Fatalf("previous coordinator served a stale map: %v", err)
+		}
+		if resp, err := second.GetConfig(t.Context(), req); err != nil || resp.GetTopology().GetRevision() != 1 || resp.Revision != cfg.Revision {
+			t.Fatalf("unexpected map after takeover: %v, %v", resp, err)
+		}
+		cfg.Revision++
+		cfg.Partitions[0].GroupID = "another-group"
+		if err := next.ApplyConfig(t.Context(), cfg); !errors.Is(err, cpconfig.ErrInvalidConfig) {
+			t.Fatalf("rebound a live bucket to a different group: %v", err)
+		}
+	})
+	t.Run("bucket_failed_metrics_bind_keeps_coordinator", func(t *testing.T) {
+		options.prefix = "/metrics-bind"
+		store, _, _ := openTestStore(t, options)
+		publishConfig(t, store, bucketCatalog())
+		first, _, _ := startTestCP(t, store)
+		reserved, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reserved.Close()
+		if err := run(t.Context(), "127.0.0.1:0", reserved.Addr().String(), options, slog.Default()); err == nil || !strings.Contains(err.Error(), "metrics listen") {
+			t.Fatalf("expected metrics bind failure: %v", err)
+		}
+		req := &controlplanev1.GetConfigRequest{NodeId: "eu-1", Kind: controlplanev1.AgentKind_AGENT_KIND_STORAGE_NODE}
+		if resp, err := first.GetConfig(t.Context(), req); err != nil || resp.GetTopology().GetRevision() != 1 {
+			t.Fatalf("failed startup displaced the active CP: %v, %v", resp, err)
+		}
+	})
+	t.Run("bucket_bootstrap_is_one_time_only", func(t *testing.T) {
+		options.prefix = "/bootstrap-once"
+		store, _, closeStore := openTestStore(t, options)
+		cfg := bucketCatalog()
+		if err := store.(*statestore.EtcdStore).BootstrapConfig(t.Context(), cfg); err != nil {
+			t.Fatal(err)
+		}
+		// First process died after catalog creation but before the first map.
+		closeStore()
+		next, _, _ := openTestStore(t, options)
+		_, api, stop := startTestCP(t, next)
+		stop()
+		api.Close()
+		key := options.prefix + "/sharding/state"
+		if n := docker(t, "exec", container, "/usr/local/bin/etcdctl", "del", key); n != "1" {
+			t.Fatalf("expected one test snapshot, deleted %s", n)
+		}
+		// Neither bootstrap nor a regular catalog update may recreate the marker.
+		state := next.(*statestore.EtcdStore)
+		if err := state.BootstrapConfig(t.Context(), cfg); err != nil {
+			t.Fatal(err)
+		}
+		cfg.Revision++
+		publishConfig(t, next, cfg)
+		if _, restarted, err := newServer(t.Context(), next, slog.Default()); err == nil {
+			restarted.Close()
+			t.Fatal("CP started without the persisted map")
+		} else if !strings.Contains(err.Error(), "missing sharding state") {
+			t.Fatal(err)
+		}
+		if _, rev, err := state.LoadShards(t.Context()); err != nil || rev != 0 {
+			t.Fatalf("lost map was recreated: revision %d, error %v", rev, err)
+		}
 	})
 	t.Run("live_view_uses_highest_observed_raft_term", func(t *testing.T) {
 		options.prefix = "/raft-term"
@@ -520,9 +655,17 @@ func docker(t *testing.T, args ...string) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	output, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
+	// On the first run Docker prints image pull progress to stderr. Keep it
+	// out of container IDs, volume names and published port addresses.
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	output, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("docker %s: %v\n%s", args[0], err, output)
+		t.Fatalf("docker %s: %v\n%s%s", args[0], err, output, stderr.Bytes())
+	}
+	if args[0] == "logs" {
+		output = append(output, stderr.Bytes()...)
 	}
 	return strings.TrimSpace(string(output))
 }
@@ -552,7 +695,11 @@ func openTestStore(t *testing.T, options storeOptions) (statestore.Store, uint64
 func startTestCP(t *testing.T, store statestore.Store) (controlplanev1.ControlPlaneAPIClient, *cpapi.Server, func()) {
 	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	server, api := newServer(store, logger, cpapi.WithNodeTTL(integrationNodeTTL))
+	server, api, err := newServer(t.Context(), store, logger, cpapi.WithNodeTTL(integrationNodeTTL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(api.Close)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
