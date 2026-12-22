@@ -151,6 +151,9 @@ func initialShards(parent context.Context, address, nodeID string) (uint32, erro
 	if err != nil {
 		return 0, err
 	}
+	if cfg.Config == nil {
+		return 0, errors.New("cannot select storage routing mode before Control Plane publishes the initial catalog")
+	}
 	if cfg.Topology == nil {
 		return 0, nil
 	}

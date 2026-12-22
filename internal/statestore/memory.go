@@ -142,13 +142,8 @@ func (s *MemoryStore) ApplyConfig(ctx context.Context, config *cpconfig.Config) 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.snapshot.Config != nil {
-		if config.Revision <= s.snapshot.Revision {
-			return fmt.Errorf("%w: have %d, got %d", cpconfig.ErrStaleRevision, s.snapshot.Revision, config.Revision)
-		}
-		if config.PartitionCount != s.snapshot.Config.PartitionCount {
-			return fmt.Errorf("%w: have %d, got %d", cpconfig.ErrPartitionCountChanged, s.snapshot.Config.PartitionCount, config.PartitionCount)
-		}
+	if err := validateConfigTransition(s.snapshot, config); err != nil {
+		return err
 	}
 	for key, m := range s.memberships {
 		if assignment, ok := config.Assignment(key.region, key.partition); !ok || (assignment.GroupID != "" && assignment.GroupID != m.GroupID) {

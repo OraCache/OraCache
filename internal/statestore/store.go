@@ -179,5 +179,12 @@ func validateConfigTransition(current Snapshot, next *cpconfig.Config) error {
 	if next.PartitionCount != current.Config.PartitionCount {
 		return fmt.Errorf("%w: have %d, got %d", cpconfig.ErrPartitionCountChanged, current.Config.PartitionCount, next.PartitionCount)
 	}
+	// The coordinator is bound to the prepared groups at bootstrap. Voters
+	// and addresses may change, but a new catalog cannot inherit their data.
+	if next.BucketCount != current.Config.BucketCount || next.BucketCount != 0 &&
+		(next.MasterRegion() != current.Config.MasterRegion() ||
+			!maps.EqualFunc(next.GroupsByShard(), current.Config.GroupsByShard(), maps.Equal[map[string]string, map[string]string])) {
+		return fmt.Errorf("%w: bucket routing and prepared group IDs are immutable", cpconfig.ErrInvalidConfig)
+	}
 	return nil
 }

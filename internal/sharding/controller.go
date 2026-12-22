@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"strconv"
@@ -30,6 +31,8 @@ type Config struct {
 	Master         string
 	Groups         map[string]map[string]string
 	CutoverTimeout time.Duration
+	Persistence    Persistence // nil for an in-memory Control Plane
+	Logger         *slog.Logger
 }
 
 type Group interface {
@@ -51,11 +54,20 @@ type Cluster struct {
 	groups   map[string]Group
 	topology atomic.Pointer[spb.Topology] // published snapshots are immutable
 
+	// Serialize durable changes independently of short progress updates.
+	// A sealed bucket can time out waiting for a turn and still run RESUME.
+	changes        chan struct{}
 	mu             sync.Mutex
+	saving         bool
 	operations     map[string]*spb.Operation
 	active         *spb.Operation
 	masterProgress chan struct{} // closed on each completed master move or a terminal failure
 	nextID         uint64
+	moves          []uint32
+	transfers      map[string]*spb.Transfer
+	writer         string
+	revision       atomic.Int64 // etcd ModRevision of the last acknowledged snapshot
+	saved          []byte
 }
 
 func (cfg Config) validate() error {
@@ -106,6 +118,7 @@ func NewController(parent context.Context, cfg Config, groups map[string]Group) 
 	ctx, stop := context.WithCancelCause(parent)
 	c := &Cluster{ctx: ctx, stop: stop, cfg: cfg, regions: slices.Sorted(maps.Keys(cfg.Groups[initialShard])),
 		groups:     maps.Clone(groups),
+		changes:    make(chan struct{}, 1),
 		operations: make(map[string]*spb.Operation)}
 	top := &spb.Topology{Revision: 1, InitialShards: cfg.InitialShards, MasterRegion: cfg.Master, Current: make(map[string]*spb.RegionMap)}
 	for _, regions := range cfg.Groups {
@@ -126,15 +139,48 @@ func NewController(parent context.Context, cfg Config, groups map[string]Group) 
 		}
 		top.Current[region] = local
 	}
-	c.topology.Store(top)
+	c.transfers = make(map[string]*spb.Transfer)
+	if cfg.Persistence != nil {
+		if err := c.restore(top); err != nil {
+			stop(err)
+			return nil, err
+		}
+	} else {
+		c.topology.Store(top)
+	}
 	return c, nil
 }
 
 func (c *Cluster) Close() {
-	c.mu.Lock()
 	c.stop(context.Canceled)
+	// A plan may still be starting workers under mu.
+	c.mu.Lock()
 	c.mu.Unlock()
 	c.wg.Wait()
+}
+
+// lockChange reserves a snapshot revision before taking the state lock.
+// save drops only mu for I/O, so another region cannot commit a stale map.
+func (c *Cluster) lockChange(ctx context.Context) error {
+	select {
+	case c.changes <- struct{}{}:
+		c.mu.Lock()
+		if c.ctx.Err() == nil && ctx.Err() == nil {
+			return nil
+		}
+		c.unlockChange()
+	case <-ctx.Done():
+	case <-c.ctx.Done():
+	}
+	if c.ctx.Err() != nil {
+		return status.Error(codes.Unavailable, "cluster stopped")
+	}
+	return status.FromContextError(ctx.Err()).Err()
+}
+
+func (c *Cluster) unlockChange() {
+	c.mu.Unlock()
+	<-c.changes
 }
 
 func shardSizes(current []string) map[string]int {
@@ -312,13 +358,12 @@ func (c *Cluster) validateAndStart(ctx context.Context, top *spb.Topology, targe
 	if err := c.checkGroups(ctx, top.Target, id); err != nil {
 		return nil, err
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err := c.canStart(top); err != nil {
+	if err := c.lockChange(ctx); err != nil {
 		return nil, err
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, status.FromContextError(err).Err()
+	defer c.unlockChange()
+	if err := c.canStart(top); err != nil {
+		return nil, err
 	}
 	var moves []uint32
 	for i, owner := range target {
@@ -336,25 +381,38 @@ func (c *Cluster) validateAndStart(ctx context.Context, top *spb.Topology, targe
 		next.LastOperationByShard = make(map[string]string)
 	}
 	next.LastOperationByShard[id] = op.Id
-	c.operations[op.Id], c.active = op, op
-	c.masterProgress = make(chan struct{})
+	c.operations[op.Id], c.active, c.moves = op, op, moves
+	if err := c.save(ctx, next); err != nil {
+		delete(c.operations, op.Id)
+		c.active, c.moves = nil, nil
+		return nil, err
+	}
 	c.topology.Store(next)
-	for _, region := range c.regions {
-		c.wg.Go(func() { c.runRegion(op, region, moves) })
+	if c.ctx.Err() == nil {
+		c.startRegions()
 	}
 	return proto.Clone(op).(*spb.Operation), nil
 }
 
-func (c *Cluster) GetConfig(context.Context, *spb.GetConfigRequest) (*spb.Topology, error) {
+func (c *Cluster) GetConfig(ctx context.Context, _ *spb.GetConfigRequest) (*spb.Topology, error) {
+	if _, err := c.checkWriter(ctx); err != nil {
+		return nil, err
+	}
 	return proto.Clone(c.topology.Load()).(*spb.Topology), nil
 }
 
-func (c *Cluster) GetOperation(_ context.Context, req *spb.GetOperationRequest) (*spb.Operation, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	op := c.operations[req.GetOperationId()]
-	if op == nil {
-		return nil, status.Error(codes.NotFound, "unknown operation")
+func (c *Cluster) GetOperation(ctx context.Context, req *spb.GetOperationRequest) (*spb.Operation, error) {
+	raw, err := c.checkWriter(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return proto.Clone(op).(*spb.Operation), nil
+	c.mu.Lock()
+	if c.saving {
+		c.mu.Unlock()
+		// Admission or DONE may still be tentative. Use the same committed
+		// snapshot we just read to check the writer.
+		return savedOperation(raw, req.GetOperationId())
+	}
+	defer c.mu.Unlock()
+	return operationByID(c.operations, req.GetOperationId())
 }

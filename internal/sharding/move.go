@@ -18,9 +18,11 @@ type attempt struct {
 	transfer *spb.Transfer
 }
 
-func (c *Cluster) begin(region string, id uint32) *attempt {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (c *Cluster) begin(region string, id uint32) (*attempt, error) {
+	if err := c.lockChange(c.ctx); err != nil {
+		return nil, err
+	}
+	defer c.unlockChange()
 	top := c.topology.Load()
 	src := top.Current[region].Buckets[id]
 	shard := top.Target[id]
@@ -31,7 +33,13 @@ func (c *Cluster) begin(region string, id uint32) *attempt {
 	}}
 	p := c.active.Regions[region]
 	p.Bucket, p.Phase, p.Reason = id, "COPYING", ""
-	return a
+	// Reserve the ID before any Raft group can observe it.
+	c.transfers[region] = a.transfer
+	if err := c.save(c.ctx, top); err != nil {
+		delete(c.transfers, region)
+		return nil, err
+	}
+	return a, nil
 }
 
 func (c *Cluster) phase(a *attempt, phase string) {
@@ -71,11 +79,30 @@ func (c *Cluster) waitForMaster(a *attempt) error {
 	}
 }
 
-func (c *Cluster) runRegion(op *spb.Operation, region string, moves []uint32) {
+// Called under mu both for a new plan and after claiming a saved one.
+func (c *Cluster) startRegions() {
+	op := c.active
+	if op.Regions[c.cfg.Master].Phase != "BLOCKED" {
+		c.masterProgress = make(chan struct{})
+	}
+	for _, region := range c.regions {
+		p := op.Regions[region]
+		if p.Phase == "DONE" || p.Phase == "BLOCKED" {
+			continue
+		}
+		moves, pending := c.moves[p.Completed:], c.transfers[region]
+		c.wg.Go(func() { c.runRegion(op, region, moves, pending) })
+	}
+}
+
+func (c *Cluster) runRegion(op *spb.Operation, region string, moves []uint32, pending *spb.Transfer) {
 	p := op.Regions[region]
 	for _, id := range moves {
-		err := c.move(region, id)
-		c.mu.Lock()
+		err := c.move(region, id, pending)
+		pending = nil
+		if c.lockChange(c.ctx) != nil {
+			return
+		}
 		if region == c.cfg.Master {
 			close(c.masterProgress)
 			c.masterProgress = nil
@@ -84,24 +111,32 @@ func (c *Cluster) runRegion(op *spb.Operation, region string, moves []uint32) {
 			}
 		}
 		if err != nil {
-			// Keep the plan reserved and expose the last step.
-			p.Reason, op.Status = err.Error(), "BLOCKED"
-			c.mu.Unlock()
+			p.Reason, p.Phase, op.Status = p.Phase+": "+err.Error(), "BLOCKED", "BLOCKED"
+			c.saveProgress(op, p)
+			c.unlockChange()
 			return
 		}
+		delete(c.transfers, region)
 		p.Reason = ""
 		p.Completed++
-		c.mu.Unlock()
+		if p.Completed == p.Total {
+			p.Phase = "DONE"
+			c.finishRegion(op)
+			c.saveProgress(op, p)
+		}
+		// Otherwise the next BEGIN records progress. A restart in between
+		// can safely repeat the previous ACTIVATE and CLEANUP.
+		c.unlockChange()
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	p.Phase = "DONE"
+}
+
+func (c *Cluster) finishRegion(op *spb.Operation) {
 	for _, progress := range op.Regions {
 		if progress.Phase != "DONE" {
 			return
 		}
 	}
-	op.Status, c.active = "DONE", nil
+	op.Status, c.active, c.moves = "DONE", nil, nil
 }
 
 func wait(ctx context.Context, d time.Duration) bool {
@@ -195,8 +230,10 @@ func (c *Cluster) cutover(a *attempt) error {
 // Only the worker for this region can publish the move. Clone the latest
 // map under the lock to keep concurrent commits in the other region.
 func (c *Cluster) commit(ctx context.Context, a *attempt) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	if err := c.lockChange(ctx); err != nil {
+		return err
+	}
+	defer c.unlockChange()
 	top, t := c.topology.Load(), a.transfer
 	if top.Target[t.Bucket] != t.To.ShardId || !proto.Equal(top.Current[a.region].Buckets[t.Bucket], t.From) {
 		return fenced
@@ -206,6 +243,9 @@ func (c *Cluster) commit(ctx context.Context, a *attempt) error {
 	next.Revision++
 	if deadline, _ := ctx.Deadline(); ctx.Err() != nil || !time.Now().Before(deadline) {
 		return status.Error(codes.DeadlineExceeded, "cutover deadline exceeded")
+	}
+	if err := c.save(ctx, next); err != nil {
+		return err
 	}
 	c.topology.Store(next)
 	return nil
@@ -267,12 +307,26 @@ func (c *Cluster) retry(a *attempt, phase string, err error) {
 // cutover publishes the route exactly once. After success, only retry
 // ACTIVATE and CLEANUP with the same transfer ID. Before publication,
 // always reopen the source, even on a permanent refusal.
-func (c *Cluster) move(region string, id uint32) error {
+func (c *Cluster) move(region string, id uint32, pending *spb.Transfer) error {
 	for delay := 100 * time.Millisecond; ; delay = min(2*delay, time.Second) {
-		a := c.begin(region, id)
-		err := c.copy(a)
-		if err == nil {
-			err = c.cutover(a)
+		var a *attempt
+		var err error
+		if pending != nil {
+			// The durable owner is the decision, even if the last RPC
+			// completed and only its reply was lost.
+			a = &attempt{region: region, transfer: pending}
+			pending = nil
+			if proto.Equal(c.topology.Load().Current[region].Buckets[id], a.transfer.From) {
+				err = status.Error(codes.Aborted, "interrupted before cutover")
+			}
+		} else {
+			a, err = c.begin(region, id)
+			if err != nil {
+				return err
+			}
+			if err = c.copy(a); err == nil {
+				err = c.cutover(a)
+			}
 		}
 		if c.ctx.Err() != nil {
 			return c.ctx.Err()

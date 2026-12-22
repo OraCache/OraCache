@@ -554,8 +554,10 @@ func TestRemoveShardRetriesRaftOverload(t *testing.T) {
 }
 
 func TestRejectedFinalImportReopensSource(t *testing.T) {
-	c := testCluster(t, testConfig())
-	c.groups["a2"] = &rejectFinalImport{Group: c.groups["a2"], once: status.Error(codes.ResourceExhausted, "destination full")}
+	base := testCluster(t, testConfig())
+	base.groups["a2"] = &rejectFinalImport{Group: base.groups["a2"], once: status.Error(codes.ResourceExhausted, "destination full")}
+	state := &testState{revision: 1}
+	c := persistentController(t, base, state)
 	key := keyIn(0)
 	before := put(t, c.client("a"), key, "before", nil)
 	id := addShard(t, c, "2")
@@ -563,6 +565,12 @@ func TestRejectedFinalImportReopensSource(t *testing.T) {
 		op, err := c.GetOperation(t.Context(), &spb.GetOperationRequest{OperationId: id})
 		return err == nil && op.Status == "BLOCKED" && op.Regions["a"].Reason != "" && op.Regions["b"].Reason != ""
 	})
+	c.Close()
+	c = persistentController(t, base, state)
+	op, err := c.GetOperation(t.Context(), &spb.GetOperationRequest{OperationId: id})
+	if err != nil || op.Status != "BLOCKED" || op.Regions["a"].Reason == "" || op.Regions["b"].Reason == "" {
+		t.Fatalf("lost blocked plan after restart: %v, %v", op, err)
+	}
 	if c.topology.Load().Current["b"].Buckets[0].Epoch != 1 {
 		t.Fatal("secondary switched despite blocked master")
 	}

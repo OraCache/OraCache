@@ -11,6 +11,31 @@ import (
 	"google.golang.org/grpc"
 )
 
+func startRoutingCP(t *testing.T, store statestore.Store) (*cpapi.Server, string) {
+	t.Helper()
+	api := cpapi.New(store)
+	t.Cleanup(api.Close)
+	server := grpc.NewServer()
+	t.Cleanup(server.Stop)
+	cpb.RegisterControlPlaneAPIServer(server, api)
+	if err := api.RegisterShards(t.Context(), server); err != nil {
+		t.Fatal(err)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go server.Serve(lis)
+	return api, lis.Addr().String()
+}
+
+func TestEmptyCatalogDoesNotSelectFixedPartitions(t *testing.T) {
+	_, addr := startRoutingCP(t, statestore.NewMemory())
+	if _, err := initialShards(t.Context(), addr, "eu-1"); err == nil {
+		t.Fatal("selected a routing mode before the first catalog was published")
+	}
+}
+
 func TestDiscoverRoutingBeforeFirstHeartbeat(t *testing.T) {
 	for _, tc := range []struct {
 		name, file     string
@@ -32,14 +57,7 @@ func TestDiscoverRoutingBeforeFirstHeartbeat(t *testing.T) {
 			if err := store.ApplyConfig(t.Context(), cfg); err != nil {
 				t.Fatal(err)
 			}
-			api := cpapi.New(store)
-			defer api.Close()
-			server := grpc.NewServer()
-			defer server.Stop()
-			cpb.RegisterControlPlaneAPIServer(server, api)
-			if err := api.RegisterShards(server); err != nil {
-				t.Fatal(err)
-			}
+			api, addr := startRoutingCP(t, store)
 			if tc.buckets {
 				// Before heartbeats, a live view would mark every remote
 				// voter dead, stranding the sender until its next poll.
@@ -59,12 +77,7 @@ func TestDiscoverRoutingBeforeFirstHeartbeat(t *testing.T) {
 					}
 				}
 			}
-			lis, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			go server.Serve(lis)
-			got, err := initialShards(t.Context(), lis.Addr().String(), cfg.Nodes[0].ID)
+			got, err := initialShards(t.Context(), addr, cfg.Nodes[0].ID)
 			if err != nil || (got > 0) != tc.buckets {
 				t.Fatalf("bucket routing = %v, want %v, err=%v", got, tc.buckets, err)
 			}

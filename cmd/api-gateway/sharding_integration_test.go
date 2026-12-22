@@ -82,7 +82,7 @@ func startShardingCluster(t *testing.T, ctx context.Context, master, secondary s
 	server := grpc.NewServer()
 	api := cpapi.New(catalog, cpapi.WithLogger(log))
 	cp.RegisterControlPlaneAPIServer(server, api)
-	if err := api.RegisterShards(server); err != nil {
+	if err := api.RegisterShards(ctx, server); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(api.Close)

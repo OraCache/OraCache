@@ -504,7 +504,7 @@ func newPartitionedWarmupCluster(t *testing.T, ctx context.Context, budget int64
 	}
 	api := cpapi.New(memory, cpapi.WithLogger(logger))
 	cpb.RegisterControlPlaneAPIServer(cpServer, api)
-	if err := api.RegisterShards(cpServer); err != nil {
+	if err := api.RegisterShards(ctx, cpServer); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(api.Close)

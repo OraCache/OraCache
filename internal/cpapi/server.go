@@ -304,7 +304,8 @@ func (s *Server) GetConfig(ctx context.Context, req *controlplanev1.GetConfigReq
 	gateway := req.GetKind() == controlplanev1.AgentKind_AGENT_KIND_GATEWAY
 	// Bucket senders need the full bootstrap placement until the remote
 	// group reports its voters. A partial live view can omit its leader.
-	bucketStorage := !gateway && s.shards != nil && s.shards.controller != nil
+	hasController := s.shards != nil && s.shards.controller != nil
+	bucketStorage := !gateway && hasController
 	if bucketStorage {
 		snapshot, err = s.store.Config(ctx)
 	} else {
@@ -336,12 +337,22 @@ func (s *Server) GetConfig(ctx context.Context, req *controlplanev1.GetConfigReq
 		)
 		return nil, status.Error(codes.Internal, "config snapshot is inconsistent")
 	}
+	// A catalog can be published after this process started with an empty
+	// store. Clients interpret a missing map as fixed partition routing.
+	if snapshot.Config.BucketCount != 0 && !hasController {
+		s.metrics.ConfigPull(cpmetrics.PullError)
+		return nil, status.Error(codes.Unavailable, "bucket map unavailable because this CP started without the bucket catalog")
+	}
 	response := &controlplanev1.GetConfigResponse{Revision: snapshot.Revision}
 	if !gateway {
 		response.ReplicationTargets = replicationTargets(snapshot)
 	}
-	if s.shards != nil && s.shards.controller != nil {
-		response.Topology, _ = s.shards.controller.GetConfig(ctx, nil)
+	if hasController {
+		response.Topology, err = s.shards.controller.GetConfig(ctx, nil)
+		if err != nil {
+			s.metrics.ConfigPull(cpmetrics.PullError)
+			return nil, err
+		}
 	}
 	if req.GetKnownRevision() == snapshot.Revision && (warmingUp || bucketStorage) {
 		s.metrics.ConfigPull(cpmetrics.PullUnchanged)

@@ -47,8 +47,9 @@ func initialShards(cfg *cpconfig.Config) (uint32, error) {
 	return max(1, n), nil
 }
 
-func (s *Server) RegisterShards(server grpc.ServiceRegistrar) error {
-	snap, err := s.store.Config(context.Background())
+// RegisterShards binds the coordinator and its recovery workers to the CP lifetime.
+func (s *Server) RegisterShards(ctx context.Context, server grpc.ServiceRegistrar) error {
+	snap, err := s.store.Config(ctx)
 	if err != nil {
 		return err
 	}
@@ -70,8 +71,14 @@ func (s *Server) RegisterShards(server grpc.ServiceRegistrar) error {
 		if err != nil {
 			return err
 		}
-		catalog := sharding.Config{InitialShards: initial, Master: cfg.MasterRegion(), Groups: cfg.GroupsByShard()}
-		a.controller, err = sharding.NewController(context.Background(), catalog, clients)
+		catalog := sharding.Config{
+			InitialShards: initial,
+			Master:        cfg.MasterRegion(),
+			Groups:        cfg.GroupsByShard(),
+			Logger:        s.log,
+		}
+		catalog.Persistence, _ = s.store.(sharding.Persistence)
+		a.controller, err = sharding.NewController(ctx, catalog, clients)
 		if err != nil {
 			return err
 		}

@@ -47,6 +47,9 @@ func NewEtcd(client *clientv3.Client, prefix string, nodeTTL time.Duration) (*Et
 func (s *EtcdStore) configKey() string {
 	return s.prefix + "/config/snapshot"
 }
+func (s *EtcdStore) shardsKey() string {
+	return s.prefix + "/sharding/state"
+}
 func (s *EtcdStore) receiptsKey() string {
 	return s.prefix + "/heartbeat-receipts"
 }
@@ -59,6 +62,55 @@ func (s *EtcdStore) replicaReadsKey() string {
 
 func etcdContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(clientv3.WithRequireLeader(ctx), etcdOperationTimeout)
+}
+
+// Only the transaction creating a new bucket catalog can authorize the
+// initial map. Deleting a snapshot must never authorize a second bootstrap.
+const initialMapMarker = "bootstrap"
+
+// LoadShards returns the coordinator snapshot and its own CAS revision.
+// Bucket moves never bump the bootstrap catalog revision.
+func (s *EtcdStore) LoadShards(ctx context.Context) ([]byte, int64, error) {
+	ctx, cancel := etcdContext(ctx)
+	defer cancel()
+	resp, err := s.client.Get(ctx, s.shardsKey())
+	if err != nil || len(resp.Kvs) == 0 {
+		return nil, 0, err
+	}
+	kv := resp.Kvs[0]
+	if string(kv.Value) == initialMapMarker {
+		return nil, kv.ModRevision, nil
+	}
+	if len(kv.Value) == 0 {
+		return nil, 0, errors.New("empty sharding snapshot")
+	}
+	return kv.Value, kv.ModRevision, nil
+}
+
+// SaveShards returns the winning value even if a previous attempt committed
+// and its response was lost. A missing key has revision zero.
+func (s *EtcdStore) SaveShards(ctx context.Context, prev int64, data []byte) ([]byte, int64, error) {
+	if prev <= 0 {
+		return nil, 0, errors.New("sharding snapshot requires an existing revision")
+	}
+	ctx, cancel := etcdContext(ctx)
+	defer cancel()
+	key := s.shardsKey()
+	resp, err := s.client.Txn(ctx).
+		If(clientv3.Compare(clientv3.ModRevision(key), "=", prev)).
+		Then(clientv3.OpPut(key, string(data))).
+		Else(clientv3.OpGet(key)).Commit()
+	if err != nil {
+		return nil, 0, err
+	}
+	if resp.Succeeded {
+		return data, resp.Header.Revision, nil
+	}
+	kvs := resp.Responses[0].GetResponseRange().Kvs
+	if len(kvs) == 0 {
+		return nil, 0, nil
+	}
+	return kvs[0].Value, kvs[0].ModRevision, nil
 }
 
 // Config implements Store.
@@ -90,14 +142,26 @@ func (s *EtcdStore) BootstrapConfig(ctx context.Context, config *cpconfig.Config
 
 	ctx, cancel := etcdContext(ctx)
 	defer cancel()
-	_, err = s.client.Txn(ctx).
-		If(clientv3.Compare(clientv3.CreateRevision(s.configKey()), "=", 0)).
-		Then(clientv3.OpPut(s.configKey(), string(value))).
-		Commit()
-	if err != nil {
-		return fmt.Errorf("bootstrap etcd config: %w", err)
+	_, err = s.createConfig(ctx, config, value)
+	return err
+}
+
+func (s *EtcdStore) createConfig(ctx context.Context, config *cpconfig.Config, value []byte) (bool, error) {
+	checks := []clientv3.Cmp{clientv3.Compare(clientv3.CreateRevision(s.configKey()), "=", 0)}
+	ops := []clientv3.Op{clientv3.OpPut(s.configKey(), string(value))}
+	if config.BucketCount != 0 {
+		checks = append(checks, clientv3.Compare(clientv3.CreateRevision(s.shardsKey()), "=", 0))
+		ops = append(ops, clientv3.OpPut(s.shardsKey(), initialMapMarker))
 	}
-	return nil
+	resp, err := s.client.Txn(ctx).If(checks...).Then(ops...).
+		Else(clientv3.OpGet(s.configKey(), clientv3.WithKeysOnly())).Commit()
+	if err != nil {
+		return false, fmt.Errorf("bootstrap etcd config: %w", err)
+	}
+	if !resp.Succeeded && len(resp.Responses[0].GetResponseRange().Kvs) == 0 {
+		return false, errors.New("sharding state exists without a catalog")
+	}
+	return resp.Succeeded, nil
 }
 
 // ApplyConfig implements Store. It retries validation against the committed
@@ -120,6 +184,13 @@ func (s *EtcdStore) ApplyConfig(ctx context.Context, config *cpconfig.Config) er
 		}
 		if err := validateConfigTransition(state.snapshot, config); err != nil {
 			return err
+		}
+		if state.snapshot.Config == nil && config.BucketCount != 0 {
+			created, err := s.createConfig(ctx, config, value)
+			if err != nil || created {
+				return err
+			}
+			continue
 		}
 
 		compares := []clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(s.configKey()), "=", state.configMod)}
