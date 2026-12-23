@@ -3,7 +3,7 @@ import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 
 test.skip(process.env.CONSOLE_TEST_PROFILE_BENCHMARK !== '1', 'Run on dedicated profile benchmark stack');
-test.use({reducedMotion:'no-preference', video:'on', viewport:{width:1680,height:1050}});
+test.use({reducedMotion:'no-preference', video:{mode:'on',size:{width:1440,height:950}}, viewport:{width:1440,height:950}});
 
 test('configures a WAN experiment from Russian UI and displays real results', async ({page}) => {
   const capture = process.env.CONSOLE_SCREENSHOTS;
@@ -14,6 +14,7 @@ test('configures a WAN experiment from Russian UI and displays real results', as
   await page.getByRole('button',{name:'Русский',exact:true}).click();
   await page.getByRole('link',{name:'Тест кэша',exact:true}).click();
   await expect(page.getByRole('heading',{name:'Тестирование кэша',level:1})).toBeVisible();
+  await page.getByText('Схема сети и RTT',{exact:true}).click();
   const network=page.locator('.benchmark-network');
   const scenario=page.getByLabel('Сетевой сценарий');
   await expect(scenario).toHaveValue('local');
@@ -34,7 +35,7 @@ test('configures a WAN experiment from Russian UI and displays real results', as
   expect((await response).status()).toBe(202);
   await expect(scenario).toBeDisabled();
   await expect(network.getByLabel(/Профили ↔ БД/)).toBeDisabled();
-  await expect(page.locator('.benchmark-needle')).toBeVisible({timeout:25_000});
+  await expect(page.locator('.phase-band[data-state="live"] .band-fill')).toBeVisible({timeout:25_000});
   // Wait for observed workload traffic; not synthetic CSS decoration while idle.
   await expect(network.locator('.benchmark-link-rail.traffic').first()).toBeVisible({timeout:25_000});
   await expect(network.locator('.benchmark-packet-track').first()).toBeVisible();
@@ -42,6 +43,11 @@ test('configures a WAN experiment from Russian UI and displays real results', as
   await page.getByRole('button',{name:'Приостановить анимацию',exact:true}).click();
   await expect(network.locator('.benchmark-packet-track')).toHaveCount(0);
   await page.getByRole('button',{name:'Возобновить анимацию',exact:true}).click();
+  await page.getByText('Схема сети и RTT',{exact:true}).click();
+  await page.locator('#bench-telemetry').scrollIntoViewIfNeeded();
+  await expect(page.locator('.phase-band.cold[data-state="live"]')).toBeVisible();
+  await expect(page.locator('.instrument-comparison')).toContainText('Предварительно');
+  if(capture) await page.screenshot({path:join(capture,'oracache-during.png')});
   await expect(page.getByText('Сравнение завершено',{exact:true})).toBeVisible({timeout:45_000});
   const res = await page.request.get('/api/v1/benchmark/runs/current');
   expect(res.ok()).toBe(true);
@@ -53,6 +59,28 @@ test('configures a WAN experiment from Russian UI and displays real results', as
   expect(run.results[2].pg_selects).toBe(0);
   for(const result of run.results){expect(result.success).toBe(240);expect(result.errors).toBe(0);expect(result.db_selects).toBe(result.pg_selects);}
   expect(run.results[0].p50_ms).toBeGreaterThan(50);
+  if(capture) await page.screenshot({path:join(capture,'oracache-after.png')});
+  const graph=page.locator('.instrument-plot');
+  await graph.getByRole('button',{name:'SQL / 100',exact:true}).click();
+  await expect(graph.locator('.phase-band.direct .band-value')).toHaveText('100,0');
+  await expect(graph.locator('.phase-band.warm .band-value')).toHaveText('0,0');
+  await graph.getByRole('button',{name:'PG QPS',exact:true}).click();
+  await expect(graph.locator('.phase-band.warm .band-value')).toHaveText('0,0');
+  await graph.getByRole('button',{name:'Попадания',exact:true}).click();
+  await expect(graph.locator('.phase-band.direct .band-value')).toHaveText('—');
+  await expect(graph.locator('.phase-band.warm .band-value')).toHaveText('100,0');
+  await graph.getByRole('button',{name:'Ошибки',exact:true}).click();
+  await expect(graph.locator('.phase-band.warm .band-value')).toHaveText('0');
+  await graph.getByRole('button',{name:'HTTP RPS',exact:true}).click();
+  await expect(graph.locator('.phase-band.warm .band-value')).toHaveText(run.results[2].rps.toLocaleString('ru-RU',{minimumFractionDigits:1,maximumFractionDigits:1}));
+  await graph.getByRole('button',{name:'Задержка',exact:true}).click();
+  const record=page.locator('.bench-record summary');
+  await record.focus(); await page.keyboard.press('Enter');
+  const json=await page.getByRole('link',{name:'Скачать JSON прогона'}).getAttribute('href');
+  expect(JSON.parse(decodeURIComponent(json!.slice(json!.indexOf(',')+1)))).toEqual(run);
+  for (const label of ['HTTP p50 (мс)','HTTP p95 (мс)','HTTP p99 (мс)','SELECT приложения','SELECT в PostgreSQL/с','Ошибки / расхождения']) await expect(page.getByRole('rowheader',{name:label,exact:true})).toBeVisible();
+  await record.click();
+  await page.getByText('Методика прогона',{exact:true}).click();
   await expect(page.getByText('Заданные RTT этого прогона:',{exact:true})).toBeVisible();
   if(capture) await page.screenshot({path:join(capture,'benchmark-wan-results-ru.png'),fullPage:true});
   await page.getByRole('button',{name:'Сменить тему',exact:true}).click();
@@ -60,6 +88,11 @@ test('configures a WAN experiment from Russian UI and displays real results', as
   await page.setViewportSize({width:1280,height:900});
   expect(await page.locator('body').evaluate(el=>el.scrollWidth)).toBeLessThanOrEqual(1280);
   if(capture) await page.screenshot({path:join(capture,'benchmark-wan-light-ru.png'),fullPage:true});
+  await page.setViewportSize({width:390,height:844});
+  await page.emulateMedia({reducedMotion:'reduce'});
+  expect(await page.locator('body').evaluate(el=>el.scrollWidth)).toBeLessThanOrEqual(390);
+  expect(await page.locator('.band-fill').first().evaluate(el=>getComputedStyle(el).transitionDuration)).toBe('0s');
+  if(capture) await page.screenshot({path:join(capture,'oracache-mobile.png')});
   await page.getByRole('button',{name:'Переключить на английский'}).click();
   await expect(page.getByRole('heading',{name:'Cache Benchmark',level:1})).toBeVisible();
   expect(errors).toEqual([]);

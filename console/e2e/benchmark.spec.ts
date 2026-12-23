@@ -27,6 +27,7 @@ test('reads actual profiles and compares two reproducible workloads', async ({ p
   const compare = page.getByRole('button', { name: 'Compare modes' });
   await expect(compare).toBeEnabled({ timeout: 30_000 });
   await expect(page.getByRole('combobox', { name: 'Workload', exact: true })).toHaveValue('overview');
+  await page.getByText('Inspect a profile',{exact:true}).click();
   const read = page.getByRole('button', { name: 'Read profile' });
   const profile = page.locator('.benchmark-profile-result');
   const readPath = page.getByRole('combobox', { name: 'Read path' });
@@ -64,8 +65,8 @@ test('reads actual profiles and compares two reproducible workloads', async ({ p
     expect((await started).status()).toBe(202);
     await expect(page.getByRole('button', { name: 'Running…' })).toBeDisabled();
     await expect(read).toBeDisabled();
-    await expect(page.getByText('LIVE MEASUREMENT', { exact: true })).toBeVisible({ timeout: 12_000 });
-    await expect(page.locator('.benchmark-needle')).toBeVisible();
+    await expect(page.locator('.phase-band[data-state="live"]')).toBeVisible({ timeout: 12_000 });
+    await expect(page.locator('.phase-band[data-state="live"] .band-fill')).toBeVisible();
     if (capture) await page.screenshot({path:join(capture, `benchmark-${view}-live.png`), fullPage: true});
     await expect(page.getByText('Comparison complete', { exact: true })).toBeVisible({ timeout: 35_000 });
     const res = await page.request.get('/api/v1/benchmark/runs/current');
@@ -89,8 +90,10 @@ test('reads actual profiles and compares two reproducible workloads', async ({ p
       expect(result.p99_ms).toBeGreaterThanOrEqual(result.p95_ms);
       expect(result.rps).toBeGreaterThan(0);
     }
-    await expect(page.getByText('100.0% fewer PostgreSQL SELECTs · warm vs direct')).toBeVisible();
-    await expect(page.getByText(view === 'overview' ? /Profile overview · 400 requests/ : /Basic profile · 400 requests/)).toBeVisible();
+    await expect(page.locator('.instrument-comparison')).toContainText('−100.0%');
+    const methodology = page.locator('details').filter({has:page.getByText('Run methodology',{exact:true})});
+    if (!await methodology.getAttribute('open').then(value=>value!==null)) await methodology.locator('summary').click();
+    await expect(methodology.getByText(view === 'overview' ? /Profile overview · 400 requests/ : /Basic profile · 400 requests/)).toBeVisible();
     expect(await page.locator('body').evaluate(body => body.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()?.width ?? 1366);
     if (capture) await page.screenshot({ path: join(capture, `benchmark-${view}-dark.png`), fullPage: true });
     console.log(JSON.stringify({ view, results: run.results }));

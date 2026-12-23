@@ -1,0 +1,90 @@
+import { useState } from 'react';
+import type { LiveMeasurement, Result, Run } from './benchmark';
+import { useI18n, type Translate } from './i18n';
+
+const modes = ['direct', 'cold', 'warm'] as const;
+export type Phase = typeof modes[number];
+export const phaseLabel = (m: Phase, t: Translate) => m === 'direct' ? t('Direct', 'Напрямую') : m === 'cold' ? t('Cold cache', 'Холодный кэш') : t('Warm cache', 'Прогретый кэш');
+const metrics = ['latency', 'rps', 'sql', 'qps', 'hits', 'errors'] as const;
+type Metric = typeof metrics[number];
+const metricLabel = (m: Metric, t: Translate) => ({ latency: t('Latency', 'Задержка'), rps: 'HTTP RPS', sql: 'SQL / 100', qps: 'PG QPS', hits: t('Hit rate', 'Попадания'), errors: t('Errors', 'Ошибки') })[m];
+const metricUnit = (m: Metric, t: Translate) => ({ latency: t('ms', 'мс'), rps: t('req/s', 'запр/с'), sql: t('SELECT / 100 successful requests', 'SELECT на 100 успешных запросов'), qps: t('PostgreSQL SELECTs/s','SELECT в PostgreSQL/с'), hits: '%', errors: t('requests', 'запросов') })[m];
+const number = (locale: string, value: number, precision = 0) => value.toLocaleString(locale, {maximumFractionDigits:precision, minimumFractionDigits:precision});
+
+type Reading = {mode:Phase; live?: LiveMeasurement; final?: Result};
+function reading(run: Run | undefined, mode: Phase): Reading {
+  const final = run?.results?.find(r => r.mode === mode);
+  const live = !final && run?.state === 'running' && run.phase === mode && run.live?.mode === mode && run.live.completed > 0 ? run.live : undefined;
+  return {mode, final, live};
+}
+export function plottedValue(metric:Metric, row:Reading): number | undefined {
+  const s = row.final ?? row.live;
+  if (!s) return undefined;
+  if (metric === 'latency') return s.success ? s.p95_ms : undefined;
+  if (metric === 'rps') return s.rps;
+  // pg_stat_statements is sampled at phase boundaries, never synthesized live.
+  if (metric === 'qps') return row.final && row.final.duration_ms>0 ? 1000*row.final.pg_selects/row.final.duration_ms : undefined;
+  if (metric === 'errors') return s.errors;
+  if (metric === 'hits') { const total = (s.hits ?? 0) + (s.misses ?? 0); return s.mode !== 'direct' && total > 0 ? 100 * (s.hits ?? 0) / total : undefined; }
+  // Header counts are defined on successful responses only. Only compare with
+  // the complete service counters when every response is valid and PG agrees.
+  if (!s.success || s.errors || s.db_selects == null || (row.final && row.final.db_selects !== row.final.pg_selects)) return undefined;
+  return 100 * s.db_selects / s.success;
+}
+export function axisLimit(n:number) {
+  if (!(n > 0) || !Number.isFinite(n)) return 1;
+  const unit = 10 ** Math.floor(Math.log10(n));
+  return ([1,2,2.5,5,10].find(v=>v*unit >= n) ?? 10) * unit;
+}
+function signature(value: number, locale: string) { return value === 0 ? '0%' : `${value > 0 ? '+' : '−'}${number(locale, Math.abs(value), 1)}%`; }
+
+export function PhasePlot({run,starting=false}:{run?:Run;starting?:boolean}) {
+  const {t,locale} = useI18n();
+  const [metric, setMetric] = useState<Metric>('latency');
+  const rows = modes.map(mode=>reading(run, mode));
+  const baseline = rows[0]!;
+  const current = [...rows].reverse().find(row=>row.final || row.live);
+  const comparing = current && current.mode !== 'direct' && baseline.final ? current : undefined;
+  const change = (m:Metric) => {
+    if (!comparing || baseline.final?.errors || (comparing.final ?? comparing.live)?.errors) return undefined;
+    const a=plottedValue(m, baseline), b=plottedValue(m, comparing);
+    return a != null && a > 0 && b != null ? (b/a-1)*100 : undefined;
+  };
+  const deltaP95 = change('latency'), deltaSQL = change('sql');
+  const values = rows.map(r=>plottedValue(metric,r));
+  const ceiling = metric === 'hits' ? 100 : axisLimit(Math.max(0,...values.map(v=>v??0),...rows.map(r=>metric==='latency' && r.final?.success ? r.final.p99_ms : 0)));
+  const phaseProgress = run?.total ? Math.min(100,100*run.completed/run.total) : undefined;
+  const hasData = rows.some(r=>r.final || r.live);
+  const isLive = !!current?.live;
+  const status = starting ? t('Starting…','Запуск…') : run?.phase === 'warming_db' && run.state==='running' ? t('Preparing database','Подготовка базы данных') : run?.state==='done' ? t('Comparison complete','Сравнение завершено') : run?.state==='error' ? t('Comparison failed','Ошибка сравнения') : run?.state==='running' ? t('Measuring','Идёт измерение') : t('Ready','Готово');
+  const single = current?.final ?? current?.live;
+  const count = current?.final?.requests ?? current?.live?.completed;
+  const unit = metricUnit(metric,t);
+  return <section className="bench-instrument" aria-labelledby="bench-telemetry">
+    <header className="instrument-header"><div><h2 id="bench-telemetry">{t('Run telemetry','Телеметрия прогона')}</h2><span className="instrument-status" role="status"><i aria-hidden="true" data-live={run?.state==='running'}/>{status}</span></div>
+      <div className="instrument-progress"><strong>{phaseProgress == null ? '—' : `${number(locale,phaseProgress)}%`}</strong><progress aria-label={t('Overall benchmark progress','Общий прогресс тестирования')} value={phaseProgress??0} max="100"/></div></header>
+    <div className="instrument-grid"><div className="instrument-plot">
+      <div className="instrument-options" role="group" aria-label={t('Chart metric','Показатель графика')}>{metrics.map(m=><button type="button" aria-pressed={metric===m} key={m} onClick={()=>setMetric(m)}>{metricLabel(m,t)}</button>)}</div>
+      <div className="instrument-chart" aria-label={metricLabel(metric,t)}>
+        <div className="plot-head"><span>{t('Read path','Путь чтения')}</span><span>{metric==='latency' ? t('HTTP latency · ms','Задержка HTTP · мс') : unit}</span><span>{metric==='latency' ? 'p95' : metric==='sql' ? 'SQL / 100' : metric==='rps' ? 'RPS' : metric==='qps' ? 'QPS' : metric==='hits' ? '%' : t('Count','Всего')}</span></div>
+        {rows.map((row,i)=>{const v = values[i], result=row.final; const pos = (x:number)=>`${100*Math.min(1,Math.max(0,x/ceiling))}%`;
+          return <div key={row.mode} className={`phase-band ${row.mode}`} data-state={row.final?'final':row.live?'live':'waiting'}>
+            <div className="band-label"><span className="band-number">0{i+1}</span><div><strong>{phaseLabel(row.mode,t)}</strong><small>{row.final?t('Measured','Измерено'):row.live?t('In progress','Идёт замер'):t('Pending','Ожидает')}</small></div></div>
+            <div className="band-rail" aria-hidden="true">{v!=null && <><div className="band-fill" style={{transform:`scaleX(${v/ceiling})`}}/><span className="band-tip" style={{left:pos(v)}}/></>}
+              {metric==='latency' && result && result.success>0 && <><i className="band-whisker" style={{left:pos(result.p50_ms),width:pos(result.p99_ms-result.p50_ms)}}/><i className="band-mark p50" style={{left:pos(result.p50_ms)}}/><i className="band-mark p99" style={{left:pos(result.p99_ms)}}/></>}
+            </div>
+            <strong className="band-value" title={metric==='latency' && result?.success ? `p50: ${number(locale,result.p50_ms,2)} · p95: ${number(locale,result.p95_ms,2)} · p99: ${number(locale,result.p99_ms,2)} ${unit}`:undefined}>{v==null?'—':number(locale,v,metric==='latency'?2:metric==='errors'?0:1)}</strong>
+          </div>;})}
+        <div className="plot-axis" aria-hidden="true"><div>{[0,1,2,3,4].map(tick=><span key={tick}>{(tick*ceiling/4).toLocaleString(locale,{maximumSignificantDigits:3})}</span>)}</div></div>
+      </div>
+      <p className="plot-caption">{metric==='latency' ? t('Bar: p95. End marks: p50 and p99 once a phase finishes.', 'Полоса: p95. Засечки: p50 и p99 завершённого этапа.') : metric==='sql' ? t('Live: response counters. Final: application and PostgreSQL counts must agree.', 'В процессе: счётчики ответов. Итог: сверка приложения с PostgreSQL.') : metric==='qps' ? t('PostgreSQL counters from pg_stat_statements, available after each phase.', 'Счётчики pg_stat_statements доступны после каждого завершённого этапа.') : metric==='hits' ? t('HIT / (HIT + MISS). Direct reads bypass the cache.', 'HIT / (HIT + MISS). При прямом чтении кэш не участвует.') : metric==='rps' ? t('Completed HTTP requests per second, including errors.', 'Завершённые HTTP-запросы в секунду, включая ошибки.') : t('Failed HTTP requests or responses that differ from the baseline.', 'Ошибки HTTP или несовпадения с эталонным ответом.')}</p>
+    </div><aside className="instrument-comparison">
+      <h3>{comparing ? `${phaseLabel(comparing.mode,t)} ${t('vs direct','/ напрямую')}` : t('Compared with direct reads','Сравнение с прямым чтением')}</h3>
+      <div className="instrument-delta"><span>HTTP p95</span><strong data-direction={deltaP95==null?'':deltaP95<0?'lower':deltaP95>0?'higher':''}>{deltaP95==null?'—':signature(deltaP95,locale)}</strong></div>
+      <div className="instrument-delta"><span>{t('SQL per 100 requests','SQL на 100 запросов')}</span><strong data-direction={deltaSQL==null?'':deltaSQL<0?'lower':deltaSQL>0?'higher':''}>{deltaSQL==null?'—':signature(deltaSQL,locale)}</strong></div>
+      <small>{!comparing ? t('Available from the second phase.','Появится со второго этапа.') : isLive ? t('Preliminary: current sample vs the completed baseline.','Предварительно: текущая выборка и полный прямой этап.') : t('Completed phases; lower is better for both metrics.','Завершённые этапы. Меньшая задержка и меньше SELECT означают улучшение.')}</small>
+    </aside></div>
+    {run && run.state!=='idle' && <div className="instrument-config">{run.settings.view==='basic'?t('Basic profile','Базовый профиль'):t('Profile overview','Расширенный профиль')} · {number(locale,run.settings.requests)} {t('requests per phase','запросов за этап')} · RTT {Object.values({client:run.settings.network?.client_rtt_ms??0,cache:run.settings.network?.cache_rtt_ms??0,db:run.settings.network?.db_rtt_ms??0}).join(' / ')} {t('ms','мс')}</div>}
+    <footer className="instrument-readout"><b>{current?phaseLabel(current.mode,t):t('Phase','Этап')}</b><span>{t('Requests','Запросы')} <strong>{count==null?'—':number(locale,count)}</strong></span><span>HTTP p95 <strong>{single?.success?`${number(locale,single.p95_ms,2)} ${t('ms','мс')}`:'—'}</strong></span><span>RPS <strong>{single?number(locale,single.rps,1):'—'}</strong></span><span>{t('Errors','Ошибки')} <strong>{single?number(locale,single.errors):'—'}</strong></span>{!hasData && <small>{t('No latency measured yet','Задержка ещё не измеряется')}</small>}</footer>
+  </section>;
+}

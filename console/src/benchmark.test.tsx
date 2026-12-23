@@ -1,3 +1,4 @@
+import { plottedValue, axisLimit } from './benchmark-plot';
 import { I18nProvider } from './i18n';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
@@ -45,17 +46,19 @@ it('does not present warmup progress as observed latency or throughput', () => {
   const html = renderToStaticMarkup(<BenchmarkMonitor run={{ state: 'running', phase: 'warming_db', settings, completed: 8, total: 330, results: [] }} />);
   expect(html).toContain('Preparing database');
   expect(html).toContain('No latency measured yet');
-  expect(html).not.toContain('benchmark-needle');
-  expect(html).not.toContain('LIVE MEASUREMENT');
+  expect(html).not.toContain('data-state="live"');
+  expect(html).not.toContain('class="band-fill"');
 });
-it('shows only observed live metrics and an animated needle, with final results taken from the last measured phase', () => {
+it('shows observed live metrics, then signed changes even when latency gets worse', () => {
   const html = renderToStaticMarkup(<BenchmarkMonitor run={{ state: 'running', phase: 'direct', settings, completed: 40, total: 330, results: [], live: { mode:'direct', completed: 10, success: 10, errors: 0, elapsed_ms: 100, rps: 100, p95_ms: 2.45 } }} />);
-  expect(html).toContain('LIVE MEASUREMENT');
+  expect(html).toContain('data-state="live"');
   expect(html).toContain('100.0');
   expect(html).toContain('2.45 ms');
-  expect(html).toContain('benchmark-needle');
+  expect(html).not.toContain('class="band-mark p99"');
   const final = renderToStaticMarkup(<BenchmarkMonitor run={{ state: 'done', phase: 'done', settings, completed: 330, total: 330, results: [direct, warm] }} />);
-  expect(final).toContain('Final measurement');
+  expect(final).toContain('Comparison complete');
+  expect(final).toContain('+33.3%');
+  expect(final).toContain('−100.0%');
   expect(final).toContain('4.00 ms');
 });
 
@@ -76,4 +79,26 @@ it('does not illuminate unobserved database/cache paths or show flow while idle'
   const directMeasured=renderToStaticMarkup(<NetworkDiagram network={localNetwork} change={()=>undefined} run={{...run,phase:'direct',live:{...run.live,mode:'direct',hits:0,db_selects:10}}}/>);
   expect(directMeasured).not.toContain('traffic" data-link="cache_rtt_ms"');
   expect(directMeasured).toContain('traffic" data-link="db_rtt_ms"');
+});
+
+it('compares per-success SQL rates during a phase instead of unequal raw totals', () => {
+  const live={mode:'cold' as const, completed:20,success:20,errors:0,elapsed_ms:1000,rps:20,p95_ms:4,hits:15,misses:5,db_selects:5};
+  expect(plottedValue('sql',{mode:'cold',live})).toBe(25);
+  expect(plottedValue('hits',{mode:'cold',live})).toBe(75);
+  expect(plottedValue('qps',{mode:'cold',live})).toBeUndefined();
+  expect(plottedValue('qps',{mode:'direct',final:direct})).toBe(100);
+  const html=renderToStaticMarkup(<BenchmarkMonitor run={{state:'running',phase:'cold',settings,completed:120,total:330,results:[direct],live}}/>);
+  expect(html).toContain('−75.0%');
+  expect(html).toContain('Preliminary');
+  expect(plottedValue('sql',{mode:'cold',live:{...live,errors:1}})).toBeUndefined();
+  expect(plottedValue('sql',{mode:'direct',final:{...direct,pg_selects:2}})).toBeUndefined();
+  expect(plottedValue('hits',{mode:'direct',final:direct})).toBeUndefined();
+  expect(plottedValue('latency',{mode:'cold',live:{...live,success:0}})).toBeUndefined();
+  expect(plottedValue('errors',{mode:'warm',final:warm})).toBe(0);
+  expect(plottedValue('rps',{mode:'cold'})).toBeUndefined();
+});
+it('keeps phase means and percentiles on a shared zero-based axis',()=>{
+  expect(axisLimit(2.44)).toBe(2.5);
+  expect(axisLimit(69)).toBe(100);
+  expect(axisLimit(0)).toBe(1);
 });
