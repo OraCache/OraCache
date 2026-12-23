@@ -842,3 +842,17 @@ make console-up
 Control Plane, Prometheus, Grafana и региональные экземпляры grpcui.
 См. [руководство и скриншоты](docs/console/README.md) и
 [архитектуру и HTTP API](docs/console/architecture.md).
+
+## Сравнение чтения из PostgreSQL с OraCache
+
+```bash
+docker compose -f compose.cp.yaml -f compose.profiles.yaml up -d --build --wait
+```
+
+На Mac с Colima используйте `docker --context colima compose` вместо `docker compose`,
+если этот контекст не выбран по умолчанию.
+
+Откройте [Cache Benchmark](http://127.0.0.1:4088/benchmark), нажмите **Compare modes**.
+Стенд запускает отдельный однорегиональный кластер, PostgreSQL с 10 000
+синтетических профилей, сервис профилей, HTTP-нагрузчик и существующую консоль.
+См. [методику, API и остановку стенда](docs/profile-benchmark.md).

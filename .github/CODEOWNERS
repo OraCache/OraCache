@@ -60,3 +60,12 @@
 /docs/console/ @pluplohapy @petruekhin
 /Dockerfile.console @petruekhin
 /compose.console.yaml @petruekhin
+
+# Profile application benchmark demo
+/internal/profiledemo/ @pluplohapy
+/internal/loadbenchmark/ @pluplohapy
+/cmd/oracache-profiles/ @pluplohapy
+/cmd/oracache-load/ @pluplohapy
+/configs/profile-demo/ @pluplohapy
+/compose.profiles.yaml @pluplohapy
+/Dockerfile.profiles @pluplohapy

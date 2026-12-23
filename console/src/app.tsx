@@ -8,6 +8,7 @@ import { useQuery } from './api';
 import type { Config, Snapshot } from './api';
 import { OverviewPage, RegionsPage, TopologyPage } from './cluster';
 import { DataPage } from './data';
+import { BenchmarkPage } from './benchmark';
 import { InfrastructurePage, LogsPage, ServicesPage } from './infrastructure';
 import { NodesPage, OperationsPage } from './nodes';
 import { GrafanaPage, GRPCPage, ReplicationPage, SettingsPage } from './system';
@@ -27,6 +28,7 @@ const sections = [
   { title: 'Developer Tools', items: [
     { to: '/data', title: 'Data Explorer', icon: Database }, { to: '/grpc', title: 'gRPC API Explorer', icon: CodeXml },
     { to: '/api-docs', title: 'API Documentation', icon: CircleHelp },
+    { to: '/benchmark', title: 'Cache Benchmark', icon: ChartNoAxesCombined },
   ] },
   { title: 'Observability', items: [
     { to: '/grafana', title: 'Grafana', icon: ChartNoAxesCombined }, { to: '/logs', title: 'Container Logs', icon: Terminal },
@@ -101,6 +103,7 @@ export function App() {
           <Route path="/services" element={<ServicesPage {...props} />} />
           <Route path="/operations" element={<OperationsPage {...props} />} />
           <Route path="/data" element={<DataPage {...props} />} />
+          <Route path="/benchmark" element={<BenchmarkPage config={connection.data} />} />
           <Route path="/grpc" element={<GRPCPage {...props} />} />
           <Route path="/api-docs" element={<GRPCPage {...props} documentation />} />
           <Route path="/grafana" element={<GrafanaPage {...props} />} />

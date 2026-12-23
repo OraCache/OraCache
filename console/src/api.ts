@@ -7,6 +7,7 @@ export interface RegionEndpoint {
   readonly point?: readonly [number, number];
 }
 export interface Config {
+  readonly benchmark_enabled?: boolean;
   readonly profile: string;
   readonly regions: readonly RegionEndpoint[];
   readonly grafana: string;

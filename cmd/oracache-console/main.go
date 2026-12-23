@@ -71,6 +71,7 @@ func run(ctx context.Context) error {
 			Prometheus:   getenv("CONSOLE_PROMETHEUS", "http://prometheus:9090"),
 			Grafana:      getenv("CONSOLE_GRAFANA", "http://127.0.0.1:33000"),
 			GrafanaProbe: os.Getenv("CONSOLE_GRAFANA_PROBE"), Provisioner: os.Getenv("CONSOLE_PROVISIONER"),
+			BenchmarkURL: os.Getenv("CONSOLE_BENCHMARK_URL"), ProfilesURL: os.Getenv("CONSOLE_PROFILES_URL"),
 			ProviderToken: token, Profile: getenv("CONSOLE_PROFILE", "Local Docker"),
 			Version: getenv("CONSOLE_VERSION", "dev"), WriteEnabled: enabled("CONSOLE_WRITE"),
 			DockerWrites: enabled("CONSOLE_DOCKER_WRITE"), Image: getenv("CONSOLE_STORAGE_IMAGE", "oracache-cp:local"),

@@ -1,0 +1,101 @@
+import { expect, test } from '@playwright/test';
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+
+test.skip(process.env.CONSOLE_TEST_PROFILE_BENCHMARK !== '1', 'Run on the dedicated profile benchmark stack');
+
+interface Measurement {
+  mode: 'direct' | 'cold' | 'warm'; requests: number; success: number; errors: number;
+  db_selects: number; pg_selects: number; hits: number; misses: number;
+  p50_ms: number; p95_ms: number; p99_ms: number; rps: number; hit_rate: number;
+}
+interface CompletedRun {
+  state: string; settings: { view: string }; results: Measurement[];
+}
+
+test('reads actual profiles and compares two reproducible workloads', async ({ page }) => {
+  const pageErrors: string[] = [];
+  page.on('pageerror', error => pageErrors.push(error.message));
+  page.on('console', event => { if (event.type() === 'error') pageErrors.push(event.text()); });
+  const capture = process.env.CONSOLE_SCREENSHOTS;
+  if (capture) {
+    await mkdir(capture, { recursive: true });
+    await page.setViewportSize({ width: 1680, height: 1050 });
+  }
+  await page.goto('/benchmark');
+  await expect(page.getByRole('heading', { name: 'Cache Benchmark' })).toBeVisible();
+  const compare = page.getByRole('button', { name: 'Compare modes' });
+  await expect(compare).toBeEnabled({ timeout: 30_000 });
+  await expect(page.getByRole('combobox', { name: 'Workload', exact: true })).toHaveValue('overview');
+  const read = page.getByRole('button', { name: 'Read profile' });
+  const profile = page.locator('.benchmark-profile-result');
+  const readPath = page.getByRole('combobox', { name: 'Read path' });
+  await readPath.selectOption('direct');
+  await read.click();
+  await expect(profile.getByText('direct', { exact: true })).toBeVisible();
+  await expect(profile.getByText('SQL SELECTs: 1')).toBeVisible();
+  const directPayload = JSON.parse(await profile.locator('pre').innerText()) as { city: string; connections?: unknown; activity?: unknown };
+  expect(directPayload.connections).toBeDefined();
+  expect(directPayload.activity).toBeDefined();
+  // Repost the same city to clear both manual cache views, without changing the sample data.
+  const invalidate = await page.request.post('/api/v1/benchmark/profiles/1', {
+    headers: { Origin: new URL(page.url()).origin, 'Content-Type': 'application/json' },
+    data: { city: directPayload.city },
+  });
+  expect(invalidate.ok()).toBe(true);
+  await readPath.selectOption('cache');
+  await read.click();
+  await expect(profile.getByText('miss', { exact: true })).toBeVisible();
+  await expect(profile.getByText('SQL SELECTs: 1')).toBeVisible();
+  expect(JSON.parse(await profile.locator('pre').innerText())).toEqual(directPayload);
+  await read.click();
+  await expect(profile.getByText('hit', { exact: true })).toBeVisible();
+  await expect(profile.getByText('SQL SELECTs: 0')).toBeVisible();
+  expect(JSON.parse(await profile.locator('pre').innerText())).toEqual(directPayload);
+  if (capture) await page.screenshot({ path: join(capture, 'profile-hit.png'), fullPage: true });
+
+  await page.getByLabel('Requests / phase').fill('400');
+  await page.getByLabel('Concurrent clients').fill('8');
+  await page.getByLabel('Target requests/s').fill('200');
+  for (const view of ['overview', 'basic'] as const) {
+    await page.getByRole('combobox', { name: 'Workload', exact: true }).selectOption(view);
+    const started = page.waitForResponse(response => response.url().endsWith('/api/v1/benchmark/runs') && response.request().method() === 'POST');
+    await compare.click();
+    expect((await started).status()).toBe(202);
+    await expect(page.getByRole('button', { name: 'Running…' })).toBeDisabled();
+    await expect(read).toBeDisabled();
+    await expect(page.getByText('Comparison complete', { exact: true })).toBeVisible({ timeout: 35_000 });
+    const res = await page.request.get('/api/v1/benchmark/runs/current');
+    expect(res.ok()).toBe(true);
+    const run = await res.json() as CompletedRun;
+    expect(run.state).toBe('done');
+    expect(run.settings.view).toBe(view);
+    expect(run.results.map(r => r.mode)).toEqual(['direct', 'cold', 'warm']);
+    const [direct, cold, warm] = run.results;
+    expect(direct?.pg_selects).toBe(400);
+    expect(cold?.pg_selects).toBeGreaterThan(0);
+    expect(cold?.pg_selects).toBeLessThan(400);
+    expect(warm?.pg_selects).toBe(0);
+    expect(warm?.hit_rate).toBe(1);
+    for (const result of run.results) {
+      expect(result.success).toBe(400);
+      expect(result.errors).toBe(0);
+      expect(result.db_selects).toBe(result.pg_selects);
+      expect(result.p50_ms).toBeGreaterThan(0);
+      expect(result.p95_ms).toBeGreaterThanOrEqual(result.p50_ms);
+      expect(result.p99_ms).toBeGreaterThanOrEqual(result.p95_ms);
+      expect(result.rps).toBeGreaterThan(0);
+    }
+    await expect(page.getByText('100.0% fewer PostgreSQL SELECTs · warm vs direct')).toBeVisible();
+    await expect(page.getByText(view === 'overview' ? /Profile overview · 400 requests/ : /Basic profile · 400 requests/)).toBeVisible();
+    expect(await page.locator('body').evaluate(body => body.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()?.width ?? 1366);
+    if (capture) await page.screenshot({ path: join(capture, `benchmark-${view}-dark.png`), fullPage: true });
+    console.log(JSON.stringify({ view, results: run.results }));
+  }
+  await page.getByRole('button', { name: 'Cycle theme' }).click();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+  await page.setViewportSize({ width: 1280, height: 800 });
+  expect(await page.locator('body').evaluate(body => body.scrollWidth)).toBeLessThanOrEqual(1280);
+  if (capture) await page.screenshot({ path: join(capture, 'benchmark-basic-light.png'), fullPage: true });
+  expect(pageErrors).toEqual([]);
+});

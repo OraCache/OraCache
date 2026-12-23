@@ -39,6 +39,8 @@ type Config struct {
 	Grafana       string
 	GrafanaProbe  string
 	Provisioner   string
+	BenchmarkURL  string
+	ProfilesURL   string
 	ProviderToken string
 	Image         string
 	Network       string
@@ -62,6 +64,7 @@ type Server struct {
 	journal       *journal
 	work          chan operationRequest
 	mutationSlots chan struct{}
+	benchmarkMu   sync.Mutex
 	rateMu        sync.Mutex
 	rateWindow    time.Time
 	rateCount     int
@@ -74,7 +77,7 @@ func New(cfg Config) (*Server, error) {
 	if cfg.ControlPlane == "" || len(cfg.Regions) == 0 || len(cfg.Regions) > 8 {
 		return nil, errors.New("configure a Control Plane and one to eight regions")
 	}
-	for _, endpoint := range []string{cfg.Prometheus, cfg.Grafana, cfg.GrafanaProbe, cfg.Provisioner} {
+	for _, endpoint := range []string{cfg.Prometheus, cfg.Grafana, cfg.GrafanaProbe, cfg.Provisioner, cfg.BenchmarkURL, cfg.ProfilesURL} {
 		if endpoint != "" && !validEndpoint(endpoint) {
 			return nil, errors.New("invalid configured HTTP endpoint")
 		}
@@ -157,9 +160,13 @@ func (s *Server) Handler(assets fs.FS) (http.Handler, error) {
 	mux.HandleFunc("GET /api/v1/config", func(w http.ResponseWriter, _ *http.Request) {
 		respond(w, http.StatusOK, map[string]any{"profile": s.cfg.Profile, "regions": s.cfg.Regions,
 			"grafana": s.cfg.Grafana, "version": s.cfg.Version, "write_enabled": s.cfg.WriteEnabled,
-			"docker_writes": s.cfg.DockerWrites, "image": s.cfg.Image, "network": s.cfg.Network})
+			"benchmark_enabled": s.cfg.BenchmarkURL != "" && s.cfg.ProfilesURL != "", "docker_writes": s.cfg.DockerWrites, "image": s.cfg.Image, "network": s.cfg.Network})
 	})
 	mux.HandleFunc("GET /api/v1/snapshot", s.getSnapshot)
+	mux.HandleFunc("GET /api/v1/benchmark/runs/current", s.benchmark)
+	mux.HandleFunc("POST /api/v1/benchmark/runs", s.limit(s.benchmark))
+	mux.HandleFunc("GET /api/v1/benchmark/profiles/{id}", s.limit(s.benchmark))
+	mux.HandleFunc("POST /api/v1/benchmark/profiles/{id}", s.limit(s.benchmark))
 	mux.HandleFunc("POST /api/v1/data/{method}", s.limit(s.data))
 	mux.HandleFunc("POST /api/v1/compare", s.limit(s.compare))
 	mux.HandleFunc("POST /api/v1/profile/{direction}", s.limit(convertProfile))

@@ -1,0 +1,304 @@
+// Package profiledemo implements the demo application, outside OraCache's core.
+package profiledemo
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	pb "github.com/OraCache/oracache/gen/gateway/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
+)
+
+// ReadSQL is identical in direct and cache-aside modes.
+const ReadSQL = "SELECT json_build_object('id',id,'full_name',full_name,'age',age,'city',city,'bio',bio)::text FROM profiles WHERE id=$1"
+
+// OverviewSQL assembles a real social-profile projection from indexed relations.
+// Related profiles expose immutable names only, so changing profile 1's city
+// cannot invalidate another profile's overview.
+const OverviewSQL = `SELECT json_build_object(
+    'id',p.id,'full_name',p.full_name,'age',p.age,'city',p.city,'bio',p.bio,
+    'connections',(SELECT json_agg(json_build_object('id',f.id,'name',f.full_name,'kind',c.kind) ORDER BY f.id)
+        FROM profile_connections c JOIN profiles f ON f.id=c.friend_id WHERE c.profile_id=p.id),
+    'activity',(SELECT json_object_agg(kind,n ORDER BY kind) FROM
+        (SELECT kind,count(*) AS n FROM profile_activity WHERE profile_id=p.id GROUP BY kind) a)
+)::text FROM profiles p WHERE p.id=$1`
+
+const statsSQL = "SELECT coalesce(sum(calls),0)::bigint FROM pg_stat_statements WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database()) AND (query LIKE 'SELECT json_build_object(%FROM profiles WHERE id=$1' OR query LIKE 'SELECT json_build_object(%FROM profiles p WHERE p.id=$1')"
+
+type view string
+
+const (
+	basicView    view = "basic"
+	overviewView view = "overview"
+)
+
+type repository interface {
+	read(context.Context, int, view) ([]byte, error)
+	update(context.Context, string) error
+	stats(context.Context) (int64, error)
+	ready(context.Context) error
+}
+
+type postgres struct {
+	db     *sql.DB
+	seeded atomic.Bool
+}
+
+func (p *postgres) read(ctx context.Context, id int, v view) ([]byte, error) {
+	query := ReadSQL
+	if v == overviewView {
+		query = OverviewSQL
+	}
+	var payload []byte
+	err := p.db.QueryRowContext(ctx, query, id).Scan(&payload)
+	return payload, err
+}
+func (p *postgres) update(ctx context.Context, city string) error {
+	r, err := p.db.ExecContext(ctx, "UPDATE profiles SET city=$1 WHERE id=1", city)
+	if err != nil {
+		return err
+	}
+	n, err := r.RowsAffected()
+	if err == nil && n != 1 {
+		return sql.ErrNoRows
+	}
+	return err
+}
+func (p *postgres) stats(ctx context.Context) (int64, error) {
+	var count int64
+	err := p.db.QueryRowContext(ctx, statsSQL).Scan(&count)
+	return count, err
+}
+func (p *postgres) ready(ctx context.Context) error {
+	if p.seeded.Load() {
+		return p.db.PingContext(ctx)
+	}
+	var count int
+	if err := p.db.QueryRowContext(ctx, "SELECT count(*) FROM profiles").Scan(&count); err != nil {
+		return err
+	}
+	if count != 10000 {
+		return fmt.Errorf("unexpected seed count %d", count)
+	}
+	_, err := p.stats(ctx)
+	if err == nil {
+		p.seeded.Store(true)
+	}
+	return err
+}
+
+type gateway interface {
+	Get(context.Context, *pb.GetRequest, ...grpc.CallOption) (*pb.GetResponse, error)
+	Put(context.Context, *pb.PutRequest, ...grpc.CallOption) (*pb.PutResponse, error)
+	Delete(context.Context, *pb.DeleteRequest, ...grpc.CallOption) (*pb.DeleteResponse, error)
+}
+
+type service struct {
+	repo    repository
+	cache   gateway
+	routes  string
+	http    *http.Client
+	selects atomic.Int64
+	manual  sync.Mutex
+}
+
+var namespacePattern = regexp.MustCompile("^[a-z0-9][a-z0-9-]{0,62}$")
+
+// Handler creates the profile API backed by a shared DB connection pool and
+// OraCache Gateway. The manual profile has single-process write semantics.
+func Handler(db *sql.DB, cache pb.CacheGatewayClient, routes string) http.Handler {
+	return (&service{repo: &postgres{db: db}, cache: cache, routes: routes, http: &http.Client{Timeout: 2 * time.Second}}).handler()
+}
+func (s *service) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.health)
+	mux.HandleFunc("GET /stats", s.stats)
+	mux.HandleFunc("GET /profiles/{id}", s.profile)
+	mux.HandleFunc("POST /profiles/1", s.update)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		mux.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+func fail(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}
+func (s *service) health(w http.ResponseWriter, r *http.Request) {
+	if err := s.repo.ready(r.Context()); err != nil {
+		fail(w, 503, "Profile database not ready")
+		return
+	}
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, s.routes, nil)
+	if err != nil {
+		fail(w, 503, "Gateway route URL invalid")
+		return
+	}
+	res, err := s.http.Do(req)
+	if err != nil {
+		fail(w, 503, "Gateway routes unavailable")
+		return
+	}
+	defer res.Body.Close()
+	var routes struct {
+		Read  map[string]json.RawMessage `json:"read_routes"`
+		Write map[string]json.RawMessage `json:"write_routes"`
+	}
+	if res.StatusCode != 200 || json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&routes) != nil || len(routes.Read) == 0 || len(routes.Write) == 0 {
+		fail(w, 503, "Gateway routes not ready")
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"ready": true})
+}
+func (s *service) stats(w http.ResponseWriter, r *http.Request) {
+	pg, err := s.repo.stats(r.Context())
+	if err != nil {
+		fail(w, 503, "PostgreSQL statistics unavailable")
+		return
+	}
+	writeJSON(w, 200, map[string]int64{"app_selects": s.selects.Load(), "pg_selects": pg})
+}
+func cacheKey(namespace string, id int, v view) string {
+	if v == basicView {
+		return fmt.Sprintf("profile-demo:%s:%d", namespace, id)
+	}
+	return fmt.Sprintf("profile-demo:%s:%s:%d", namespace, v, id)
+}
+func (s *service) readDB(ctx context.Context, id int, v view) ([]byte, error) {
+	s.selects.Add(1)
+	return s.repo.read(ctx, id, v)
+}
+func (s *service) profile(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(r.PathValue("id"))
+	mode := r.URL.Query().Get("mode")
+	if mode == "" {
+		mode = "direct"
+	}
+	ns := r.URL.Query().Get("namespace")
+	if ns == "" {
+		ns = "manual"
+	}
+	v := view(r.URL.Query().Get("view"))
+	if v == "" {
+		v = basicView
+	}
+	if err != nil || (v != basicView && v != overviewView) || id < 1 || id > 10000 || !namespacePattern.MatchString(ns) || (mode != "direct" && mode != "cache") || (id == 1 && ns != "manual") {
+		fail(w, 400, "Invalid profile ID, mode, view or namespace")
+		return
+	}
+	// Only profile 1 may be changed. All its readers share the same lock;
+	// benchmark IDs are immutable and can be served concurrently.
+	if id == 1 {
+		s.manual.Lock()
+		defer s.manual.Unlock()
+	}
+	payload, source, dbQueries, err := s.read(r.Context(), id, mode, ns, v)
+	w.Header().Set("X-DB-Queries", strconv.Itoa(dbQueries))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			fail(w, 404, "Profile not found")
+			return
+		}
+		fail(w, 503, "Profile dependency could not complete request")
+		return
+	}
+	w.Header().Set("X-Profile-Source", source)
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(payload)
+}
+func (s *service) read(ctx context.Context, id int, mode, ns string, v view) ([]byte, string, int, error) {
+	if mode == "direct" {
+		data, err := s.readDB(ctx, id, v)
+		return data, "direct", 1, err
+	}
+	key := cacheKey(ns, id, v)
+	hit, err := s.cache.Get(ctx, &pb.GetRequest{Key: key})
+	if err != nil {
+		return nil, "", 0, fmt.Errorf("cache get: %w", err)
+	}
+	switch hit.GetStatus() {
+	case pb.GetStatus_GET_STATUS_HIT:
+		if !json.Valid(hit.GetData()) {
+			return nil, "", 0, errors.New("invalid cached profile")
+		}
+		return hit.GetData(), "hit", 0, nil
+	case pb.GetStatus_GET_STATUS_MISS:
+	default:
+		return nil, "", 0, fmt.Errorf("unexpected cache get status %s", hit.GetStatus())
+	}
+	data, err := s.readDB(ctx, id, v)
+	if err != nil {
+		return nil, "", 1, err
+	}
+	// A concurrent fill can win between the MISS and this conditional PUT.
+	// Re-read the winning value; never overwrite it with an unconditional PUT.
+	written, err := s.cache.Put(ctx, &pb.PutRequest{Key: key, Data: data, ExpectedRev: proto.Uint64(0)})
+	if err != nil {
+		return nil, "", 1, fmt.Errorf("cache put: %w", err)
+	}
+	switch written.GetStatus() {
+	case pb.PutStatus_PUT_STATUS_OK:
+		return data, "miss", 1, nil
+	case pb.PutStatus_PUT_STATUS_CONFLICT:
+		winner, err := s.cache.Get(ctx, &pb.GetRequest{Key: key})
+		if err != nil {
+			return nil, "", 1, fmt.Errorf("cache conflict re-read: %w", err)
+		}
+		if winner.GetStatus() != pb.GetStatus_GET_STATUS_HIT || !json.Valid(winner.GetData()) {
+			return nil, "", 1, errors.New("cache conflict not resolved")
+		}
+		return winner.GetData(), "miss", 1, nil
+	default:
+		return nil, "", 1, fmt.Errorf("unexpected cache put status %s", written.GetStatus())
+	}
+}
+func (s *service) update(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		City string `json:"city"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 2048)
+	d := json.NewDecoder(r.Body)
+	d.DisallowUnknownFields()
+	if d.Decode(&req) != nil || !errors.Is(d.Decode(new(json.RawMessage)), io.EOF) || strings.TrimSpace(req.City) == "" || utf8.RuneCountInString(req.City) > 100 {
+		fail(w, 400, "Expected a city of 1–100 characters")
+		return
+	}
+	s.manual.Lock()
+	defer s.manual.Unlock()
+	// Invalidate BEFORE committing: on a process crash after UPDATE, a
+	// persistent dirty HIT cannot survive. No concurrent reader can refill
+	// until the UPDATE finishes. If deletion fails, do not change the DB.
+	// This demonstration deliberately supports just one profile-service replica.
+	for _, v := range []view{basicView, overviewView} {
+		res, err := s.cache.Delete(r.Context(), &pb.DeleteRequest{Key: cacheKey("manual", 1, v)})
+		if err != nil || (res.GetStatus() != pb.DeleteStatus_DELETE_STATUS_DELETED && res.GetStatus() != pb.DeleteStatus_DELETE_STATUS_NOT_FOUND) {
+			fail(w, 503, "Invalidation failed; profile was not updated")
+			return
+		}
+	}
+	if err := s.repo.update(r.Context(), req.City); err != nil {
+		fail(w, 503, "Profile update failed")
+		return
+	}
+	writeJSON(w, 200, map[string]string{"city": req.City, "cache": "invalidated"})
+}
