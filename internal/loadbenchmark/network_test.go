@@ -76,7 +76,7 @@ func TestNetworkBounds(t *testing.T) {
 			t.Errorf("accepted %+v", n)
 		}
 	}
-	if _, err := (Settings{Network: Network{0, 1, 200}}).defaults(); err != nil {
+	if _, err := (Settings{Network: Network{ClientRTTMS: 0, CacheRTTMS: 1, DBRTTMS: 200}}).defaults(); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -149,5 +149,45 @@ func TestNetworkCleanupFailureInvalidatesRun(t *testing.T) {
 	result := svc.current()
 	if result.State != "error" || len(result.Results) != 3 || !strings.Contains(result.Error, "network cleanup failed") {
 		t.Fatalf("failed cleanup not visible: %+v", result)
+	}
+}
+
+func TestRegionalProxyDelaysAndCleanup(t *testing.T) {
+	f := makeFakeToxi()
+	f.values["replication"] = map[string]toxic{}
+	main := httptest.NewServer(f)
+	defer main.Close()
+	a := makeFakeToxi()
+	a.values["replication"] = map[string]toxic{}
+	slaveA := httptest.NewServer(a)
+	defer slaveA.Close()
+	b := makeFakeToxi()
+	b.values["replication"] = map[string]toxic{}
+	slaveB := httptest.NewServer(b)
+	defer slaveB.Close()
+	svc, err := NewWithNetwork(main.URL, main.URL, main.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.replicationProxies = map[string][]string{"region-b": {slaveA.URL, slaveB.URL}}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	n := Network{ClientRTTMS: 4, ReplicationRTTMS: map[string]int{"region-b": 17}}
+	if err := svc.applyNetwork(ctx, n); err != nil {
+		t.Fatal(err)
+	}
+	for _, mock := range []*fakeToxi{a, b} {
+		mock.mu.Lock()
+		up, down := mock.values["replication"]["delay-up"], mock.values["replication"]["delay-down"]
+		mock.mu.Unlock()
+		if up.Attributes.Latency != 8 || down.Attributes.Latency != 9 {
+			t.Fatalf("bad split: %+v %+v", up, down)
+		}
+	}
+	if err := svc.resetNetwork(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.verifyNetwork(ctx, Network{}); err != nil {
+		t.Fatal(err)
 	}
 }

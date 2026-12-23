@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	cp "github.com/OraCache/oracache/gen/controlplane/v1"
+	"google.golang.org/grpc"
 	"io"
 	mathrand "math/rand/v2"
 	"net/http"
@@ -26,6 +28,7 @@ const (
 )
 
 type Settings struct {
+	Scenario    string  `json:"scenario"`
 	Requests    int     `json:"requests"`
 	Concurrency int     `json:"concurrency"`
 	RPS         int     `json:"rps"`
@@ -36,8 +39,18 @@ type Settings struct {
 }
 
 func (s Settings) defaults() (Settings, error) {
+	if s.Scenario == "" {
+		s.Scenario = "read"
+	}
+	if s.Scenario != "read" && s.Scenario != "replication" {
+		return Settings{}, errors.New("scenario must be read or replication")
+	}
 	if s.Requests == 0 {
-		s.Requests = 1000
+		if s.Scenario == "replication" {
+			s.Requests = 10
+		} else {
+			s.Requests = 1000
+		}
 	}
 	if s.Concurrency == 0 {
 		s.Concurrency = 8
@@ -74,8 +87,14 @@ func (s Settings) defaults() (Settings, error) {
 	if s.View != "basic" && s.View != "overview" {
 		return Settings{}, errors.New("view must be basic or overview")
 	}
-	if s.Requests < 100 || s.Requests > 5000 || s.Concurrency < 1 || s.Concurrency > 32 {
-		return Settings{}, errors.New("requests must be 100–5000, concurrency 1–32")
+	if s.Concurrency < 1 || s.Concurrency > 32 {
+		return Settings{}, errors.New("concurrency must be 1–32")
+	}
+	if s.Scenario == "replication" && (s.Requests < 1 || s.Requests > 100) {
+		return Settings{}, errors.New("replication requests must be 1–100")
+	}
+	if s.Scenario == "read" && (s.Requests < 100 || s.Requests > 5000) {
+		return Settings{}, errors.New("read requests must be 100–5000")
 	}
 	return s, nil
 }
@@ -149,14 +168,17 @@ type livePhase struct {
 
 // Run is the published snapshot of the current or most recent experiment.
 type Run struct {
-	State     string   `json:"state"`
-	Phase     string   `json:"phase"`
-	Completed int      `json:"completed"`
-	Total     int      `json:"total"`
-	Settings  Settings `json:"settings"`
-	Results   []Result `json:"results"`
-	Error     string   `json:"error,omitempty"`
-	Live      *Live    `json:"live,omitempty"`
+	Topology           *Topology          `json:"topology,omitempty"`
+	WriteAck           *AckStats          `json:"write_ack,omitempty"`
+	ReplicationResults []ReplicationStats `json:"replication_results,omitempty"`
+	State              string             `json:"state"`
+	Phase              string             `json:"phase"`
+	Completed          int                `json:"completed"`
+	Total              int                `json:"total"`
+	Settings           Settings           `json:"settings"`
+	Results            []Result           `json:"results"`
+	Error              string             `json:"error,omitempty"`
+	Live               *Live              `json:"live,omitempty"`
 }
 
 type stats struct {
@@ -174,14 +196,18 @@ type sample struct {
 
 // Service owns the run lifecycle and only accesses the profile service over HTTP.
 type Service struct {
-	base    string
-	control string
-	toxi    string
-	client  *http.Client
-	mu      sync.Mutex
-	run     Run
-	done    chan struct{}
-	live    *livePhase
+	cpConn             *grpc.ClientConn
+	cp                 cp.ControlPlaneAPIClient
+	gateways           map[string][]regionalGateway
+	replicationProxies map[string][]string
+	base               string
+	control            string
+	toxi               string
+	client             *http.Client
+	mu                 sync.Mutex
+	run                Run
+	done               chan struct{}
+	live               *livePhase
 }
 
 // New constructs a service with a fixed, internal HTTP destination.
@@ -309,11 +335,33 @@ func (s *Service) start(ctx context.Context, settings Settings) (Run, bool) {
 	namespace := "bench-" + hex.EncodeToString(nonce[:])
 	s.live = nil
 	s.run = Run{State: "running", Phase: "warming_db", Total: len(warmIDs) + 3*len(ids), Settings: settings, Results: []Result{}}
+	if settings.Scenario == "replication" {
+		s.run.Phase = "replication"
+		s.run.Total = settings.Requests
+	}
 	s.done = make(chan struct{})
 	go func() {
 		runCtx, cancel := context.WithTimeout(ctx, 18*time.Minute)
 		defer cancel()
-		s.finish(s.runWithNetwork(runCtx, settings, ids, warmIDs, namespace))
+		if s.cp != nil {
+			t := s.topology(runCtx)
+			s.mu.Lock()
+			s.run.Topology = &t
+			s.mu.Unlock()
+			if !t.Ready {
+				s.finish(errors.New(t.Error))
+				return
+			}
+		}
+		err := s.runWithNetwork(runCtx, settings, ids, warmIDs, namespace)
+		if err == nil && s.cp != nil {
+			after := s.topology(runCtx)
+			before := s.current().Topology
+			if !after.Ready || !sameTopology(before, &after) {
+				err = errors.New("topology changed or became unavailable during benchmark")
+			}
+		}
+		s.finish(err)
 	}()
 	return s.run, true
 }
@@ -548,6 +596,7 @@ func reply(w http.ResponseWriter, code int, v any) {
 // Handler exposes run control, progress and liveness. root owns background work.
 func (s *Service) Handler(root context.Context) http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /topology", func(w http.ResponseWriter, r *http.Request) { reply(w, 200, s.topology(r.Context())) })
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("GET /runs/current", func(w http.ResponseWriter, _ *http.Request) { reply(w, 200, s.current()) })
 	mux.HandleFunc("POST /runs", func(w http.ResponseWriter, r *http.Request) {
@@ -562,6 +611,26 @@ func (s *Service) Handler(root context.Context) http.Handler {
 		if err != nil {
 			reply(w, 400, map[string]string{"error": err.Error()})
 			return
+		}
+		if settings.Scenario == "replication" && len(s.gateways) < 2 {
+			reply(w, 400, map[string]string{"error": "replication requires configured regional gateways"})
+			return
+		}
+		for region := range settings.Network.ReplicationRTTMS {
+			if len(s.replicationProxies[region]) == 0 {
+				reply(w, 400, map[string]string{"error": "unknown replication delay target"})
+				return
+			}
+		}
+		// Freeze every configured link, including explicit zero-delay defaults,
+		// into the published experiment settings.
+		if len(s.replicationProxies) > 0 {
+			if settings.Network.ReplicationRTTMS == nil {
+				settings.Network.ReplicationRTTMS = make(map[string]int, len(s.replicationProxies))
+			}
+			for region := range s.replicationProxies {
+				settings.Network.ReplicationRTTMS[region] = settings.Network.ReplicationRTTMS[region]
+			}
 		}
 		run, started := s.start(root, settings)
 		if !started {

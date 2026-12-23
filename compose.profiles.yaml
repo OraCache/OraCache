@@ -86,6 +86,8 @@ services:
       PROFILE_URL: http://oracache-network:18080
       PROFILE_CONTROL_URL: http://oracache-profiles:8080
       TOXIPROXY_URL: http://oracache-network:8474
+      BENCHMARK_CP_ADDR: cp-api:28081
+      BENCHMARK_REGIONAL_GATEWAYS: '{"region-a":[{"id":"gw-local","address":"api-gateway:28080","routes":"http://api-gateway:9466/routes"}]}'
       LISTEN: :8081
     depends_on:
       oracache-profiles: {condition: service_healthy}

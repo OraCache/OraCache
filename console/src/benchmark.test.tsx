@@ -142,3 +142,19 @@ it('reports all three gauge phases from observed data and marks missing phases p
   expect(html).toContain('20 / 100');
   expect(html).toContain('100 / 100');
 });
+
+import { validShape, topologyCommand, ClusterDiagram } from './benchmark-topology';
+
+it('limits the local topology and only renders actual regions from the snapshot',()=>{
+  expect(validShape({regions:4,partitions:4,replicas:3,gateways:1})).toBe(false);
+  expect(validShape({regions:2,partitions:2,replicas:3,gateways:2})).toBe(true);
+  expect(topologyCommand({regions:3,partitions:2,replicas:1,gateways:2})).toContain('--regions 3 --partitions 2 --replicas 1 --gateways 2');
+  const topo={ready:true,revision:1,partition_count:1,replication_targets:['region-b'],regions:[{id:'region-a',role:'master',gateways:[{id:'gw-a',ready:true}],partitions:[{id:0,group_id:'a',leader:'a1',replicas:[{id:'a1',ready:true}]}]},{id:'region-b',role:'slave',gateways:[{id:'gw-b',ready:true}],partitions:[{id:0,group_id:'b',leader:'b1',replicas:[{id:'b1',ready:true}]}]}]};
+  const html=renderToStaticMarkup(<ClusterDiagram topology={topo} delays={{'region-b':81}} change={()=>undefined}/>);
+  expect(html).toContain('region-b');
+  expect(html).not.toContain('region-c');
+  expect(html).toContain('value="81"');
+  expect(html).toContain('gw-b');
+  expect(validNetwork({...localNetwork,replication_rtt_ms:{'region-b':201}})).toBe(false);
+  expect(validNetwork({...localNetwork,replication_rtt_ms:{'region-b':17}})).toBe(true);
+});

@@ -10,6 +10,10 @@ import (
 func TestBenchmarkProxyBoundary(t *testing.T) {
 	state := "idle"
 	generator := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/topology" {
+			respond(w, 200, map[string]bool{"ready": true})
+			return
+		}
 		if r.URL.Path == "/runs/current" {
 			respond(w, 200, map[string]string{"state": state})
 			return
@@ -58,6 +62,7 @@ func TestBenchmarkProxyBoundary(t *testing.T) {
 	invoke(http.MethodGet, "/api/v1/benchmark/profiles/1?mode=bad", "", 400)
 	invoke(http.MethodGet, "/api/v1/benchmark/profiles/1?mode=cache&view=invalid", "", 400)
 	invoke(http.MethodPost, "/api/v1/benchmark/profiles/2", "{}", 400)
+	invoke(http.MethodGet, "/api/v1/benchmark/topology", "", 200)
 	invoke(http.MethodPost, "/api/v1/benchmark/runs", "{}", 202)
 	invoke(http.MethodGet, "/api/v1/benchmark/profiles/1?mode=cache", "", 409)
 	if count != 1 {

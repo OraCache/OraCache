@@ -69,3 +69,7 @@
 /configs/profile-demo/ @pluplohapy
 /compose.profiles.yaml @pluplohapy
 /Dockerfile.profiles @pluplohapy
+
+/scripts/profile-topology.py @pluplohapy
+/scripts/profile-topology-test.py @pluplohapy
+/docs/profile-topology.md @pluplohapy

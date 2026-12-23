@@ -13,13 +13,19 @@ import (
 
 // Network is simulated additional TCP round-trip latency on each independent hop.
 type Network struct {
-	ClientRTTMS int `json:"client_rtt_ms"`
-	CacheRTTMS  int `json:"cache_rtt_ms"`
-	DBRTTMS     int `json:"db_rtt_ms"`
+	ClientRTTMS      int            `json:"client_rtt_ms"`
+	CacheRTTMS       int            `json:"cache_rtt_ms"`
+	DBRTTMS          int            `json:"db_rtt_ms"`
+	ReplicationRTTMS map[string]int `json:"replication_rtt_ms,omitempty"`
 }
 
 func (n Network) valid() bool {
 	for _, v := range []int{n.ClientRTTMS, n.CacheRTTMS, n.DBRTTMS} {
+		if v < 0 || v > 200 {
+			return false
+		}
+	}
+	for _, v := range n.ReplicationRTTMS {
 		if v < 0 || v > 200 {
 			return false
 		}
@@ -61,6 +67,9 @@ func (p proxyDelay) expected() []toxic {
 }
 
 func (s *Service) toxicRequest(ctx context.Context, method, path string, value *toxic) ([]toxic, error) {
+	return s.toxicRequestAt(ctx, s.toxi, method, path, value)
+}
+func (s *Service) toxicRequestAt(ctx context.Context, base, method, path string, value *toxic) ([]toxic, error) {
 	var body io.Reader
 	if value != nil {
 		data, err := json.Marshal(value)
@@ -69,7 +78,7 @@ func (s *Service) toxicRequest(ctx context.Context, method, path string, value *
 		}
 		body = bytes.NewReader(data)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, s.toxi+path, body)
+	req, err := http.NewRequestWithContext(ctx, method, base+path, body)
 	if err != nil {
 		return nil, err
 	}
@@ -102,6 +111,9 @@ func (s *Service) toxicRequest(ctx context.Context, method, path string, value *
 }
 
 func (s *Service) verifyNetwork(ctx context.Context, n Network) error {
+	if err := s.replicationNetwork(ctx, n, false, false); err != nil {
+		return err
+	}
 	for _, p := range n.delays() {
 		actual, err := s.toxicRequest(ctx, http.MethodGet, "/proxies/"+p.name+"/toxics", nil)
 		if err != nil {
@@ -129,6 +141,9 @@ func (s *Service) verifyNetwork(ctx context.Context, n Network) error {
 
 func (s *Service) resetNetwork(ctx context.Context) error {
 	var errs []error
+	if e := s.replicationNetwork(ctx, Network{}, true, false); e != nil {
+		errs = append(errs, e)
+	}
 	for _, p := range (Network{}).delays() {
 		for _, name := range []string{"delay-up", "delay-down"} {
 			if _, err := s.toxicRequest(ctx, http.MethodDelete, "/proxies/"+p.name+"/toxics/"+name, nil); err != nil {
@@ -165,15 +180,18 @@ func (s *Service) applyNetwork(ctx context.Context, n Network) error {
 			}
 		}
 	}
+	if err := s.replicationNetwork(ctx, n, false, true); err != nil {
+		return err
+	}
 	return s.verifyNetwork(ctx, n)
 }
 
 func (s *Service) runWithNetwork(ctx context.Context, settings Settings, ids, warmIDs []int, namespace string) (err error) {
 	if s.toxi == "" {
-		if settings.Network != (Network{}) {
+		if settings.Network.ClientRTTMS != 0 || settings.Network.CacheRTTMS != 0 || settings.Network.DBRTTMS != 0 || len(settings.Network.ReplicationRTTMS) > 0 {
 			return errors.New("network simulation unavailable: TOXIPROXY_URL is not configured")
 		}
-		return s.execute(ctx, settings, ids, warmIDs, namespace)
+		return s.executeScenario(ctx, settings, ids, warmIDs, namespace)
 	}
 	// Cleanup must run even after a timeout/cancellation or partially applied toxic.
 	defer func() {
@@ -189,5 +207,56 @@ func (s *Service) runWithNetwork(ctx context.Context, settings Settings, ids, wa
 	if err != nil {
 		return fmt.Errorf("network setup failed: %w", err)
 	}
-	return s.execute(ctx, settings, ids, warmIDs, namespace)
+	return s.executeScenario(ctx, settings, ids, warmIDs, namespace)
+}
+
+func (s *Service) executeScenario(ctx context.Context, settings Settings, ids, warmIDs []int, ns string) error {
+	if settings.Scenario == "replication" {
+		return s.replicate(ctx, settings, ns)
+	}
+	return s.execute(ctx, settings, ids, warmIDs, ns)
+}
+func (s *Service) replicationNetwork(ctx context.Context, n Network, clear, apply bool) error {
+	var errs []error
+	for region, urls := range s.replicationProxies {
+		for _, base := range urls {
+			path := "/proxies/replication/toxics"
+			expected := (proxyDelay{rtt: n.ReplicationRTTMS[region]}).expected()
+			if clear {
+				for _, name := range []string{"delay-up", "delay-down"} {
+					if _, e := s.toxicRequestAt(ctx, base, http.MethodDelete, path+"/"+name, nil); e != nil {
+						errs = append(errs, e)
+					}
+				}
+			}
+			if apply {
+				for _, t := range expected {
+					if _, e := s.toxicRequestAt(ctx, base, http.MethodPost, path, &t); e != nil {
+						errs = append(errs, e)
+					}
+				}
+			}
+			actual, e := s.toxicRequestAt(ctx, base, http.MethodGet, path, nil)
+			if e != nil {
+				errs = append(errs, e)
+				continue
+			}
+			if len(actual) != len(expected) {
+				errs = append(errs, fmt.Errorf("unexpected replication toxics %s", region))
+				continue
+			}
+			for _, t := range expected {
+				found := false
+				for _, a := range actual {
+					if a == t {
+						found = true
+					}
+				}
+				if !found {
+					errs = append(errs, fmt.Errorf("replication toxic verification failed %s", region))
+				}
+			}
+		}
+	}
+	return errors.Join(errs...)
 }

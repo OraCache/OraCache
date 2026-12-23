@@ -17,6 +17,8 @@ func (s *Server) benchmark(w http.ResponseWriter, r *http.Request) {
 	}
 	endpoint := strings.TrimRight(s.cfg.BenchmarkURL, "/")
 	switch {
+	case r.URL.Path == "/api/v1/benchmark/topology":
+		endpoint += "/topology"
 	case r.URL.Path == "/api/v1/benchmark/runs/current":
 		endpoint += "/runs/current"
 	case r.URL.Path == "/api/v1/benchmark/runs":

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -44,7 +45,7 @@ func TestSettingsBounds(t *testing.T) {
 		}
 	}
 	defaults, err := (Settings{}).defaults()
-	if err != nil || defaults != (Settings{Requests: 1000, Concurrency: 8, RPS: 200, Seed: 42, View: "basic", RateMode: rateFixed}) {
+	if err != nil || !reflect.DeepEqual(defaults, Settings{Requests: 1000, Concurrency: 8, RPS: 200, Seed: 42, View: "basic", RateMode: rateFixed, Scenario: "read"}) {
 		t.Fatalf("defaults: %+v %v", defaults, err)
 	}
 	maximum, err := (Settings{RateMode: rateUnlimited, Requests: 5000, Concurrency: 32}).defaults()

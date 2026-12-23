@@ -18,3 +18,5 @@
 /console/test-results/
 /console/playwright-report/
 /.console-state/
+
+/scripts/__pycache__/

@@ -38,7 +38,10 @@ func run(ctx context.Context) error {
 		cancel()
 		return err
 	}
-	defer func() { cancel(); svc.Wait() }()
+	defer func() { cancel(); svc.Wait(); svc.CloseTopology() }()
+	if err := svc.ConfigureTopology(os.Getenv("BENCHMARK_CP_ADDR"), os.Getenv("BENCHMARK_REGIONAL_GATEWAYS"), os.Getenv("BENCHMARK_REPLICATION_PROXIES")); err != nil {
+		return err
+	}
 	prepare, stopPrepare := context.WithTimeout(ctx, 15*time.Second)
 	err = svc.PrepareNetwork(prepare)
 	stopPrepare()
