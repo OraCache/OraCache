@@ -68,9 +68,10 @@ const (
 )
 
 type GetResult struct {
-	Status    GetStatus
-	Version   Version
-	LatestRev uint64
+	Status       GetStatus
+	Version      Version
+	LatestRev    uint64
+	RetainedRevs []uint64
 }
 
 type PutStatus int
@@ -151,6 +152,24 @@ func (s *Store) Peek(key string, rev uint64) GetResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.lookup(key, rev, false)
+}
+
+// PeekWithRetainedRevisions reads a value and up to 100 revisions atomically.
+// Only the requested value's bytes are copied.
+func (s *Store) PeekWithRetainedRevisions(key string, rev uint64) GetResult {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	result := s.lookup(key, rev, false)
+	e := s.entries[key]
+	if e == nil {
+		return result
+	}
+	count := min(len(e.versions), 100)
+	result.RetainedRevs = make([]uint64, count)
+	for i := range count {
+		result.RetainedRevs[i] = e.versions[len(e.versions)-1-i].Rev
+	}
+	return result
 }
 
 func (s *Store) lookup(key string, rev uint64, touch bool) GetResult {

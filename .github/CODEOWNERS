@@ -52,3 +52,11 @@
 # Документация.
 /README.md @pluplohapy
 /docs/ @pluplohapy
+
+# OraCache Management Console
+/internal/console/ @pluplohapy @petruekhin
+/cmd/oracache-console/ @pluplohapy @petruekhin
+/console/ @pluplohapy @petruekhin
+/docs/console/ @pluplohapy @petruekhin
+/Dockerfile.console @petruekhin
+/compose.console.yaml @petruekhin

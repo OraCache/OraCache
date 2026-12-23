@@ -13,3 +13,8 @@
 
 # Локальные архитектурные доки и AI-заметки
 /docs/architecture/
+/console/node_modules/
+/console/dist/
+/console/test-results/
+/console/playwright-report/
+/.console-state/

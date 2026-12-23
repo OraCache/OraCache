@@ -1,0 +1,195 @@
+import { useState } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router';
+import { ArrowUp, CircleAlert, ListChecks, Plus, Server, Trash2 } from 'lucide-react';
+import type { ClusterProps } from './cluster';
+import { groupMembers, memberRole } from './cluster';
+import { metric, message, send, useQuery } from './api';
+import type { Assignment, Member, Operation, OperationRequest } from './api';
+import { Activity, Badge, bytes, clock, Details, Empty, GrafanaLink, Heading, Panel, Problem, Table } from './ui';
+
+interface Selection {
+  readonly action: OperationRequest['action'];
+  readonly group: Assignment;
+  readonly member?: Member;
+}
+export function NodesPage({ snapshot, config }: ClusterProps) {
+  const [params, setParams] = useSearchParams();
+  const filter = params.get('region') ?? '';
+  const groupList = (snapshot?.config?.partitions ?? []).filter(item => item.group_id && (!filter || item.region === filter));
+  const [selection, setSelection] = useState<Selection>();
+  const selected = selection ?? (config?.write_enabled && params.has('add') && groupList[0] ? { group: groupList[0], action: 'add-learner' as const } : undefined);
+  const openAdd = () => setParams(previous => {
+    const next = new URLSearchParams(previous); next.set('add', '1'); return next;
+  });
+  const close = () => { setSelection(undefined); setParams(filter ? { region: filter } : {}, { replace: true }); };
+  return <>
+    <Heading title="Storage Nodes" caption="Observed membership, routing readiness and storage processes"
+      action={<><label><span className="sr-only">Filter nodes by region</span><select value={filter} onChange={e => setParams(e.target.value ? { region: e.target.value } : {})}>
+        <option value="">All regions</option>{snapshot?.config?.regions?.map(region => <option key={region.region_id}>{region.region_id}</option>)}
+      </select></label><button className="primary" disabled={!config?.write_enabled || groupList.length === 0} onClick={openAdd}><Plus size={16} />Add Node</button></>} />
+    {!config?.write_enabled && <div className="quiet-banner">Membership administration is disabled on this connection.</div>}
+    {snapshot?.control !== 'connected' && <Problem>Current membership is unavailable. Administrative operations require a confirmed CP observation.</Problem>}
+    {selected && <NodeForm config={config} snapshot={snapshot} selection={selected} groups={groupList} close={close} />}
+    {groupList.length === 0 && <Empty>No groups reported by Control Plane.</Empty>}
+    {groupList.map(group => {
+      const membership = groupMembers(snapshot, group);
+      const members = membership?.members ?? [];
+      const allowed = Boolean(config?.write_enabled && snapshot?.control === 'connected' && membership?.confirmed && !membership.joint);
+      return <Panel className="spaced" key={group.group_id} title={group.group_id} icon={<Server size={18} />}
+        action={<Badge label={membership?.confirmed ? 'Confirmed' : 'Unconfirmed'} />}>
+        <Table heads={['Storage Node', 'Peer / Role', 'Heartbeat', 'Commit / Applied', 'Routing / Scrape', 'Actions']}>
+          {members.map(member => {
+            const id = member.node_id;
+            const node = snapshot?.config?.nodes?.find(item => item.node_id === id && item.region === group.region);
+            const role = memberRole(member, group, id);
+            const index = metric(snapshot, 'oracache_raft_commit_index', id, group.region)?.value[1];
+            const applied = metric(snapshot, 'oracache_raft_applied_index', id, group.region)?.value[1];
+            const leaderCommit = group.leader_node_id ?
+              metric(snapshot, 'oracache_raft_commit_index', group.leader_node_id, group.region)?.value[1] : undefined;
+            const scraped = metric(snapshot, 'up', id, group.region)?.value[1];
+            const syncKnown = applied !== undefined && leaderCommit !== undefined && scraped === '1';
+            const joining = scraped === '0' || (snapshot?.monitoring === 'connected' && !syncKnown) ||
+              (syncKnown && Number(applied) < Number(leaderCommit));
+            const route = snapshot?.routes?.[group.region]?.read_routes?.[group.partition_id ?? 0];
+            const hasLearner = members.some(item => item.learner);
+            return <tr key={member.peer_id}><td><Link to={`/topology?node=${id}`}><strong>{id}</strong></Link><small>{member.address}</small></td>
+              <td><Badge label={role} /><small>Peer {member.peer_id}</small></td><td><Badge label={node?.state ?? 'Unobserved'} /></td>
+              <td className="mono">{index ?? '—'} / {applied ?? '—'}{member.learner && <small>{joining ? 'Synchronizing' :
+                syncKnown ? 'Caught up in latest sample' : 'Sync sample unavailable'}</small>}</td>
+              <td>{route?.NodeID === id ? 'Read leader' : member.learner ? 'Learner · no client route' : route ? 'No leader route' : 'Route unavailable'}<small>{scraped === '1' ? 'Prometheus scraped' : scraped === '0' ? 'Scrape failed' : 'No scrape sample'}</small></td>
+              <td><div className="row">
+                <GrafanaLink config={config} label="Metrics" region={group.region} node={id} partition={group.partition_id ?? 0} />
+                {member.learner && allowed && <button disabled={joining} onClick={() => setSelection({ action: 'promote', group, member })}><ArrowUp size={14} />Promote</button>}
+                {member.voter && role !== 'Leader' && hasLearner && allowed && <button onClick={() => setSelection({ action: 'replace', group, member })}>Replace</button>}
+                {role !== 'Leader' && allowed && <button className="danger" onClick={() => setSelection({ action: 'remove', group, member })}><Trash2 size={14} />Remove</button>}
+              </div></td></tr>;
+          })}
+          {members.length === 0 && <tr><td colSpan={6}>Awaiting applied membership. Assigned members: {group.replica_node_ids?.join(', ') ?? '—'}</td></tr>}
+        </Table>
+      </Panel>;
+    })}
+  </>;
+}
+
+const actionTitle = { 'add-learner': 'Add Storage Node', promote: 'Promote Learner', remove: 'Remove Member', replace: 'Replace Member' } as const;
+
+function NodeForm({ config, snapshot, selection, groups, close }: ClusterProps & {
+  selection: Selection; groups: readonly Assignment[]; close: () => void;
+}) {
+  const navigate = useNavigate();
+  const [groupID, setGroup] = useState(selection.group.group_id ?? '');
+  const group = groups.find(item => item.group_id === groupID) ?? selection.group;
+  const membership = groupMembers(snapshot, group);
+  const [mode, setMode] = useState<'docker' | 'attach'>(config?.docker_writes ? 'docker' : 'attach');
+  const [name, setName] = useState('');
+  const [peer, setPeer] = useState('');
+  const [memoryOverride, setMemory] = useState(0);
+  const storeBudget = group.leader_node_id ? Number(metric(snapshot, 'oracache_storage_budget_bytes', group.leader_node_id, group.region)?.value[1] ?? 0) : 0;
+  const minMemory = Math.max(128, Math.ceil(storeBudget * 3 / 1048576));
+  const memory = memoryOverride || Math.max(384, minMemory);
+  const [cpu, setCPU] = useState(500);
+  const [cleanup, setCleanup] = useState(false);
+  const [error, setError] = useState('');
+  const [review, setReview] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [operation, setOperation] = useState(crypto.randomUUID());
+  const isAdd = selection.action === 'add-learner';
+  const outgoing = selection.member;
+  const replace = selection.action === 'replace';
+  const managed = snapshot?.containers?.some(item => item.managed && item.node === outgoing?.node_id);
+  const nextID = [...(membership?.members?.map(member => member.peer_id) ?? []), ...(membership?.removed_ids ?? [])]
+    .reduce((largest, id) => BigInt(id) > largest ? BigInt(id) : largest, 0n) + 1n;
+  const nodeID = name || (mode === 'docker' ? `${group.region}-node-${nextID}` : '');
+  const peerID = isAdd ? peer || (mode === 'docker' ? String(nextID) : '') : replace ? peer : outgoing?.peer_id ?? '';
+  const request: OperationRequest = {
+    operation, action: selection.action, node: isAdd ? nodeID : outgoing?.node_id ?? '',
+    partition: group.partition_id ?? 0, group: group.group_id ?? '', region: group.region, peer: peerID,
+    ...(isAdd ? { mode, memory_mib: memory, cpu_milli: cpu } : {}),
+    ...(replace ? { remove: outgoing?.peer_id } : {}), ...(cleanup ? { cleanup: true } : {}),
+  };
+  const submit = async () => {
+    setBusy(true); setError('');
+    try {
+      await send<Operation>('/operations', request);
+      void navigate(`/operations?id=${operation}`);
+    } catch (issue) { setError(message(issue)); }
+    finally { setBusy(false); }
+  };
+  return <Panel title={actionTitle[selection.action]} icon={<Server size={19} />} action={<button onClick={close} disabled={busy}>Close</button>} className="spaced wizard">
+    <form className="panel-body" onSubmit={e => { e.preventDefault(); if (review) void submit(); else setReview(true); }}>
+      <div className="wizard-progress"><span className={review ? '' : 'active'}>1 · Configure</span><span className={review ? 'active' : ''}>2 · Review and submit</span></div>
+      {!membership?.confirmed ? <Problem>Wait for confirmed membership before submitting.</Problem> : null}
+      {!review && isAdd && <div className="form-grid">
+        <label>Regional group<select value={groupID} onChange={e => { setGroup(e.target.value); setName(''); setPeer(''); }}>
+          {groups.map(item => <option key={item.group_id}>{item.group_id}</option>)}</select></label>
+        <label>Provisioning mode<select value={mode} onChange={e => setMode(e.target.value === 'docker' ? 'docker' : 'attach')}>
+          {config?.docker_writes && <option value="docker">Create Docker container</option>}<option value="attach">Attach existing project container</option>
+        </select></label>
+        <label>Node ID<input value={name} required={mode === 'attach'} placeholder={nodeID || 'storage-service-name'} pattern="[a-z][a-z0-9-]{0,47}" onChange={e => setName(e.target.value)} /></label>
+        <label>Raft Peer ID<input value={peer} required={mode === 'attach'} placeholder={peerID || 'Unique unsigned integer'} pattern="[1-9][0-9]{0,19}" onChange={e => setPeer(e.target.value)} /></label>
+        {mode === 'docker' && <>
+          <label>Container memory cap (MiB)<input type="number" min={minMemory} max={4096} value={memory} onChange={e => setMemory(e.target.valueAsNumber)} required /></label>
+          <label>Inherited Store budget<input readOnly value={storeBudget ? bytes(storeBudget) : 'Checked on the leader before creating the container'} /></label>
+          <label>CPU limit (millicores)<input type="number" min={100} max={4000} step={1} value={cpu} onChange={e => setCPU(e.target.valueAsNumber)} required /></label>
+          <div className="callout"><strong>Docker resource caps</strong><span>{memory} MiB maximum and {(cpu / 1000).toFixed(2)} CPU cores. The Store settings are inherited to preserve consistent apply.</span></div>
+        </>}
+      </div>}
+      {!review && replace && <label className="form-short">Learner to promote<select value={peer} required onChange={e => setPeer(e.target.value)}><option value="">Choose a Learner</option>
+        {membership?.members?.filter(item => item.learner).map(item => <option key={item.peer_id} value={item.peer_id}>{item.node_id} · {item.peer_id}</option>)}</select></label>}
+      {!review && (replace || selection.action === 'remove') && managed && config?.docker_writes &&
+        <label className="checkbox"><input type="checkbox" checked={cleanup} onChange={e => setCleanup(e.target.checked)} />Remove the managed container after membership and routes are confirmed</label>}
+      <Details rows={isAdd ? [
+        ['Region / partition', `${group.region} / ${group.partition_id ?? 0}`], ['Node / peer', `${nodeID || '—'} / ${peerID || '—'}`],
+        ['Client Address', nodeID ? `${nodeID}:28091` : '—'], ['Raft Address', nodeID ? `http://${nodeID}:28191/raft` : '—'],
+        ['Image', mode === 'docker' ? config?.image : 'Existing container'], ['Network', config?.network],
+        ['Membership mode', 'Add Learner · promotion is manual'],
+      ] : [['Group', groupID], ['Target', outgoing?.node_id], ['Peer', peerID], ['Container cleanup', cleanup ? 'After confirmed removal' : 'Keep container']]}/>
+      <div className="callout"><CircleAlert size={17} /><span>{isAdd
+        ? 'The process starts in join mode and joins the existing group as a non-voting Learner.'
+        : 'Raft verifies the change and synchronization on the leader. The current leader cannot be removed.'}</span></div>
+      {error && <Problem>{error}</Problem>}
+      <div className="row form-footer">
+        {review && <button type="button" disabled={busy} onClick={() => { setReview(false); if (!error) setOperation(crypto.randomUUID()); }}>Back</button>}
+        <button type="submit" className="primary" disabled={busy || !membership?.confirmed || !peerID || (isAdd && !nodeID)}>{review ? (busy ? 'Submitting…' : 'Confirm operation') : 'Review operation'}</button>
+      </div>
+    </form>
+  </Panel>;
+}
+
+export function OperationsPage({ snapshot, config }: ClusterProps) {
+  const history = useQuery<readonly Operation[]>('/operations', 2000);
+  const [params, setParams] = useSearchParams();
+  const selected = history.data?.find(item => item.request.operation === params.get('id')) ?? history.data?.[0];
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const retry = async (item: Operation) => {
+    setBusy(true); setError('');
+    try { await send<Operation>('/operations', item.request); history.refresh(); }
+    catch (issue) { setError(message(issue)); }
+    finally { setBusy(false); }
+  };
+  return <>
+    <Heading title="Operations & Activity" caption="Lifecycle operations and observed cluster changes" icon={<ListChecks size={25} />} />
+    {(history.error || error) && <Problem>{history.error || error}</Problem>}
+    <div className="operations-layout">
+      <Panel title="Lifecycle journal" action={config?.write_enabled && <Link className="button" to="/nodes?add=1">Add Node</Link>}>
+        {!history.data?.length ? <Empty>{history.data ? 'No recorded operations.' : 'Loading journal…'}</Empty> :
+          <Table heads={['Operation', 'Group', 'State', 'Started']}>{history.data.map(item => <tr key={item.request.operation} className={selected?.request.operation === item.request.operation ? 'selected-row' : ''}>
+            <td><button className="link-button" onClick={() => setParams({ id: item.request.operation })}>{actionTitle[item.request.action]}</button><small>{item.request.node || item.request.peer}</small></td>
+            <td>{item.request.region} · P{item.request.partition}</td><td><Badge label={item.state} /></td><td>{clock(item.created)}</td>
+          </tr>)}</Table>}
+      </Panel>
+      <div className="stack">
+        {selected && <Panel title="Operation details"><div className="panel-body">
+          <Details rows={[['Operation ID', <code>{selected.request.operation}</code>], ['Group', selected.request.group], ['State', <Badge label={selected.state} />], ['Updated', clock(selected.updated)], ['Commit index', selected.index],
+            ['Elapsed', `${((Date.parse(selected.updated) - Date.parse(selected.created)) / 1000).toFixed(1)} s`]]} />
+          {selected.error && <Problem>{selected.error}</Problem>}
+          {selected.steps && <ol className="steps">{selected.steps.map((step, index) => <li key={index}><time>{clock(step.at)}</time>{step.message}</li>)}</ol>}
+          {config?.write_enabled && (selected.state === 'Waiting for confirmation' || selected.state === 'Failed') &&
+            <button disabled={busy} className="subtle" onClick={() => void retry(selected)}>Retry same operation</button>}
+        </div></Panel>}
+        <Activity events={snapshot?.events ?? []} />
+      </div>
+    </div>
+  </>;
+}

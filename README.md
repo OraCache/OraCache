@@ -826,3 +826,19 @@ Docker-кеш независим: зависимости gateway/protobuf нах
 - [Модуль shardraft: устройство и динамический состав Raft-группы](docs/shardraft.md)
 - [Задание и целевая архитектура](docs/initial-task.md)
 - [Глоссарий](docs/GLOSSARY.md)
+
+## OraCache Console
+
+```bash
+make console-up
+```
+
+[Открыть консоль](http://127.0.0.1:4080/overview). Для локальной работы с
+изменением данных и состава Raft включите `ORACACHE_CONSOLE_WRITE=true`.
+Для создания и удаления управляемых контейнеров также нужно
+`ORACACHE_CONSOLE_DOCKER_WRITE=true`.
+
+Консоль использует двухрегиональный Compose-стенд, действующие Gateway и
+Control Plane, Prometheus, Grafana и региональные экземпляры grpcui.
+См. [руководство и скриншоты](docs/console/README.md) и
+[архитектуру и HTTP API](docs/console/architecture.md).

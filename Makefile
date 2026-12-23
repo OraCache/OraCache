@@ -151,3 +151,25 @@ demo-stop-node:
 
 demo-down:
 	$(DEMO) --profile learner down -v
+
+.PHONY: console-build console-up console-down console-test console-e2e
+CONSOLE_COMPOSE := docker compose -f compose.replication.yaml -f compose.console.yaml
+CONSOLE_SERVICES := oracache-console oracache-docker-provisioner grpcui-a grpcui-b
+
+console-build:
+	$(CONSOLE_COMPOSE) build cp-api $(CONSOLE_SERVICES)
+
+console-up:
+	@export ORACACHE_CONSOLE_TOKEN="$${ORACACHE_CONSOLE_TOKEN:-$$(openssl rand -hex 32)}"; \
+	$(CONSOLE_COMPOSE) up -d --build --no-recreate && \
+	$(CONSOLE_COMPOSE) up -d --no-build --no-deps $(CONSOLE_SERVICES)
+
+console-down:
+	$(CONSOLE_COMPOSE) rm --stop --force $(CONSOLE_SERVICES)
+
+console-test:
+	go test -race ./internal/console
+	cd console && npm run lint && npm run typecheck && npm test && npm run build
+
+console-e2e:
+	./console/e2e/run.sh

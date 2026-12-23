@@ -80,6 +80,9 @@ message GetRequest {
   uint64 rev = 2;
 
   RoutingHints hints = 3;
+
+  // On the regional Raft path, request the newest retained revisions for this key.
+  bool include_retained_revs = 4;
 }
 
 enum GetStatus {
@@ -102,6 +105,9 @@ message GetResponse {
   google.protobuf.Timestamp hard_expires_at = 6;
 
   ServedBy served_by = 7;
+
+  // Newest first, capped at 100. Observed at the same read as the value.
+  repeated uint64 retained_revs = 8;
 }
 
 // ============================================================
