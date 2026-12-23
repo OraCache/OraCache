@@ -64,6 +64,9 @@ test('reads actual profiles and compares two reproducible workloads', async ({ p
     expect((await started).status()).toBe(202);
     await expect(page.getByRole('button', { name: 'Running…' })).toBeDisabled();
     await expect(read).toBeDisabled();
+    await expect(page.getByText('LIVE MEASUREMENT', { exact: true })).toBeVisible({ timeout: 12_000 });
+    await expect(page.locator('.benchmark-needle')).toBeVisible();
+    if (capture) await page.screenshot({path:join(capture, `benchmark-${view}-live.png`), fullPage: true});
     await expect(page.getByText('Comparison complete', { exact: true })).toBeVisible({ timeout: 35_000 });
     const res = await page.request.get('/api/v1/benchmark/runs/current');
     expect(res.ok()).toBe(true);

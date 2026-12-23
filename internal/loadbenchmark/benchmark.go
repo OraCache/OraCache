@@ -21,11 +21,12 @@ import (
 
 // Settings specifies a bounded, reproducible read workload.
 type Settings struct {
-	Requests    int    `json:"requests"`
-	Concurrency int    `json:"concurrency"`
-	RPS         int    `json:"rps"`
-	Seed        int64  `json:"seed"`
-	View        string `json:"view"`
+	Requests    int     `json:"requests"`
+	Concurrency int     `json:"concurrency"`
+	RPS         int     `json:"rps"`
+	Seed        int64   `json:"seed"`
+	View        string  `json:"view"`
+	Network     Network `json:"network"`
 }
 
 func (s Settings) defaults() (Settings, error) {
@@ -40,6 +41,9 @@ func (s Settings) defaults() (Settings, error) {
 	}
 	if s.Seed == 0 {
 		s.Seed = 42
+	}
+	if !s.Network.valid() {
+		return Settings{}, errors.New("network RTT must be 0..200 ms for each hop")
 	}
 	if s.View == "" {
 		s.View = "basic"
@@ -96,6 +100,30 @@ type Result struct {
 	HitRate    float64 `json:"hit_rate"`
 }
 
+// Live is the cumulative measured progress of the active HTTP phase.
+type Live struct {
+	Mode      string  `json:"mode"`
+	Completed int     `json:"completed"`
+	Success   int     `json:"success"`
+	Errors    int     `json:"errors"`
+	ElapsedMS float64 `json:"elapsed_ms"`
+	RPS       float64 `json:"rps"`
+	P95MS     float64 `json:"p95_ms"`
+	Hits      int     `json:"hits"`
+	Misses    int     `json:"misses"`
+	DBSelects int64   `json:"db_selects"`
+}
+
+type livePhase struct {
+	mode         string
+	started      time.Time
+	ended        time.Time
+	values       []float64
+	errors       int
+	hits, misses int
+	dbSelects    int64
+}
+
 // Run is the published snapshot of the current or most recent experiment.
 type Run struct {
 	State     string   `json:"state"`
@@ -105,6 +133,7 @@ type Run struct {
 	Settings  Settings `json:"settings"`
 	Results   []Result `json:"results"`
 	Error     string   `json:"error,omitempty"`
+	Live      *Live    `json:"live,omitempty"`
 }
 
 type stats struct {
@@ -122,31 +151,70 @@ type sample struct {
 
 // Service owns the run lifecycle and only accesses the profile service over HTTP.
 type Service struct {
-	base   string
-	client *http.Client
-	mu     sync.Mutex
-	run    Run
-	done   chan struct{}
+	base    string
+	control string
+	toxi    string
+	client  *http.Client
+	mu      sync.Mutex
+	run     Run
+	done    chan struct{}
+	live    *livePhase
 }
 
 // New constructs a service with a fixed, internal HTTP destination.
-func New(base string) (*Service, error) {
-	u, err := url.Parse(base)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return nil, errors.New("invalid PROFILE_URL")
+func New(base string) (*Service, error) { return NewWithNetwork(base, "", "") }
+
+// NewWithNetwork separates measured HTTP and control traffic and configures a fixed proxy admin endpoint.
+func NewWithNetwork(base, control, toxi string) (*Service, error) {
+	if control == "" {
+		control = base
+	}
+	for _, endpoint := range []string{base, control, toxi} {
+		if endpoint == "" && toxi == "" && endpoint != base {
+			continue
+		}
+		u, err := url.Parse(endpoint)
+		if endpoint == "" && toxi == "" {
+			continue
+		}
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return nil, errors.New("invalid workload or control endpoint")
+		}
+	}
+	if base == "" || control == "" {
+		return nil, errors.New("missing profile endpoint")
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConnsPerHost = 32
 	transport.MaxConnsPerHost = 32
 	client := &http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return &Service{base: strings.TrimRight(base, "/"), client: client, run: Run{State: "idle", Results: []Result{}}}, nil
+	return &Service{base: strings.TrimRight(base, "/"), control: strings.TrimRight(control, "/"), toxi: strings.TrimRight(toxi, "/"), client: client, run: Run{State: "idle", Results: []Result{}}}, nil
 }
 
 func (s *Service) current() Run {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	out := s.run
 	out.Results = append([]Result{}, out.Results...)
+	var values []float64
+	if p := s.live; p != nil {
+		end := p.ended
+		if end.IsZero() {
+			end = time.Now()
+		}
+		elapsed := end.Sub(p.started)
+		values = append([]float64(nil), p.values...)
+		completed := len(values) + p.errors
+		out.Live = &Live{Mode: p.mode, Completed: completed, Success: len(values), Errors: p.errors, ElapsedMS: float64(elapsed) / float64(time.Millisecond), Hits: p.hits, Misses: p.misses, DBSelects: p.dbSelects}
+		if elapsed > 0 {
+			out.Live.RPS = float64(completed) / elapsed.Seconds()
+		}
+	}
+	s.mu.Unlock()
+	// Sorting outside the mutex prevents UI reads from delaying measured requests.
+	if out.Live != nil {
+		sort.Float64s(values)
+		out.Live.P95MS = percentile(values, 95)
+	}
 	return out
 }
 
@@ -154,12 +222,41 @@ func (s *Service) phase(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.run.Phase = name
+	s.live = nil
 }
 
-func (s *Service) progress() {
+func (s *Service) beginMeasurement(start time.Time, capacity int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.live = &livePhase{mode: s.run.Phase, started: start, values: make([]float64, 0, capacity)}
+}
+
+func (s *Service) endMeasurement(end time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.live != nil {
+		s.live.ended = end
+	}
+}
+
+func (s *Service) progress(item sample, measured bool, valid bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.run.Completed++
+	if measured && s.live != nil {
+		if item.err != nil || !valid {
+			s.live.errors++
+		} else {
+			s.live.values = append(s.live.values, float64(item.elapsed)/float64(time.Millisecond))
+			s.live.dbSelects += item.selects
+			if item.source == "hit" {
+				s.live.hits++
+			}
+			if item.source == "miss" {
+				s.live.misses++
+			}
+		}
+	}
 }
 
 func (s *Service) finish(err error) {
@@ -172,6 +269,7 @@ func (s *Service) finish(err error) {
 		s.run.State = "done"
 		s.run.Phase = "done"
 	}
+	s.live = nil
 	close(s.done)
 }
 
@@ -186,12 +284,13 @@ func (s *Service) start(ctx context.Context, settings Settings) (Run, bool) {
 	var nonce [16]byte
 	rand.Read(nonce[:])
 	namespace := "bench-" + hex.EncodeToString(nonce[:])
+	s.live = nil
 	s.run = Run{State: "running", Phase: "warming_db", Total: len(warmIDs) + 3*len(ids), Settings: settings, Results: []Result{}}
 	s.done = make(chan struct{})
 	go func() {
 		runCtx, cancel := context.WithTimeout(ctx, 18*time.Minute)
 		defer cancel()
-		s.finish(s.execute(runCtx, settings, ids, warmIDs, namespace))
+		s.finish(s.runWithNetwork(runCtx, settings, ids, warmIDs, namespace))
 	}()
 	return s.run, true
 }
@@ -233,7 +332,7 @@ func (s *Service) request(ctx context.Context, mode, namespace, view string, id 
 }
 
 func (s *Service) stats(ctx context.Context) (stats, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.base+"/stats", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.control+"/stats", nil)
 	if err != nil {
 		return stats{}, err
 	}
@@ -255,7 +354,7 @@ func (s *Service) stats(ctx context.Context) (stats, error) {
 	return v, nil
 }
 
-func (s *Service) play(ctx context.Context, settings Settings, ids []int, mode, namespace string, paced bool) ([]sample, time.Duration) {
+func (s *Service) play(ctx context.Context, settings Settings, ids []int, mode, namespace string, paced bool, reference map[int][sha256.Size]byte) ([]sample, time.Duration) {
 	// Dispatch in trace order, with bounded in-flight concurrency. When overloaded
 	// the global dispatch rate drops instead of accumulating an unbounded queue.
 	out := make([]sample, len(ids))
@@ -263,6 +362,9 @@ func (s *Service) play(ctx context.Context, settings Settings, ids []int, mode, 
 	var wg sync.WaitGroup
 	interval := time.Second / time.Duration(settings.RPS)
 	began := time.Now()
+	if paced {
+		s.beginMeasurement(began, len(ids))
+	}
 	next := began
 loop:
 	for i, id := range ids {
@@ -286,11 +388,20 @@ loop:
 		wg.Go(func() {
 			defer func() { <-sem }()
 			out[i] = s.request(ctx, mode, namespace, settings.View, id)
-			s.progress()
+			valid := true
+			if reference != nil {
+				hash, ok := reference[id]
+				valid = ok && hash == out[i].hash
+			}
+			s.progress(out[i], paced, valid)
 		})
 	}
 	wg.Wait()
-	return out, time.Since(began)
+	ended := time.Now()
+	if paced {
+		s.endMeasurement(ended)
+	}
+	return out, ended.Sub(began)
 }
 
 func percentile(values []float64, percent int) float64 {
@@ -301,7 +412,7 @@ func percentile(values []float64, percent int) float64 {
 }
 
 func (s *Service) execute(ctx context.Context, settings Settings, ids, warmIDs []int, namespace string) error {
-	warm, _ := s.play(ctx, settings, warmIDs, "direct", namespace, false)
+	warm, _ := s.play(ctx, settings, warmIDs, "direct", namespace, false, nil)
 	for _, item := range warm {
 		if item.err != nil {
 			return fmt.Errorf("database warmup: %w", item.err)
@@ -321,7 +432,11 @@ func (s *Service) execute(ctx context.Context, settings Settings, ids, warmIDs [
 		if phase == "direct" {
 			mode = "direct"
 		}
-		samples, elapsed := s.play(ctx, settings, ids, mode, namespace, true)
+		var liveReference map[int][sha256.Size]byte
+		if phase != "direct" {
+			liveReference = reference
+		}
+		samples, elapsed := s.play(ctx, settings, ids, mode, namespace, true, liveReference)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -373,6 +488,7 @@ func (s *Service) execute(ctx context.Context, settings Settings, ids, warmIDs [
 		}
 		s.mu.Lock()
 		s.run.Results = append(s.run.Results, result)
+		s.live = nil
 		s.mu.Unlock()
 		if result.Errors > 0 {
 			return fmt.Errorf("%s: %d unsuccessful responses: %w", phase, result.Errors, firstError)

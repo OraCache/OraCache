@@ -2,7 +2,9 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router';
 import { describe, expect, it } from 'vitest';
 import type { Snapshot } from './api';
-import { OverviewPage, TopologyPage } from './cluster';
+import { OverviewPage, TopologyPage, RegionsPage } from './cluster';
+import { NodesPage, OperationsPage } from './nodes';
+import { I18nProvider } from './i18n';
 
 const master = { NodeID: 'a-1', Region: 'region-a', Address: 'a-1:28091' };
 const snapshot: Snapshot = {
@@ -49,5 +51,33 @@ describe('cluster pages', () => {
     expect(markup).toContain('Geographic Map');
     expect(markup).not.toContain('Recent Events');
     expect(markup).not.toContain('Gateway p95');
+  });
+});
+
+describe('Russian cluster pages', () => {
+  it('localizes overview and route status while preserving the region identifier', () => {
+    const markup = renderToStaticMarkup(<I18nProvider initialLang="ru"><MemoryRouter><OverviewPage snapshot={snapshot} config={undefined} /></MemoryRouter></I18nProvider>);
+    expect(markup).toContain('Обзор кластера');
+    expect(markup).toContain('Доступность регионов');
+    expect(markup).toContain('Запись в region-a');
+    expect(markup).not.toContain('Regional availability');
+  });
+  it('localizes map controls and regional table labels', () => {
+    const map = renderToStaticMarkup(<I18nProvider initialLang="ru"><MemoryRouter><TopologyPage snapshot={snapshot} config={undefined} /></MemoryRouter></I18nProvider>);
+    const regions = renderToStaticMarkup(<I18nProvider initialLang="ru"><MemoryRouter><RegionsPage snapshot={snapshot} config={undefined} /></MemoryRouter></I18nProvider>);
+    expect(map).toContain('Карта мира');
+    expect(map).toContain('Логическая схема');
+    expect(map).toContain('Увеличить');
+    expect(regions).toContain('Регион записи шлюза');
+    expect(regions).toContain('Партиция / группа');
+    expect(regions).toContain('region-b');
+  });
+  it('localizes node administration and lifecycle journal', () => {
+    const nodes = renderToStaticMarkup(<I18nProvider initialLang="ru"><MemoryRouter><NodesPage snapshot={snapshot} config={undefined} /></MemoryRouter></I18nProvider>);
+    const ops = renderToStaticMarkup(<I18nProvider initialLang="ru"><MemoryRouter><OperationsPage snapshot={snapshot} config={undefined} /></MemoryRouter></I18nProvider>);
+    expect(nodes).toContain('Узлы хранения');
+    expect(nodes).toContain('Управление составом групп отключено.');
+    expect(ops).toContain('Операции и события');
+    expect(ops).toContain('Журнал операций');
   });
 });

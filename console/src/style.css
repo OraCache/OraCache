@@ -319,3 +319,19 @@ progress { accent-color: var(--accent); width: 100%; }
 @media (min-width: 1550px) {
   .shell:not(.collapsed) { --rail: 233px; }
 }
+
+/* Localized navigation and readable operations on all routes. */
+.language-switch { gap: 5px; font-size: 12px; font-weight: 720; font-variant-numeric: tabular-nums; min-height: 34px; }
+.language-switch svg { color: var(--accent); flex: none; }
+:root[lang="ru"] .nav-group a span { white-space: normal; line-height: 1.24; overflow-wrap: anywhere; }
+:root[lang="ru"] .nav-group h2 { letter-spacing: .035em; }
+:root[lang="ru"] button:not(.icon-button), :root[lang="ru"] .button:not(.icon-button) { white-space: normal; overflow-wrap: anywhere; }
+:root[lang="ru"] .panel-title { flex-wrap: wrap; }
+:root[lang="ru"] .panel-title h2 { flex: 1 1 140px; }
+:root[lang="ru"] .top-actions .button { white-space: nowrap; }
+:root[lang="ru"] .badge { white-space: normal; line-height: 1.3; }
+.problem > span { min-width: 0; overflow-wrap: anywhere; }
+.nav-group a { transition: background-color 140ms ease-out, color 140ms ease-out, border-color 140ms ease-out; }
+@media (min-width: 981px) { :root[lang="ru"] .shell:not(.collapsed) { --rail: 236px; } }
+@media (max-width: 550px) { .language-switch { padding-inline: 5px; } .language-switch svg { display: none; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .001ms !important; scroll-behavior: auto !important; } }

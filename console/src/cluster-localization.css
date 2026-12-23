@@ -1,0 +1,7 @@
+/* Localized cluster and node views: let longer labels wrap rather than clip. */
+html[lang=ru] .summary-card > div { min-width: 0; overflow-wrap: anywhere; }
+html[lang=ru] .map-legend, html[lang=ru] .map-toolbar { flex-wrap: wrap; }
+html[lang=ru] .map-region-meta { flex-wrap: wrap; row-gap: 3px; }
+html[lang=ru] .topology-inspector .badge { white-space: normal; }
+html[lang=ru] .wizard .wizard-progress { flex-wrap: wrap; }
+html[lang=ru] .wizard .callout span { min-width: 0; overflow-wrap: anywhere; }

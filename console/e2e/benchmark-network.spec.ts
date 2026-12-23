@@ -1,0 +1,67 @@
+import { expect, test } from '@playwright/test';
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+
+test.skip(process.env.CONSOLE_TEST_PROFILE_BENCHMARK !== '1', 'Run on dedicated profile benchmark stack');
+test.use({reducedMotion:'no-preference', video:'on', viewport:{width:1680,height:1050}});
+
+test('configures a WAN experiment from Russian UI and displays real results', async ({page}) => {
+  const capture = process.env.CONSOLE_SCREENSHOTS;
+  if(capture) await mkdir(capture,{recursive:true});
+  const errors: string[]=[];
+  page.on('pageerror',error=>errors.push(error.message));
+  await page.goto('/settings');
+  await page.getByRole('button',{name:'Русский',exact:true}).click();
+  await page.getByRole('link',{name:'Тест кэша',exact:true}).click();
+  await expect(page.getByRole('heading',{name:'Тестирование кэша',level:1})).toBeVisible();
+  const network=page.locator('.benchmark-network');
+  const scenario=page.getByLabel('Сетевой сценарий');
+  await expect(scenario).toHaveValue('local');
+  await scenario.selectOption('custom');
+  await expect(scenario).toHaveValue('custom');
+  await network.getByLabel(/Профили ↔ БД/).fill('37');
+  await expect(scenario).toHaveValue('custom');
+  await page.getByRole('button',{name:'Сбросить задержки',exact:true}).click();
+  await expect(network.getByLabel(/Профили ↔ БД/)).toHaveValue('0');
+  await scenario.selectOption('remote_db');
+  await expect(network.getByLabel(/Клиент ↔ профили/)).toHaveValue('4');
+  await expect(network.getByLabel(/Профили ↔ кэш/)).toHaveValue('4');
+  await expect(network.getByLabel(/Профили ↔ БД/)).toHaveValue('60');
+  await page.getByLabel('Запросов за этап').fill('240');
+  await page.getByLabel('Целевых запросов/с').fill('80');
+  const response=page.waitForResponse(r=>r.url().endsWith('/api/v1/benchmark/runs')&&r.request().method()==='POST');
+  await page.getByRole('button',{name:'Сравнить режимы',exact:true}).click();
+  expect((await response).status()).toBe(202);
+  await expect(scenario).toBeDisabled();
+  await expect(network.getByLabel(/Профили ↔ БД/)).toBeDisabled();
+  await expect(page.locator('.benchmark-needle')).toBeVisible({timeout:25_000});
+  // Wait for observed workload traffic; not synthetic CSS decoration while idle.
+  await expect(network.locator('.benchmark-link-rail.traffic').first()).toBeVisible({timeout:25_000});
+  await expect(network.locator('.benchmark-packet-track').first()).toBeVisible();
+  if(capture) await page.screenshot({path:join(capture,'benchmark-wan-live-ru.png'),fullPage:true});
+  await page.getByRole('button',{name:'Приостановить анимацию',exact:true}).click();
+  await expect(network.locator('.benchmark-packet-track')).toHaveCount(0);
+  await page.getByRole('button',{name:'Возобновить анимацию',exact:true}).click();
+  await expect(page.getByText('Сравнение завершено',{exact:true})).toBeVisible({timeout:45_000});
+  const res = await page.request.get('/api/v1/benchmark/runs/current');
+  expect(res.ok()).toBe(true);
+  const run = await res.json();
+  expect(run.state).toBe('done');
+  expect(run.settings.network).toEqual({client_rtt_ms:4,cache_rtt_ms:4,db_rtt_ms:60});
+  expect(run.results.map((r:{mode:string})=>r.mode)).toEqual(['direct','cold','warm']);
+  expect(run.results[0].pg_selects).toBe(240);
+  expect(run.results[2].pg_selects).toBe(0);
+  for(const result of run.results){expect(result.success).toBe(240);expect(result.errors).toBe(0);expect(result.db_selects).toBe(result.pg_selects);}
+  expect(run.results[0].p50_ms).toBeGreaterThan(50);
+  await expect(page.getByText('Заданные RTT этого прогона:',{exact:true})).toBeVisible();
+  if(capture) await page.screenshot({path:join(capture,'benchmark-wan-results-ru.png'),fullPage:true});
+  await page.getByRole('button',{name:'Сменить тему',exact:true}).click();
+  await expect(page.locator('html')).toHaveAttribute('data-theme','light');
+  await page.setViewportSize({width:1280,height:900});
+  expect(await page.locator('body').evaluate(el=>el.scrollWidth)).toBeLessThanOrEqual(1280);
+  if(capture) await page.screenshot({path:join(capture,'benchmark-wan-light-ru.png'),fullPage:true});
+  await page.getByRole('button',{name:'Переключить на английский'}).click();
+  await expect(page.getByRole('heading',{name:'Cache Benchmark',level:1})).toBeVisible();
+  expect(errors).toEqual([]);
+  console.log(JSON.stringify({network:run.settings.network,results:run.results}));
+});

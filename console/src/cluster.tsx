@@ -2,6 +2,8 @@ import { useRef, useState } from 'react';
 import type { PointerEvent } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import { ArrowLeftRight, Box, CircleCheck, Gauge, Globe2, Layers3, MapPin, Maximize, Minus, Network, Plus, RotateCcw, Server, Timer, X } from 'lucide-react';
+import { useI18n } from './i18n';
+import './cluster-localization.css';
 import { metric } from './api';
 import type { Assignment, Config, Member, Membership, Node, Region, Snapshot } from './api';
 import { Activity, Badge, bytes, clock, Details, Empty, GrafanaLink, Heading, health, Panel, Problem, Table } from './ui';
@@ -29,22 +31,33 @@ function nodesFor(snapshot: Snapshot | undefined, region: string): readonly Node
 function regionRole(region: Region): string {
   return region.role === 'REGION_ROLE_MASTER' ? 'Master' : region.role === 'REGION_ROLE_SLAVE' ? 'Replica' : 'Unspecified';
 }
+function roleText(role: string, t: (en: string, ru: string) => string): string {
+  const ru: Record<string, string> = { Leader: 'Лидер', Follower: 'Реплика', Learner: 'Ученик', 'Outgoing voter': 'Выбывающий участник', Unconfirmed: 'Не подтверждён', Master: 'Ведущий', Replica: 'Реплика', Unspecified: 'Не указан' };
+  return t(role, ru[role] ?? role);
+}
+function healthText(state: string, t: (en: string, ru: string) => string): string {
+  const ru: Record<string, string> = { Healthy: 'В норме', Connecting: 'Подключение', Unavailable: 'Недоступен', Stale: 'Устаревшие данные', Degraded: 'Деградация', connected: 'подключена', connecting: 'подключается', unavailable: 'недоступна' };
+  return t(state, ru[state] ?? state);
+}
 function groupReady(groups: readonly Assignment[]): boolean {
   return groups.length > 0 && groups.every(group => group.readable);
 }
 function ClusterObservation({ snapshot }: Pick<ClusterProps, 'snapshot'>) {
+  const { t } = useI18n();
   if (!snapshot?.control || snapshot.control === 'connected') return null;
-  return <Problem>Control Plane {snapshot.control}. {snapshot.config && `Last topology at ${clock(snapshot.topology_at)}.`}</Problem>;
+  return <Problem>{t("Control Plane", "Плоскость управления")} {healthText(snapshot.control, t)}. {snapshot.config && t(`Last topology at ${clock(snapshot.topology_at)}.`, `Последняя топология: ${clock(snapshot.topology_at)}.`)}</Problem>;
 }
 
 function RouteCoverage({ routes, total }: { routes?: Readonly<Record<string, unknown>>; total?: number }) {
-  if (total === 0) return <Badge label="No routing map" tone="warn" />;
+  const { t } = useI18n();
+  if (total === 0) return <Badge label={t("No routing map", "Нет карты маршрутов")} tone="warn" />;
   if (!routes || total === undefined) return <Badge label="Unobserved" />;
   const count = Object.keys(routes).length;
   return <Badge label={`${count} / ${total}`} tone={count === total ? 'good' : count === 0 ? 'bad' : 'warn'} />;
 }
 
 export function OverviewPage({ snapshot, config }: ClusterProps) {
+  const { t } = useI18n();
   const topology = snapshot?.config;
   const regions = topology?.regions ?? [];
   const nodes = topology?.nodes;
@@ -54,33 +67,33 @@ export function OverviewPage({ snapshot, config }: ClusterProps) {
   const leaders = topology?.partitions?.filter(group => group.writable && group.leader_node_id) ?? [];
   const store = leaders.map(group => Number(metric(snapshot, 'oracache_storage_accounted_bytes', group.leader_node_id, group.region)?.value[1] ?? Number.NaN));
   const cards = [
-    { label: 'Cluster Health', value: clusterHealth, icon: CircleCheck, tone: clusterHealth === 'Healthy' ? 'green' : 'amber' },
-    { label: 'Ready Storage Nodes', value: nodes ? `${nodes.filter(node => node.state === 'ready').length} / ${nodes.length}` : '—', icon: Server, tone: '' },
-    { label: 'Gateway RPC rate', value: Number.isFinite(rate) ? `${rate.toFixed(2)} req/s` : '—', icon: Gauge, tone: '' },
-    { label: 'Gateway p95', value: Number.isFinite(p95) ? `${(p95 * 1000).toFixed(2)} ms` : '—', icon: Timer, tone: '' },
+    { label: t("Cluster Health", "Состояние кластера"), value: healthText(clusterHealth, t), icon: CircleCheck, tone: clusterHealth === 'Healthy' ? 'green' : 'amber' },
+    { label: t("Ready Storage Nodes", "Готовые узлы хранения"), value: nodes ? `${nodes.filter(node => node.state === 'ready').length} / ${nodes.length}` : '—', icon: Server, tone: '' },
+    { label: t("Gateway RPC rate", "Частота RPC шлюза"), value: Number.isFinite(rate) ? `${rate.toFixed(2)} ${t("req/s", "запр/с")}` : '—', icon: Gauge, tone: '' },
+    { label: t("Gateway p95", "p95 шлюза"), value: Number.isFinite(p95) ? `${(p95 * 1000).toFixed(2)} ${t("ms", "мс")}` : '—', icon: Timer, tone: '' },
   ];
   return <>
-    <Heading title="Cluster Overview" caption="Cluster health, regional availability, and recent activity"
-      action={<><Link className="button" to="/data">Data Explorer</Link><Link className="button primary" to="/topology">Open Topology</Link></>} />
+    <Heading title={t("Cluster Overview", "Обзор кластера")} caption={t("Cluster health, regional availability, and recent activity", "Состояние кластера, доступность регионов и последние события")}
+      action={<><Link className="button" to="/data">{t("Data Explorer", "Просмотр данных")}</Link><Link className="button primary" to="/topology">{t("Open Topology", "Открыть топологию")}</Link></>} />
     <ClusterObservation snapshot={snapshot} />
     <div className="summary">{cards.map(({ label, value, icon: Icon, tone }) => <div className="summary-card" key={label}>
       <Icon className={tone} size={27} /><div><span>{label}</span><strong className={tone === 'green' ? tone : ''}>{value}</strong></div>
     </div>)}</div>
     <div className="overview-grid">
       <div className="stack">
-        <Panel title="Regional availability" icon={<Globe2 size={17} />} action={<Link to="/regions">All regions</Link>}>
-          {regions.length === 0 ? <Empty>No observed regions.</Empty> :
-            <Table heads={['Region', 'Role', 'Ready nodes', 'Read routes', 'Write routes']}>
+        <Panel title={t("Regional availability", "Доступность регионов")} icon={<Globe2 size={17} />} action={<Link to="/regions">{t("All regions", "Все регионы")}</Link>}>
+          {regions.length === 0 ? <Empty>{t("No observed regions.", "Нет данных о регионах.")}</Empty> :
+            <Table heads={[t("Region", "Регион"), t("Role", "Роль"), t("Ready nodes", "Готовые узлы"), t("Read routes", "Маршруты чтения"), t("Write routes", "Маршруты записи")]}>
               {regions.map(region => {
                 const regionalNodes = nodesFor(snapshot, region.region_id);
                 const route = snapshot?.routes?.[region.region_id];
                 return <tr key={region.region_id}>
                   <td><Link to={`/regions?region=${encodeURIComponent(region.region_id)}`}><strong>{region.region_id}</strong></Link></td>
-                  <td>{regionRole(region)}</td>
+                  <td>{roleText(regionRole(region), t)}</td>
                   <td>{regionalNodes.filter(node => node.state === 'ready').length} / {regionalNodes.length}</td>
                   <td><RouteCoverage routes={route?.read_routes} total={route?.partition_count} /></td>
                   <td><RouteCoverage routes={route?.write_routes} total={route?.partition_count} />
-                    {route?.master_region && route.master_region !== region.region_id && <small>Write to {route.master_region}</small>}
+                    {route?.master_region && route.master_region !== region.region_id && <small>{t("Write to", "Запись в")} {route.master_region}</small>}
                   </td>
                 </tr>;
               })}
@@ -89,18 +102,18 @@ export function OverviewPage({ snapshot, config }: ClusterProps) {
         <Activity events={snapshot?.events ?? []} compact />
       </div>
       <div className="stack">
-        <Panel title="Dependencies" icon={<Server size={17} />}><div className="panel-body"><Details rows={[
-          ['Control Plane', <Badge label={snapshot?.control ?? 'Unobserved'} />],
+        <Panel title={t("Dependencies", "Зависимости")} icon={<Server size={17} />}><div className="panel-body"><Details rows={[
+          [t("Control Plane", "Control Plane"), <Badge label={snapshot?.control ?? 'Unobserved'} />],
           ['Docker', <Badge label={snapshot?.docker ?? 'Unobserved'} />],
           ['Prometheus', <Badge label={snapshot?.monitoring ?? 'Unobserved'} />],
           ['Grafana', <Badge label={snapshot?.grafana ?? 'Unobserved'} />],
         ]} /></div></Panel>
-        <Panel title="Resources" icon={<Layers3 size={17} />}
-          action={config?.write_enabled && <Link to="/nodes?add=1">Add Node</Link>}>
+        <Panel title={t("Resources", "Ресурсы")} icon={<Layers3 size={17} />}
+          action={config?.write_enabled && <Link to="/nodes?add=1">{t("Add Node", "Добавить узел")}</Link>}>
           <div className="panel-body"><Details rows={[
-            ['Raft groups', topology?.partitions?.length], ['Logical partitions', topology?.partition_count],
-            ['Store on writable leaders', store.length > 0 && store.every(Number.isFinite) ? bytes(store.reduce((total, value) => total + value, 0)) : '—'],
-            ['Running containers', snapshot?.containers?.filter(container => container.state === 'running').length],
+            [t("Raft groups", "Raft-группы"), topology?.partitions?.length], [t("Logical partitions", "Логические партиции"), topology?.partition_count],
+            [t("Store on writable leaders", "Данные на лидерах записи"), store.length > 0 && store.every(Number.isFinite) ? bytes(store.reduce((total, value) => total + value, 0)) : '—'],
+            [t("Running containers", "Запущенные контейнеры"), snapshot?.containers?.filter(container => container.state === 'running').length],
           ]} /></div>
         </Panel>
       </div>
@@ -109,6 +122,7 @@ export function OverviewPage({ snapshot, config }: ClusterProps) {
 }
 
 export function TopologyPage({ config, snapshot }: ClusterProps) {
+  const { t } = useI18n();
   const [params, setParams] = useSearchParams();
   const active = params.get('node');
   const filter = params.get('region') ?? '';
@@ -121,27 +135,27 @@ export function TopologyPage({ config, snapshot }: ClusterProps) {
     return next;
   });
   return <>
-    <Heading title="Cluster Topology"
-      caption="Regional Raft groups and cross-region replication"
-      action={config?.write_enabled && <Link className="button primary" to="/nodes?add=1"><Plus size={16} />Add Node</Link>} />
+    <Heading title={t("Cluster Topology", "Топология кластера")}
+      caption={t("Regional Raft groups and cross-region replication", "Региональные Raft-группы и межрегиональная репликация")}
+      action={config?.write_enabled && <Link className="button primary" to="/nodes?add=1"><Plus size={16} />{t("Add Node", "Добавить узел")}</Link>} />
     <ClusterObservation snapshot={snapshot} />
     <div className="topology-workspace">
       <section className="panel topology-panel">
         <div className="map-toolbar">
-          <div className="segments" aria-label="Topology view">
-            <button aria-pressed={mode === 'map'} onClick={() => set('view', '')}><Globe2 size={15} />Geographic Map</button>
-            <button aria-pressed={mode === 'logical'} onClick={() => set('view', 'logical')}><Network size={15} />Logical</button>
+          <div className="segments" aria-label={t("Topology view", "Вид топологии")}>
+            <button aria-pressed={mode === 'map'} onClick={() => set('view', '')}><Globe2 size={15} />{t("Geographic Map", "Карта мира")}</button>
+            <button aria-pressed={mode === 'logical'} onClick={() => set('view', 'logical')}><Network size={15} />{t("Logical", "Логическая схема")}</button>
           </div>
-          <label className="map-filter"><span className="sr-only">Filter map by region</span><select value={filter} onChange={e => set('region', e.target.value)}>
-            <option value="">All regions</option>
+          <label className="map-filter"><span className="sr-only">{t("Filter map by region", "Фильтр по региону")}</span><select value={filter} onChange={e => set('region', e.target.value)}>
+            <option value="">{t("All regions", "Все регионы")}</option>
             {snapshot?.config?.regions?.map(region => <option key={region.region_id}>{region.region_id}</option>)}
           </select></label>
         </div>
         {mode === 'map'
           ? <Geographic config={config} snapshot={snapshot} filter={filter} selected={selected} select={id => set('node', id)} />
           : <Logical snapshot={snapshot} filter={filter} selected={selected} select={id => set('node', id)} />}
-        <div className="map-legend"><span><i className="dot green" /> Leader</span><span><i className="dot amber" /> Follower</span>
-          <span><i className="dot outline" /> Learner</span><span><i className="dash" /> Async replication</span></div>
+        <div className="map-legend"><span><i className="dot green" /> {t("Leader", "Лидер")}</span><span><i className="dot amber" /> {t("Follower", "Реплика")}</span>
+          <span><i className="dot outline" /> {t("Learner", "Ученик")}</span><span><i className="dash" /> {t("Async replication", "Асинхронная репликация")}</span></div>
       </section>
       <aside className="stack topology-inspector">
         <Inspector snapshot={snapshot} config={config} id={selected} close={() => set('node', 'none')} />
@@ -154,12 +168,13 @@ function RegionCard({ region, snapshot, selected, select, style }: {
   region: Region; snapshot: Snapshot | undefined; selected: string | undefined;
   select: (id: string) => void; style?: { left: string; top: string };
 }) {
+  const { t } = useI18n();
   const groups = groupsFor(snapshot, region.region_id);
   const nodes = nodesFor(snapshot, region.region_id);
   return <article className={`map-region ${regionRole(region).toLowerCase()}`} style={style}>
-    <header><div><MapPin size={17} /><strong>{region.region_id}</strong></div><span className="pill">{regionRole(region)}</span></header>
-    <div className="map-region-meta"><span>{nodes.filter(n => n.state === 'ready').length}/{nodes.length} nodes · {groups.length} {groups.length === 1 ? 'group' : 'groups'}</span>
-      <span className={groupReady(groups) ? 'green' : 'amber'}>{groupReady(groups) ? 'Readable' : 'Degraded'}</span></div>
+    <header><div><MapPin size={17} /><strong>{region.region_id}</strong></div><span className="pill">{roleText(regionRole(region), t)}</span></header>
+    <div className="map-region-meta"><span>{nodes.filter(n => n.state === 'ready').length}/{nodes.length} {t("nodes", "узл.")} · {groups.length} {t(groups.length === 1 ? "group" : "groups", "гр.")}</span>
+      <span className={groupReady(groups) ? 'green' : 'amber'}>{groupReady(groups) ? t("Readable", "Чтение доступно") : t("Degraded", "Деградация")}</span></div>
     {groups.slice(0, 4).map(group => {
       const membership = groupMembers(snapshot, group);
       const members = membership?.members?.map(member => member.node_id) ?? group.replica_node_ids ?? [];
@@ -169,7 +184,7 @@ function RegionCard({ region, snapshot, selected, select, style }: {
           const member = membership?.members?.find(item => item.node_id === id);
           const role = memberRole(member, group, id);
           const ready = nodes.find(item => item.node_id === id)?.state === 'ready';
-          return <button title={`${id} · ${role} · ${ready ? 'ready' : 'unavailable'}`} key={id}
+          return <button title={`${id} · ${roleText(role, t)} · ${ready ? t("ready", "готов") : t("unavailable", "недоступен")}`} key={id}
             className={`node-chip ${selected === id ? 'active' : ''}`} onClick={() => select(id)}>
             <span className={`dot ${!ready ? 'offline' : role === 'Leader' ? 'green' : role === 'Follower' ? 'amber' : 'outline'}`} />{id}
           </button>;
@@ -177,7 +192,7 @@ function RegionCard({ region, snapshot, selected, select, style }: {
         {members.length > 6 && <Link to="/nodes">+{members.length - 6}</Link>}
       </div>;
     })}
-    {groups.length > 4 && <Link to={`/shards?region=${region.region_id}`}>View all groups</Link>}
+    {groups.length > 4 && <Link to={`/shards?region=${region.region_id}`}>{t("View all groups", "Все группы")}</Link>}
   </article>;
 }
 
@@ -187,6 +202,7 @@ const coords = (point: readonly [number, number]): readonly [number, number] =>
 function Geographic({ config, snapshot, filter, selected, select }: ClusterProps & {
   filter: string; selected: string | undefined; select: (id: string) => void;
 }) {
+  const { t } = useI18n();
   const viewport = useRef<HTMLDivElement>(null);
   const [camera, setCamera] = useState({ x: 0, y: 0, zoom: 1 });
   const [activeRegion, setActiveRegion] = useState('');
@@ -220,7 +236,7 @@ function Geographic({ config, snapshot, filter, selected, select }: ClusterProps
   };
   return <>
     <div className="map-viewport" ref={viewport} onPointerDown={startDrag} onPointerMove={moveDrag} tabIndex={0}
-      aria-label="Geographic topology. Use arrow keys to pan."
+      aria-label={t("Geographic topology. Use arrow keys to pan.", "Географическая топология. Перемещайтесь клавишами со стрелками.")}
       onKeyDown={e => {
         if (e.target !== e.currentTarget) return;
         const offsets: Readonly<Record<string, readonly [number, number]>> = { ArrowLeft: [24, 0], ArrowRight: [-24, 0], ArrowUp: [0, 24], ArrowDown: [0, -24] };
@@ -246,7 +262,7 @@ function Geographic({ config, snapshot, filter, selected, select }: ClusterProps
           const left = Math.max(25, Math.min(75, labelX));
           const top = upper ? 13 : Math.min(56, Math.max(44, point[1] + 8));
           return <div key={region.region_id}>
-            <button className="map-pin" aria-label={`Inspect region ${region.region_id}`} title={region.region_id}
+            <button className="map-pin" aria-label={`${t("Inspect region", "Открыть регион")} ${region.region_id}`} title={region.region_id}
               onClick={() => {
                 setActiveRegion(region.region_id);
                 const node = groupsFor(snapshot, region.region_id).find(group => group.leader_node_id)?.leader_node_id;
@@ -257,14 +273,14 @@ function Geographic({ config, snapshot, filter, selected, select }: ClusterProps
           </div>;
         })}
       </div>
-      {regions.length === 0 && <div className="map-empty">Waiting for a Control Plane topology</div>}
+      {regions.length === 0 && <div className="map-empty">{t("Waiting for a Control Plane topology", "Ожидание топологии от Control Plane")}</div>}
       <div className="map-controls">
-        <button aria-label="Zoom in" onClick={() => zoom(1.2)}><Plus size={17} /></button>
-        <button aria-label="Zoom out" onClick={() => zoom(1 / 1.2)}><Minus size={17} /></button>
-        <button aria-label="Fit regions" onClick={() => setCamera({ x: 0, y: 0, zoom: 1 })}><RotateCcw size={15} /></button>
-        <button aria-label="Toggle fullscreen" onClick={fullscreen}><Maximize size={14} /></button>
+        <button aria-label={t("Zoom in", "Увеличить")} onClick={() => zoom(1.2)}><Plus size={17} /></button>
+        <button aria-label={t("Zoom out", "Уменьшить")} onClick={() => zoom(1 / 1.2)}><Minus size={17} /></button>
+        <button aria-label={t("Fit regions", "Показать все регионы")} onClick={() => setCamera({ x: 0, y: 0, zoom: 1 })}><RotateCcw size={15} /></button>
+        <button aria-label={t("Toggle fullscreen", "Полноэкранный режим")} onClick={fullscreen}><Maximize size={14} /></button>
       </div>
-      <span className="map-caption">Logical locations · illustrative coordinates</span>
+      <span className="map-caption">{t("Logical locations · illustrative coordinates", "Условное размещение · иллюстративные координаты")}</span>
     </div>
     {unmapped.length > 0 && <div className="unmapped">{unmapped.map(region =>
       <RegionCard key={region.region_id} region={region} snapshot={snapshot} selected={selected} select={select} />)}</div>}
@@ -274,23 +290,25 @@ function Geographic({ config, snapshot, filter, selected, select }: ClusterProps
 function Logical({ snapshot, filter, selected, select }: {
   snapshot: Snapshot | undefined; filter: string; selected: string | undefined; select: (id: string) => void;
 }) {
+  const { t } = useI18n();
   const regions = (snapshot?.config?.regions ?? []).filter(region => !filter || region.region_id === filter);
   return <div className="logical">
-    <div className="logical-top"><div className="graph-service"><Network size={19} /><strong>Control Plane</strong>
+    <div className="logical-top"><div className="graph-service"><Network size={19} /><strong>{t("Control Plane", "Control Plane")}</strong>
       <Badge label={snapshot?.control ?? 'Connecting'} /></div></div>
     <div className="logical-regions">
       {regions.map(region => <div key={region.region_id} className="graph-region">
-        <div className="graph-edge">configuration · heartbeat</div>
-        <div className="graph-service"><Box size={17} /><strong>{region.region_id} Gateway</strong></div>
-        <div className="graph-edge client">client gRPC</div>
+        <div className="graph-edge">{t("configuration · heartbeat", "конфигурация · heartbeat")}</div>
+        <div className="graph-service"><Box size={17} /><strong>{region.region_id} {t("Gateway", "Шлюз")}</strong></div>
+        <div className="graph-edge client">{t("client gRPC", "клиентский gRPC")}</div>
         <RegionCard region={region} snapshot={snapshot} selected={selected} select={select} />
-        <div className="graph-edge metrics">Prometheus ← Storage HTTP metrics</div>
+        <div className="graph-edge metrics">{t("Prometheus ← Storage HTTP metrics", "Prometheus ← HTTP-метрики узла хранения")}</div>
       </div>)}
     </div>
-    <div className="logical-foot"><ArrowLeftRight size={15} /> Replication Sender → Receiver · Raft traffic stays within each region</div>
+    <div className="logical-foot"><ArrowLeftRight size={15} /> {t("Replication Sender → Receiver · Raft traffic stays within each region", "Replication Sender → Receiver · Raft-трафик остаётся в пределах региона")}</div>
   </div>;
 }
 function Inspector({ snapshot, config, id, close }: ClusterProps & { id: string | undefined; close: () => void }) {
+  const { t } = useI18n();
   const node = snapshot?.config?.nodes?.find(item => item.node_id === id);
   const membership = snapshot?.config?.memberships?.find(group => group.members?.some(member => member.node_id === id));
   const member = membership?.members?.find(item => item.node_id === id);
@@ -299,54 +317,55 @@ function Inspector({ snapshot, config, id, close }: ClusterProps & { id: string 
   const region = node?.region ?? membership?.region;
   const container = snapshot?.containers?.find(item => item.node === id || item.service === id);
   const stats = (name: string) => metric(snapshot, name, id, region)?.value[1];
-  if (!id || (!node && !member)) return <Panel title="Node Inspector" icon={<Server size={20} />}><Empty>Select a node on the map.</Empty></Panel>;
+  if (!id || (!node && !member)) return <Panel title={t("Node Inspector", "Сведения об узле")} icon={<Server size={20} />}><Empty>{t("Select a node on the map.", "Выберите узел на карте.")}</Empty></Panel>;
   const role = memberRole(member, assignment, id);
-  return <Panel title={`Node: ${id}`} icon={<Server size={20} />} action={<button className="icon-button bare" aria-label="Close node inspector" onClick={close}><X size={17} /></button>}>
+  return <Panel title={`${t("Node", "Узел")}: ${id}`} icon={<Server size={20} />} action={<button className="icon-button bare" aria-label={t("Close node inspector", "Закрыть сведения об узле")} onClick={close}><X size={17} /></button>}>
     <div className="panel-body inspector-content">
       <div className="row"><Badge label={role} /><Badge label={node?.state ?? 'Unobserved'} /></div>
       <Details rows={[
-        ['Region', region], ['Partition', assignment?.partition_id ?? 0], ['Peer ID', member?.peer_id],
+        [t("Region", "Регион"), region], [t("Partition", "Партиция"), assignment?.partition_id ?? 0], [t("Peer ID", "Peer ID"), member?.peer_id],
         ['gRPC', <code>{member?.address ?? node?.address ?? '—'}</code>],
         ['Raft', member?.raft_address ? <code title={member.raft_address}>{member.raft_address.replace(/^https?:\/\//, '').replace(/\/raft$/, '')}</code> : undefined],
-        ['Membership', membership?.confirmed ? 'Confirmed' : 'Unconfirmed'], ['Raft term', assignment?.observed_term],
-        ['Commit / applied', `${stats('oracache_raft_commit_index') ?? '—'} / ${stats('oracache_raft_applied_index') ?? '—'}`],
-        ['Store accounted', bytes(stats('oracache_storage_accounted_bytes'))],
+        [t("Membership", "Состав группы"), membership?.confirmed ? t("Confirmed", "Подтверждён") : t("Unconfirmed", "Не подтверждён")], [t("Raft term", "Терм Raft"), assignment?.observed_term],
+        [t("Commit / applied", "Коммит / применение"), `${stats('oracache_raft_commit_index') ?? '—'} / ${stats('oracache_raft_applied_index') ?? '—'}`],
+        [t("Store accounted", "Учтённый объём данных"), bytes(stats('oracache_storage_accounted_bytes'))],
       ]} />
-      <div className="row inspector-sources">{container && <Badge label={`Docker · ${container.state}`} tone={container.state === 'running' ? 'good' : 'warn'} />}
-        <Badge label={stats('up') === '1' ? 'Prometheus · scraped' : stats('up') === '0' ? 'Prometheus · scrape failed' : 'Prometheus · unobserved'} tone={stats('up') === '1' ? 'good' : 'neutral'} /></div>
-      <div className="row">{container && <Link className="button" to={`/containers?id=${container.id}`}>Container</Link>}
+      <div className="row inspector-sources">{container && <Badge label={`Docker · ${container.state === "running" ? t("running", "запущен") : container.state === "exited" ? t("exited", "остановлен") : container.state}`} tone={container.state === 'running' ? 'good' : 'warn'} />}
+        <Badge label={stats('up') === '1' ? t("Prometheus · scraped", "Prometheus · метрики собраны") : stats('up') === '0' ? t("Prometheus · scrape failed", "Prometheus · ошибка сбора") : t("Prometheus · unobserved", "Prometheus · нет данных")} tone={stats('up') === '1' ? 'good' : 'neutral'} /></div>
+      <div className="row">{container && <Link className="button" to={`/containers?id=${container.id}`}>{t("Container", "Контейнер")}</Link>}
         <GrafanaLink config={config} region={region} node={id} partition={assignment?.partition_id ?? 0} label="Grafana" /></div>
     </div>
   </Panel>;
 }
 
 export function RegionsPage({ snapshot, config, shards = false }: ClusterProps & { shards?: boolean }) {
+  const { t } = useI18n();
   const [params] = useSearchParams();
   const selected = params.get('region');
   const regions = (snapshot?.config?.regions ?? []).filter(region => !selected || selected === region.region_id);
-  return <><Heading title={shards ? 'Raft Groups' : 'Regions'} caption={shards ? 'Applied membership and routes per regional partition' : 'Regional Gateway endpoints and availability'} />
-    {regions.length === 0 && <Empty>No observed regions.</Empty>}
+  return <><Heading title={shards ? t("Raft Groups", "Raft-группы") : t("Regions", "Регионы")} caption={shards ? t("Applied membership and routes per regional partition", "Применённый состав и маршруты региональных партиций") : t("Regional Gateway endpoints and availability", "Адреса и доступность региональных шлюзов")} />
+    {regions.length === 0 && <Empty>{t("No observed regions.", "Нет данных о регионах.")}</Empty>}
     {regions.map(region => {
       const groups = groupsFor(snapshot, region.region_id);
       const route = snapshot?.routes?.[region.region_id];
       return <Panel className="spaced" key={region.region_id} title={region.region_id} icon={<Globe2 size={17} />}
-        action={<div className="row"><Badge label={regionRole(region)} /><GrafanaLink config={config} region={region.region_id} label="Metrics" /></div>}>
+        action={<div className="row"><Badge label={regionRole(region)} /><GrafanaLink config={config} region={region.region_id} label={t("Metrics", "Метрики")} /></div>}>
         {!shards && <div className="panel-body"><Details rows={[
-          ['Gateway', config?.regions.find(item => item.id === region.region_id)?.gateway ?? region.gateway_endpoints?.join(', ')],
-          ['Readable groups', groups.filter(group => group.readable).length],
-          ['Writable groups', groups.filter(group => group.writable).length],
-          ['Routing revision', route?.revision],
-          ['Gateway write target', route?.master_region],
+          [t("Gateway", "Шлюз"), config?.regions.find(item => item.id === region.region_id)?.gateway ?? region.gateway_endpoints?.join(', ')],
+          [t("Readable groups", "Группы для чтения"), groups.filter(group => group.readable).length],
+          [t("Writable groups", "Группы для записи"), groups.filter(group => group.writable).length],
+          [t("Routing revision", "Ревизия маршрутизации"), route?.revision],
+          [t("Gateway write target", "Регион записи шлюза"), route?.master_region],
         ]} /></div>}
-        <Table heads={['Partition / Group', 'Raft leader', 'Apply index', 'Members', 'Routing', 'Source']}>
+        <Table heads={[t("Partition / Group", "Партиция / группа"), t("Raft leader", "Лидер Raft"), t("Apply index", "Индекс применения"), t("Members", "Участники"), t("Routing", "Маршрутизация"), t("Source", "Источник")]}>
           {groups.map(group => {
             const membership = groupMembers(snapshot, group);
             return <tr key={group.group_id ?? group.partition_id ?? 0}><td><strong>P{group.partition_id ?? 0}</strong><small>{group.group_id}</small></td>
               <td>{group.leader_node_id ?? '—'}</td><td>{membership?.config_index ?? '—'}</td><td>
                 {membership?.members?.map(member => <Link className="inline-node" key={member.peer_id} to={`/topology?node=${encodeURIComponent(member.node_id)}`}>
-                  {member.node_id} · {memberRole(member, group, member.node_id)}
+                  {member.node_id} · {roleText(memberRole(member, group, member.node_id), t)}
                 </Link>) ?? '—'}</td>
-              <td>{group.readable ? 'Read' : 'Unavailable'}{group.writable && ' / Write'}<small>{route?.read_routes?.[group.partition_id ?? 0]?.Address}</small></td>
+              <td>{group.readable ? t("Read", "Чтение") : t("Unavailable", "Недоступно")}{group.writable && t(" / Write", " / Запись")}<small>{route?.read_routes?.[group.partition_id ?? 0]?.Address}</small></td>
               <td><Badge label={membership?.joint ? 'Joint' : membership?.confirmed ? 'Confirmed' : 'Unconfirmed'} /></td></tr>;
           })}
         </Table>

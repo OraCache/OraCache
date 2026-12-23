@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link, Navigate, NavLink, Route, Routes, useLocation } from 'react-router';
 import {
   ArrowLeftRight, Box, ChartNoAxesCombined, ChevronRight, CircleHelp, CodeXml, Database, Globe2,
-  House, Layers3, ListChecks, Monitor, Moon, Network, PanelLeftClose, PanelLeftOpen, Server, Settings, Sun, Terminal,
+  House, Languages, Layers3, ListChecks, Monitor, Moon, Network, PanelLeftClose, PanelLeftOpen, Server, Settings, Sun, Terminal,
 } from 'lucide-react';
 import { useQuery } from './api';
 import type { Config, Snapshot } from './api';
@@ -14,26 +14,27 @@ import { NodesPage, OperationsPage } from './nodes';
 import { GrafanaPage, GRPCPage, ReplicationPage, SettingsPage } from './system';
 import type { Theme } from './system';
 import { Badge, clock, GrafanaLink, health, Problem } from './ui';
+import { statusText, useI18n } from './i18n';
 
 const sections = [
-  { title: 'Cluster', items: [
-    { to: '/overview', title: 'Overview', icon: House }, { to: '/topology', title: 'Topology', icon: Network },
-    { to: '/regions', title: 'Regions', icon: Globe2 }, { to: '/nodes', title: 'Nodes', icon: Server },
-    { to: '/shards', title: 'Shards', icon: Layers3 }, { to: '/replication', title: 'Replication', icon: ArrowLeftRight },
+  { title: 'Cluster', ru: 'Кластер', items: [
+    { to: '/overview', title: 'Overview', ru: 'Обзор', icon: House }, { to: '/topology', title: 'Topology', ru: 'Топология', icon: Network },
+    { to: '/regions', title: 'Regions', ru: 'Регионы', icon: Globe2 }, { to: '/nodes', title: 'Nodes', ru: 'Узлы', icon: Server },
+    { to: '/shards', title: 'Shards', ru: 'Шарды', icon: Layers3 }, { to: '/replication', title: 'Replication', ru: 'Репликация', icon: ArrowLeftRight },
   ] },
-  { title: 'Infrastructure', items: [
-    { to: '/containers', title: 'Containers', icon: Box }, { to: '/services', title: 'Services & Components', icon: Network },
-    { to: '/operations', title: 'Operations & Activity', icon: ListChecks },
+  { title: 'Infrastructure', ru: 'Инфраструктура', items: [
+    { to: '/containers', title: 'Containers', ru: 'Контейнеры', icon: Box }, { to: '/services', title: 'Services & Components', ru: 'Сервисы и компоненты', icon: Network },
+    { to: '/operations', title: 'Operations & Activity', ru: 'Операции и события', icon: ListChecks },
   ] },
-  { title: 'Developer Tools', items: [
-    { to: '/data', title: 'Data Explorer', icon: Database }, { to: '/grpc', title: 'gRPC API Explorer', icon: CodeXml },
-    { to: '/api-docs', title: 'API Documentation', icon: CircleHelp },
-    { to: '/benchmark', title: 'Cache Benchmark', icon: ChartNoAxesCombined },
+  { title: 'Developer Tools', ru: 'Инструменты разработчика', items: [
+    { to: '/data', title: 'Data Explorer', ru: 'Данные кэша', icon: Database }, { to: '/grpc', title: 'gRPC API Explorer', ru: 'Обозреватель gRPC API', icon: CodeXml },
+    { to: '/api-docs', title: 'API Documentation', ru: 'Документация API', icon: CircleHelp },
+    { to: '/benchmark', title: 'Cache Benchmark', ru: 'Тест кэша', icon: ChartNoAxesCombined },
   ] },
-  { title: 'Observability', items: [
-    { to: '/grafana', title: 'Grafana', icon: ChartNoAxesCombined }, { to: '/logs', title: 'Container Logs', icon: Terminal },
+  { title: 'Observability', ru: 'Наблюдаемость', items: [
+    { to: '/grafana', title: 'Grafana', ru: 'Grafana', icon: ChartNoAxesCombined }, { to: '/logs', title: 'Container Logs', ru: 'Логи контейнеров', icon: Terminal },
   ] },
-  { title: 'System', items: [{ to: '/settings', title: 'Settings', icon: Settings }] },
+  { title: 'System', ru: 'Система', items: [{ to: '/settings', title: 'Settings', ru: 'Настройки', icon: Settings }] },
 ] as const;
 
 function initialTheme(): Theme {
@@ -41,12 +42,16 @@ function initialTheme(): Theme {
   return saved === 'light' || saved === 'system' ? saved : 'dark';
 }
 export function App() {
+  const { lang, locale, t, setLang } = useI18n();
   const connection = useQuery<Config>('/config');
   const observed = useQuery<Snapshot>('/snapshot', 4000);
   const [theme, setTheme] = useState<Theme>(initialTheme);
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem('oracache-sidebar') === 'collapsed');
   const location = useLocation();
   const nav = sections.flatMap(section => [...section.items]).find(item => item.to === location.pathname);
+  const navTitle = nav ? t(nav.title, nav.ru) : t("Console", "Консоль");
+  const profileName = connection.data?.profile ?? "Local Docker";
+  const shownProfile = profileName === "Profile benchmark" ? t(profileName, "Тест профилей") : profileName === "Local Docker" ? t(profileName, "Локальный Docker") : profileName;
   const props = { config: connection.data, snapshot: observed.data };
   const status = health(observed.data);
   const ThemeIcon = theme === 'dark' ? Moon : theme === 'light' ? Sun : Monitor;
@@ -59,38 +64,39 @@ export function App() {
     return () => query.removeEventListener('change', apply);
   }, [theme]);
   useEffect(() => {
-    document.title = `${nav?.title ?? 'Console'} · OraCache`;
-  }, [nav?.title]);
+    document.title = `${navTitle} · OraCache`;
+  }, [navTitle]);
   return <div className={`shell ${collapsed ? 'collapsed' : ''}`}>
-    <a className="skip-link" href="#main">Skip to content</a>
+    <a className="skip-link" href="#main">{t("Skip to content", "Перейти к содержимому")}</a>
     <aside className="sidebar">
-      <Link to="/overview" className="brand" aria-label="OraCache overview">
-        <img src="/logo.svg" alt="" width="34" height="34" /><span><strong>Ora<span>Cache</span></strong><small>Management Console</small></span>
+      <Link to="/overview" className="brand" aria-label={t("OraCache overview", "Обзор OraCache")}>
+        <img src="/logo.svg" alt="" width="34" height="34" /><span><strong>Ora<span>Cache</span></strong><small>{t("Management Console", "Панель управления")}</small></span>
       </Link>
-      <nav aria-label="Primary navigation">{sections.map(section => <div className="nav-group" key={section.title}>
-        <h2>{section.title}</h2>
-        {section.items.map(({ to, title, icon: Icon }) => <NavLink key={to} to={to} title={collapsed ? title : undefined} aria-label={title}>
-          <Icon size={17} strokeWidth={1.8} /><span>{title}</span></NavLink>)}
+      <nav aria-label={t("Primary navigation", "Главное меню")}>{sections.map(section => <div className="nav-group" key={section.title}>
+        <h2>{t(section.title, section.ru)}</h2>
+        {section.items.map(({ to, title, ru, icon: Icon }) => <NavLink key={to} to={to} title={t(title, ru)} aria-label={t(title, ru)}>
+          <Icon size={17} strokeWidth={1.8} /><span>{t(title, ru)}</span></NavLink>)}
       </div>)}</nav>
-      <div className="sidebar-foot"><span>Console {connection.data?.version ?? '—'}</span><Badge label={status} /></div>
+      <div className="sidebar-foot"><span>{t("Console", "Консоль")} {connection.data?.version ?? '—'}</span><Badge label={status} /></div>
     </aside>
     <div className="shell-body">
       <header className="topbar">
-        <button className="icon-button bare" aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} onClick={() => {
+        <button className="icon-button bare" aria-label={collapsed ? t("Expand sidebar", "Развернуть меню") : t("Collapse sidebar", "Свернуть меню")} onClick={() => {
           localStorage.setItem('oracache-sidebar', collapsed ? 'expanded' : 'collapsed'); setCollapsed(!collapsed);
         }}>{collapsed ? <PanelLeftOpen size={19} /> : <PanelLeftClose size={19} />}</button>
-        <div className="crumb"><House size={15} /><ChevronRight size={13} /><span>{nav?.title ?? (location.pathname === '/profiles' ? 'Connection Profiles' : 'Overview')}</span></div>
+        <div className="crumb"><House size={15} /><ChevronRight size={13} /><span>{nav ? navTitle : location.pathname === '/profiles' ? t('Connection Profiles','Профили подключения') : t('Overview','Обзор')}</span></div>
         <div className="top-actions">
-          <Link to="/profiles" className="profile-button"><span className="dot orange" />{connection.data?.profile ?? 'Local Docker'}</Link>
+          <Link to="/profiles" className="profile-button"><span className="dot orange" />{shownProfile}</Link>
           <span className="top-status"><Badge label={status} /></span>
           <GrafanaLink config={connection.data} />
           <Link to="/grpc" className="button"><CodeXml size={16} /><span>gRPC UI</span></Link>
-          <button className="icon-button" title={`Theme: ${theme}`} aria-label="Cycle theme"
+          <button className="language-switch" title={t("Switch to Russian", "Переключить на английский")} aria-label={t("Switch to Russian", "Переключить на английский")} onClick={() => setLang(lang === "en" ? "ru" : "en")}><Languages size={16}/><span>{lang.toUpperCase()}</span></button>
+          <button className="icon-button" title={t(`Theme: ${theme}`, `Тема: ${theme === "dark" ? "тёмная" : theme === "light" ? "светлая" : "системная"}`)} aria-label={t("Cycle theme", "Сменить тему")}
             onClick={() => setTheme(theme === 'dark' ? 'light' : theme === 'light' ? 'system' : 'dark')}><ThemeIcon size={17} /></button>
         </div>
       </header>
       <main id="main" className="main" tabIndex={-1}>
-        {(connection.error || observed.error) && <Problem>Console connection failed. {connection.error || observed.error}</Problem>}
+        {(connection.error || observed.error) && <Problem>{t("Console connection failed.", "Ошибка подключения консоли.")} {connection.error || observed.error}</Problem>}
         <Routes>
           <Route path="/" element={<Navigate to="/overview" replace />} />
           <Route path="/overview" element={<OverviewPage {...props} />} />
@@ -113,9 +119,9 @@ export function App() {
           <Route path="*" element={<Navigate to="/overview" replace />} />
         </Routes>
         <footer className="statusbar">
-          <span><Server size={14} />Control Plane <strong>{observed.data?.control ?? 'connecting'}</strong></span>
-          <span><Box size={14} />Docker <strong>{observed.data?.docker ?? 'connecting'}</strong></span>
-          <span className="status-time">Last refresh <strong>{clock(observed.data?.at)}</strong></span>
+          <span><Server size={14} />Control Plane <strong>{statusText(observed.data?.control ?? 'connecting',lang)}</strong></span>
+          <span><Box size={14} />Docker <strong>{statusText(observed.data?.docker ?? 'connecting',lang)}</strong></span>
+          <span className="status-time">{t("Last refresh", "Обновлено")} <strong>{clock(observed.data?.at, locale)}</strong></span>
         </footer>
       </main>
     </div>

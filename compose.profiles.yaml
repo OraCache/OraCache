@@ -43,16 +43,35 @@ services:
       timeout: 2s
       retries: 45
 
+  # Internal TCP network emulator. Configured with no toxics at startup;
+  # the load controller adds/removes symmetric link latency for each run.
+  # The scratch image contains /toxiproxy and /toxiproxy-cli (no shell).
+  oracache-network:
+    image: ghcr.io/shopify/toxiproxy:2.13.0
+    command: [-host=0.0.0.0, -port=8474, -config=/config/toxiproxy.json]
+    user: "65532:65532"
+    volumes:
+      - ./configs/profile-demo/toxiproxy.json:/config/toxiproxy.json:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, /toxiproxy-cli, list]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
   oracache-profiles:
     <<: *demo-image
     command: [/oracache-profiles]
     environment:
-      DB_DSN: postgres://profiles:profiles@postgres:5432/profiles?sslmode=disable
-      GATEWAY_ADDR: api-gateway:28080
+      DB_DSN: postgres://profiles:profiles@oracache-network:15432/profiles?sslmode=disable
+      GATEWAY_ADDR: oracache-network:28080
       GATEWAY_ROUTES: http://api-gateway:9466/routes
       LISTEN: :8080
     depends_on:
       postgres: {condition: service_healthy}
+      oracache-network: {condition: service_healthy}
       api-gateway: {condition: service_started}
     healthcheck:
       test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:8080/healthz]
@@ -64,7 +83,9 @@ services:
     <<: *demo-image
     command: [/oracache-load]
     environment:
-      PROFILE_URL: http://oracache-profiles:8080
+      PROFILE_URL: http://oracache-network:18080
+      PROFILE_CONTROL_URL: http://oracache-profiles:8080
+      TOXIPROXY_URL: http://oracache-network:8474
       LISTEN: :8081
     depends_on:
       oracache-profiles: {condition: service_healthy}

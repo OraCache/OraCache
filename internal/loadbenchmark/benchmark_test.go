@@ -168,3 +168,46 @@ func TestOverviewViewUsedThroughout(t *testing.T) {
 		t.Fatalf("overview workload: %+v", run)
 	}
 }
+
+func TestLiveMeasurementsSnapshot(t *testing.T) {
+	svc, err := New("http://localhost:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.run = Run{State: "running", Phase: "warming_db"}
+	svc.done = make(chan struct{})
+	svc.progress(sample{elapsed: time.Millisecond}, false, true)
+	if snap := svc.current(); snap.Live != nil || snap.Completed != 1 {
+		t.Fatalf("unmeasured warmup published live: %+v", snap)
+	}
+	svc.phase("direct")
+	start := time.Now().Add(-time.Second)
+	svc.beginMeasurement(start, 100)
+	zero := svc.current()
+	if zero.Live == nil || zero.Live.Mode != "direct" || zero.Live.Completed != 0 || zero.Live.P95MS != 0 {
+		t.Fatalf("initial live snapshot %+v", zero.Live)
+	}
+	svc.progress(sample{elapsed: time.Millisecond}, true, true)
+	svc.progress(sample{elapsed: 3 * time.Millisecond}, true, true)
+	svc.progress(sample{elapsed: 10 * time.Millisecond}, true, false)
+	svc.progress(sample{err: context.DeadlineExceeded}, true, true)
+	svc.endMeasurement(start.Add(time.Second))
+	snap := svc.current()
+	got := snap.Live
+	if got == nil || got.Completed != 4 || got.Success != 2 || got.Errors != 2 || got.P95MS != 3 || got.ElapsedMS != 1000 || got.RPS != 4 || snap.Completed != 5 {
+		t.Fatalf("unexpected live snapshot: %+v, completed=%d", got, snap.Completed)
+	}
+	got.Success = 20
+	if svc.current().Live.Success != 2 {
+		t.Fatal("snapshot aliased live state")
+	}
+	svc.phase("cold")
+	if svc.current().Live != nil {
+		t.Fatal("previous phase not cleared")
+	}
+	svc.beginMeasurement(time.Now(), 100)
+	svc.finish(context.Canceled)
+	if result := svc.current(); result.Live != nil || result.State != "error" {
+		t.Fatalf("error state %+v", result)
+	}
+}

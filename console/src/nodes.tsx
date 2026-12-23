@@ -1,3 +1,4 @@
+import { useI18n } from './i18n';
 import { useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router';
 import { ArrowUp, CircleAlert, ListChecks, Plus, Server, Trash2 } from 'lucide-react';
@@ -13,6 +14,7 @@ interface Selection {
   readonly member?: Member;
 }
 export function NodesPage({ snapshot, config }: ClusterProps) {
+  const { t } = useI18n();
   const [params, setParams] = useSearchParams();
   const filter = params.get('region') ?? '';
   const groupList = (snapshot?.config?.partitions ?? []).filter(item => item.group_id && (!filter || item.region === filter));
@@ -23,21 +25,21 @@ export function NodesPage({ snapshot, config }: ClusterProps) {
   });
   const close = () => { setSelection(undefined); setParams(filter ? { region: filter } : {}, { replace: true }); };
   return <>
-    <Heading title="Storage Nodes" caption="Observed membership, routing readiness and storage processes"
-      action={<><label><span className="sr-only">Filter nodes by region</span><select value={filter} onChange={e => setParams(e.target.value ? { region: e.target.value } : {})}>
-        <option value="">All regions</option>{snapshot?.config?.regions?.map(region => <option key={region.region_id}>{region.region_id}</option>)}
-      </select></label><button className="primary" disabled={!config?.write_enabled || groupList.length === 0} onClick={openAdd}><Plus size={16} />Add Node</button></>} />
-    {!config?.write_enabled && <div className="quiet-banner">Membership administration is disabled on this connection.</div>}
-    {snapshot?.control !== 'connected' && <Problem>Current membership is unavailable. Administrative operations require a confirmed CP observation.</Problem>}
+    <Heading title={t("Storage Nodes", "Узлы хранения")} caption={t("Observed membership, routing readiness and storage processes", "Состав групп, готовность маршрутизации и процессы хранения")}
+      action={<><label><span className="sr-only">{t("Filter nodes by region", "Фильтр узлов по региону")}</span><select value={filter} onChange={e => setParams(e.target.value ? { region: e.target.value } : {})}>
+        <option value="">{t("All regions", "Все регионы")}</option>{snapshot?.config?.regions?.map(region => <option key={region.region_id}>{region.region_id}</option>)}
+      </select></label><button className="primary" disabled={!config?.write_enabled || groupList.length === 0} onClick={openAdd}><Plus size={16} />{t("Add Node", "Добавить узел")}</button></>} />
+    {!config?.write_enabled && <div className="quiet-banner">{t("Membership administration is disabled on this connection.", "Управление составом групп отключено.")}</div>}
+    {snapshot?.control !== 'connected' && <Problem>{t("Current membership is unavailable. Administrative operations require a confirmed CP observation.", "Текущий состав групп недоступен. Для управления нужны подтверждённые данные CP.")}</Problem>}
     {selected && <NodeForm config={config} snapshot={snapshot} selection={selected} groups={groupList} close={close} />}
-    {groupList.length === 0 && <Empty>No groups reported by Control Plane.</Empty>}
+    {groupList.length === 0 && <Empty>{t("No groups reported by Control Plane.", "Control Plane пока не сообщил о группах.")}</Empty>}
     {groupList.map(group => {
       const membership = groupMembers(snapshot, group);
       const members = membership?.members ?? [];
       const allowed = Boolean(config?.write_enabled && snapshot?.control === 'connected' && membership?.confirmed && !membership.joint);
       return <Panel className="spaced" key={group.group_id} title={group.group_id} icon={<Server size={18} />}
         action={<Badge label={membership?.confirmed ? 'Confirmed' : 'Unconfirmed'} />}>
-        <Table heads={['Storage Node', 'Peer / Role', 'Heartbeat', 'Commit / Applied', 'Routing / Scrape', 'Actions']}>
+        <Table heads={[t("Storage Node", "Узел хранения"), t("Peer / Role", "Peer / роль"), t("Heartbeat", "Heartbeat"), t("Commit / Applied", "Коммит / применение"), t("Routing / Scrape", "Маршрут / метрики"), t("Actions", "Действия")]}>
           {members.map(member => {
             const id = member.node_id;
             const node = snapshot?.config?.nodes?.find(item => item.node_id === id && item.region === group.region);
@@ -53,29 +55,33 @@ export function NodesPage({ snapshot, config }: ClusterProps) {
             const route = snapshot?.routes?.[group.region]?.read_routes?.[group.partition_id ?? 0];
             const hasLearner = members.some(item => item.learner);
             return <tr key={member.peer_id}><td><Link to={`/topology?node=${id}`}><strong>{id}</strong></Link><small>{member.address}</small></td>
-              <td><Badge label={role} /><small>Peer {member.peer_id}</small></td><td><Badge label={node?.state ?? 'Unobserved'} /></td>
-              <td className="mono">{index ?? '—'} / {applied ?? '—'}{member.learner && <small>{joining ? 'Synchronizing' :
-                syncKnown ? 'Caught up in latest sample' : 'Sync sample unavailable'}</small>}</td>
-              <td>{route?.NodeID === id ? 'Read leader' : member.learner ? 'Learner · no client route' : route ? 'No leader route' : 'Route unavailable'}<small>{scraped === '1' ? 'Prometheus scraped' : scraped === '0' ? 'Scrape failed' : 'No scrape sample'}</small></td>
+              <td><Badge label={role} /><small>{t("Peer", "Peer")} {member.peer_id}</small></td><td><Badge label={node?.state ?? 'Unobserved'} /></td>
+              <td className="mono">{index ?? '—'} / {applied ?? '—'}{member.learner && <small>{joining ? t("Synchronizing", "Синхронизация") :
+                syncKnown ? t("Caught up in latest sample", "Догнал лидера по последнему замеру") : t("Sync sample unavailable", "Нет данных синхронизации")}</small>}</td>
+              <td>{route?.NodeID === id ? t("Read leader", "Лидер чтения") : member.learner ? t("Learner · no client route", "Ученик · нет клиентского маршрута") : route ? t("No leader route", "Нет маршрута лидера") : t("Route unavailable", "Маршрут недоступен")}<small>{scraped === '1' ? t("Prometheus scraped", "Метрики Prometheus получены") : scraped === '0' ? t("Scrape failed", "Ошибка сбора метрик") : t("No scrape sample", "Нет метрик")}</small></td>
               <td><div className="row">
-                <GrafanaLink config={config} label="Metrics" region={group.region} node={id} partition={group.partition_id ?? 0} />
-                {member.learner && allowed && <button disabled={joining} onClick={() => setSelection({ action: 'promote', group, member })}><ArrowUp size={14} />Promote</button>}
-                {member.voter && role !== 'Leader' && hasLearner && allowed && <button onClick={() => setSelection({ action: 'replace', group, member })}>Replace</button>}
-                {role !== 'Leader' && allowed && <button className="danger" onClick={() => setSelection({ action: 'remove', group, member })}><Trash2 size={14} />Remove</button>}
+                <GrafanaLink config={config} label={t("Metrics", "Метрики")} region={group.region} node={id} partition={group.partition_id ?? 0} />
+                {member.learner && allowed && <button disabled={joining} onClick={() => setSelection({ action: 'promote', group, member })}><ArrowUp size={14} />{t("Promote", "Повысить")}</button>}
+                {member.voter && role !== 'Leader' && hasLearner && allowed && <button onClick={() => setSelection({ action: 'replace', group, member })}>{t("Replace", "Заменить")}</button>}
+                {role !== 'Leader' && allowed && <button className="danger" onClick={() => setSelection({ action: 'remove', group, member })}><Trash2 size={14} />{t("Remove", "Удалить")}</button>}
               </div></td></tr>;
           })}
-          {members.length === 0 && <tr><td colSpan={6}>Awaiting applied membership. Assigned members: {group.replica_node_ids?.join(', ') ?? '—'}</td></tr>}
+          {members.length === 0 && <tr><td colSpan={6}>{t("Awaiting applied membership. Assigned members:", "Ожидается применение состава. Назначенные участники:")} {group.replica_node_ids?.join(', ') ?? '—'}</td></tr>}
         </Table>
       </Panel>;
     })}
   </>;
 }
 
-const actionTitle = { 'add-learner': 'Add Storage Node', promote: 'Promote Learner', remove: 'Remove Member', replace: 'Replace Member' } as const;
+function actionTitle(action: OperationRequest['action'], t: (en: string, ru: string) => string) {
+  const titles = { 'add-learner': t("Add Storage Node", "Добавление узла хранения"), promote: t("Promote Learner", "Повышение ученика"), remove: t("Remove Member", "Удаление участника"), replace: t("Replace Member", "Замена участника") };
+  return titles[action];
+}
 
 function NodeForm({ config, snapshot, selection, groups, close }: ClusterProps & {
   selection: Selection; groups: readonly Assignment[]; close: () => void;
 }) {
+  const { t } = useI18n();
   const navigate = useNavigate();
   const [groupID, setGroup] = useState(selection.group.group_id ?? '');
   const group = groups.find(item => item.group_id === groupID) ?? selection.group;
@@ -115,48 +121,49 @@ function NodeForm({ config, snapshot, selection, groups, close }: ClusterProps &
     } catch (issue) { setError(message(issue)); }
     finally { setBusy(false); }
   };
-  return <Panel title={actionTitle[selection.action]} icon={<Server size={19} />} action={<button onClick={close} disabled={busy}>Close</button>} className="spaced wizard">
+  return <Panel title={actionTitle(selection.action, t)} icon={<Server size={19} />} action={<button onClick={close} disabled={busy}>{t("Close", "Закрыть")}</button>} className="spaced wizard">
     <form className="panel-body" onSubmit={e => { e.preventDefault(); if (review) void submit(); else setReview(true); }}>
-      <div className="wizard-progress"><span className={review ? '' : 'active'}>1 · Configure</span><span className={review ? 'active' : ''}>2 · Review and submit</span></div>
-      {!membership?.confirmed ? <Problem>Wait for confirmed membership before submitting.</Problem> : null}
+      <div className="wizard-progress"><span className={review ? '' : 'active'}>{t("1 · Configure", "1 · Настройка")}</span><span className={review ? 'active' : ''}>{t("2 · Review and submit", "2 · Проверка и отправка")}</span></div>
+      {!membership?.confirmed ? <Problem>{t("Wait for confirmed membership before submitting.", "Дождитесь подтверждения состава группы.")}</Problem> : null}
       {!review && isAdd && <div className="form-grid">
-        <label>Regional group<select value={groupID} onChange={e => { setGroup(e.target.value); setName(''); setPeer(''); }}>
+        <label>{t("Regional group", "Региональная группа")}<select value={groupID} onChange={e => { setGroup(e.target.value); setName(''); setPeer(''); }}>
           {groups.map(item => <option key={item.group_id}>{item.group_id}</option>)}</select></label>
-        <label>Provisioning mode<select value={mode} onChange={e => setMode(e.target.value === 'docker' ? 'docker' : 'attach')}>
-          {config?.docker_writes && <option value="docker">Create Docker container</option>}<option value="attach">Attach existing project container</option>
+        <label>{t("Provisioning mode", "Способ подключения")}<select value={mode} onChange={e => setMode(e.target.value === 'docker' ? 'docker' : 'attach')}>
+          {config?.docker_writes && <option value="docker">{t("Create Docker container", "Создать Docker-контейнер")}</option>}<option value="attach">{t("Attach existing project container", "Подключить существующий контейнер")}</option>
         </select></label>
-        <label>Node ID<input value={name} required={mode === 'attach'} placeholder={nodeID || 'storage-service-name'} pattern="[a-z][a-z0-9-]{0,47}" onChange={e => setName(e.target.value)} /></label>
-        <label>Raft Peer ID<input value={peer} required={mode === 'attach'} placeholder={peerID || 'Unique unsigned integer'} pattern="[1-9][0-9]{0,19}" onChange={e => setPeer(e.target.value)} /></label>
+        <label>{t("Node ID", "ID узла")}<input value={name} required={mode === 'attach'} placeholder={nodeID || 'storage-service-name'} pattern="[a-z][a-z0-9-]{0,47}" onChange={e => setName(e.target.value)} /></label>
+        <label>{t("Raft Peer ID", "Raft Peer ID")}<input value={peer} required={mode === 'attach'} placeholder={peerID || t("Unique unsigned integer", "Уникальное положительное целое число")} pattern="[1-9][0-9]{0,19}" onChange={e => setPeer(e.target.value)} /></label>
         {mode === 'docker' && <>
-          <label>Container memory cap (MiB)<input type="number" min={minMemory} max={4096} value={memory} onChange={e => setMemory(e.target.valueAsNumber)} required /></label>
-          <label>Inherited Store budget<input readOnly value={storeBudget ? bytes(storeBudget) : 'Checked on the leader before creating the container'} /></label>
-          <label>CPU limit (millicores)<input type="number" min={100} max={4000} step={1} value={cpu} onChange={e => setCPU(e.target.valueAsNumber)} required /></label>
-          <div className="callout"><strong>Docker resource caps</strong><span>{memory} MiB maximum and {(cpu / 1000).toFixed(2)} CPU cores. The Store settings are inherited to preserve consistent apply.</span></div>
+          <label>{t("Container memory cap (MiB)", "Лимит памяти (MiB)")}<input type="number" min={minMemory} max={4096} value={memory} onChange={e => setMemory(e.target.valueAsNumber)} required /></label>
+          <label>{t("Inherited Store budget", "Унаследованный бюджет хранения")}<input readOnly value={storeBudget ? bytes(storeBudget) : t("Checked on the leader before creating the container", "Проверяется на лидере перед созданием контейнера")} /></label>
+          <label>{t("CPU limit (millicores)", "Лимит CPU (миллиядер)")}<input type="number" min={100} max={4000} step={1} value={cpu} onChange={e => setCPU(e.target.valueAsNumber)} required /></label>
+          <div className="callout"><strong>{t("Docker resource caps", "Лимиты ресурсов Docker")}</strong><span>{t(`${memory} MiB maximum and ${(cpu / 1000).toFixed(2)} CPU cores. The Store settings are inherited to preserve consistent apply.`, `До ${memory} MiB и ${(cpu / 1000).toFixed(2)} ядра CPU. Настройки хранилища наследуются для согласованного применения.`)}</span></div>
         </>}
       </div>}
-      {!review && replace && <label className="form-short">Learner to promote<select value={peer} required onChange={e => setPeer(e.target.value)}><option value="">Choose a Learner</option>
+      {!review && replace && <label className="form-short">{t("Learner to promote", "Ученик для повышения")}<select value={peer} required onChange={e => setPeer(e.target.value)}><option value="">{t("Choose a Learner", "Выберите ученика")}</option>
         {membership?.members?.filter(item => item.learner).map(item => <option key={item.peer_id} value={item.peer_id}>{item.node_id} · {item.peer_id}</option>)}</select></label>}
       {!review && (replace || selection.action === 'remove') && managed && config?.docker_writes &&
-        <label className="checkbox"><input type="checkbox" checked={cleanup} onChange={e => setCleanup(e.target.checked)} />Remove the managed container after membership and routes are confirmed</label>}
+        <label className="checkbox"><input type="checkbox" checked={cleanup} onChange={e => setCleanup(e.target.checked)} />{t("Remove", "Удалить")} the managed container after membership and routes are confirmed</label>}
       <Details rows={isAdd ? [
-        ['Region / partition', `${group.region} / ${group.partition_id ?? 0}`], ['Node / peer', `${nodeID || '—'} / ${peerID || '—'}`],
-        ['Client Address', nodeID ? `${nodeID}:28091` : '—'], ['Raft Address', nodeID ? `http://${nodeID}:28191/raft` : '—'],
-        ['Image', mode === 'docker' ? config?.image : 'Existing container'], ['Network', config?.network],
-        ['Membership mode', 'Add Learner · promotion is manual'],
-      ] : [['Group', groupID], ['Target', outgoing?.node_id], ['Peer', peerID], ['Container cleanup', cleanup ? 'After confirmed removal' : 'Keep container']]}/>
+        [t("Region / partition", "Регион / партиция"), `${group.region} / ${group.partition_id ?? 0}`], [t("Node / peer", "Узел / peer"), `${nodeID || '—'} / ${peerID || '—'}`],
+        [t("Client Address", "Адрес клиента"), nodeID ? `${nodeID}:28091` : '—'], [t("Raft Address", "Адрес Raft"), nodeID ? `http://${nodeID}:28191/raft` : '—'],
+        [t("Image", "Образ"), mode === 'docker' ? config?.image : t("Existing container", "Существующий контейнер")], [t("Network", "Сеть"), config?.network],
+        [t("Membership mode", "Режим членства"), t("Add Learner · promotion is manual", "Добавление ученика · повышение вручную")],
+      ] : [[t("Group", "Группа"), groupID], [t("Target", "Цель"), outgoing?.node_id], [t("Peer", "Peer"), peerID], [t("Container cleanup", "Очистка контейнера"), cleanup ? t("After confirmed removal", "После подтверждения удаления") : t("Keep container", "Сохранить контейнер")]]}/>
       <div className="callout"><CircleAlert size={17} /><span>{isAdd
-        ? 'The process starts in join mode and joins the existing group as a non-voting Learner.'
-        : 'Raft verifies the change and synchronization on the leader. The current leader cannot be removed.'}</span></div>
+        ? t("The process starts in join mode and joins the existing group as a non-voting Learner.", "Процесс запускается в режиме присоединения и входит в группу как ученик (Learner) без права голоса.")
+        : t("Raft verifies the change and synchronization on the leader. The current leader cannot be removed.", "Raft проверяет изменение и синхронизацию на лидере. Текущего лидера удалить нельзя.")}</span></div>
       {error && <Problem>{error}</Problem>}
       <div className="row form-footer">
-        {review && <button type="button" disabled={busy} onClick={() => { setReview(false); if (!error) setOperation(crypto.randomUUID()); }}>Back</button>}
-        <button type="submit" className="primary" disabled={busy || !membership?.confirmed || !peerID || (isAdd && !nodeID)}>{review ? (busy ? 'Submitting…' : 'Confirm operation') : 'Review operation'}</button>
+        {review && <button type="button" disabled={busy} onClick={() => { setReview(false); if (!error) setOperation(crypto.randomUUID()); }}>{t("Back", "Назад")}</button>}
+        <button type="submit" className="primary" disabled={busy || !membership?.confirmed || !peerID || (isAdd && !nodeID)}>{review ? (busy ? t("Submitting…", "Отправка…") : t("Confirm operation", "Подтвердить операцию")) : t("Review operation", "Проверить операцию")}</button>
       </div>
     </form>
   </Panel>;
 }
 
 export function OperationsPage({ snapshot, config }: ClusterProps) {
+  const { t } = useI18n();
   const history = useQuery<readonly Operation[]>('/operations', 2000);
   const [params, setParams] = useSearchParams();
   const selected = history.data?.find(item => item.request.operation === params.get('id')) ?? history.data?.[0];
@@ -169,24 +176,24 @@ export function OperationsPage({ snapshot, config }: ClusterProps) {
     finally { setBusy(false); }
   };
   return <>
-    <Heading title="Operations & Activity" caption="Lifecycle operations and observed cluster changes" icon={<ListChecks size={25} />} />
+    <Heading title={t("Operations & Activity", "Операции и события")} caption={t("Lifecycle operations and observed cluster changes", "Операции жизненного цикла и изменения кластера")} icon={<ListChecks size={25} />} />
     {(history.error || error) && <Problem>{history.error || error}</Problem>}
     <div className="operations-layout">
-      <Panel title="Lifecycle journal" action={config?.write_enabled && <Link className="button" to="/nodes?add=1">Add Node</Link>}>
-        {!history.data?.length ? <Empty>{history.data ? 'No recorded operations.' : 'Loading journal…'}</Empty> :
-          <Table heads={['Operation', 'Group', 'State', 'Started']}>{history.data.map(item => <tr key={item.request.operation} className={selected?.request.operation === item.request.operation ? 'selected-row' : ''}>
-            <td><button className="link-button" onClick={() => setParams({ id: item.request.operation })}>{actionTitle[item.request.action]}</button><small>{item.request.node || item.request.peer}</small></td>
+      <Panel title={t("Lifecycle journal", "Журнал операций")} action={config?.write_enabled && <Link className="button" to="/nodes?add=1">{t("Add Node", "Добавить узел")}</Link>}>
+        {!history.data?.length ? <Empty>{history.data ? t("No recorded operations.", "Нет записанных операций.") : t("Loading journal…", "Загрузка журнала…")}</Empty> :
+          <Table heads={[t("Operation", "Операция"), t("Group", "Группа"), t("State", "Состояние"), t("Started", "Запуск")]}>{history.data.map(item => <tr key={item.request.operation} className={selected?.request.operation === item.request.operation ? 'selected-row' : ''}>
+            <td><button className="link-button" onClick={() => setParams({ id: item.request.operation })}>{actionTitle(item.request.action, t)}</button><small>{item.request.node || item.request.peer}</small></td>
             <td>{item.request.region} · P{item.request.partition}</td><td><Badge label={item.state} /></td><td>{clock(item.created)}</td>
           </tr>)}</Table>}
       </Panel>
       <div className="stack">
-        {selected && <Panel title="Operation details"><div className="panel-body">
-          <Details rows={[['Operation ID', <code>{selected.request.operation}</code>], ['Group', selected.request.group], ['State', <Badge label={selected.state} />], ['Updated', clock(selected.updated)], ['Commit index', selected.index],
-            ['Elapsed', `${((Date.parse(selected.updated) - Date.parse(selected.created)) / 1000).toFixed(1)} s`]]} />
+        {selected && <Panel title={t("Operation details", "Сведения об операции")}><div className="panel-body">
+          <Details rows={[[t("Operation ID", "ID операции"), <code>{selected.request.operation}</code>], [t("Group", "Группа"), selected.request.group], [t("State", "Состояние"), <Badge label={selected.state} />], [t("Updated", "Обновлено"), clock(selected.updated)], [t("Commit index", "Индекс коммита"), selected.index],
+            [t("Elapsed", "Длительность"), `${((Date.parse(selected.updated) - Date.parse(selected.created)) / 1000).toFixed(1)} ${t("s", "с")}`]]} />
           {selected.error && <Problem>{selected.error}</Problem>}
           {selected.steps && <ol className="steps">{selected.steps.map((step, index) => <li key={index}><time>{clock(step.at)}</time>{step.message}</li>)}</ol>}
           {config?.write_enabled && (selected.state === 'Waiting for confirmation' || selected.state === 'Failed') &&
-            <button disabled={busy} className="subtle" onClick={() => void retry(selected)}>Retry same operation</button>}
+            <button disabled={busy} className="subtle" onClick={() => void retry(selected)}>{t("Retry same operation", "Повторить ту же операцию")}</button>}
         </div></Panel>}
         <Activity events={snapshot?.events ?? []} />
       </div>

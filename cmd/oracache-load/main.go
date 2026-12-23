@@ -4,13 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/OraCache/oracache/internal/loadbenchmark"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/OraCache/oracache/internal/loadbenchmark"
 )
 
 func main() {
@@ -32,12 +33,18 @@ func run(ctx context.Context) error {
 	if listen == "" {
 		listen = ":8081"
 	}
-	svc, err := loadbenchmark.New(base)
+	svc, err := loadbenchmark.NewWithNetwork(base, os.Getenv("PROFILE_CONTROL_URL"), os.Getenv("TOXIPROXY_URL"))
 	if err != nil {
 		cancel()
 		return err
 	}
 	defer func() { cancel(); svc.Wait() }()
+	prepare, stopPrepare := context.WithTimeout(ctx, 15*time.Second)
+	err = svc.PrepareNetwork(prepare)
+	stopPrepare()
+	if err != nil {
+		return err
+	}
 	srv := &http.Server{Addr: listen, Handler: svc.Handler(ctx), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}
 	errs := make(chan error, 1)
 	go func() { errs <- srv.ListenAndServe() }()
