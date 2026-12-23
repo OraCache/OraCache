@@ -56,7 +56,7 @@ test('reads actual profiles and compares two reproducible workloads', async ({ p
   if (capture) await page.screenshot({ path: join(capture, 'profile-hit.png'), fullPage: true });
 
   await page.getByLabel('Requests / phase').fill('400');
-  await page.getByLabel('Concurrent clients').fill('8');
+  await page.getByLabel('Concurrent requests').fill('8');
   await page.getByLabel('Target requests/s').fill('200');
   for (const view of ['overview', 'basic'] as const) {
     await page.getByRole('combobox', { name: 'Workload', exact: true }).selectOption(view);

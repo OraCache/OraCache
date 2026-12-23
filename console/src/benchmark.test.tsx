@@ -118,3 +118,27 @@ it('displays the speedometer using only the actual rate for the active measured 
   expect(html).toContain('benchmark-needle');
   expect(html).toContain('Live phase average');
 });
+
+it('sets the unlimited gauge scale from observed throughput with no synthetic target',()=>{
+  const maximum={...settings,rate_mode:'unlimited' as const,rps:0};
+  const idle={state:'running' as const,phase:'warming_db',settings:maximum,completed:0,total:330,results:[]};
+  expect(gaugeReading(idle)).toMatchObject({unlimited:true,scaleKnown:false});
+  expect(gaugeReading(idle).target).toBeUndefined();
+  const live={mode:'direct' as const,completed:100,success:100,errors:0,elapsed_ms:50,rps:2000,p95_ms:4};
+  const run={...idle,phase:'direct',live};
+  expect(gaugeReading(run)).toMatchObject({measured:2000,max:2000,scaleKnown:true});
+  const html=renderToStaticMarkup(<BenchmarkMonitor run={run}/>);
+  expect(html).toContain('Unlimited RPS');
+  expect(html).not.toContain('rps-target');
+  expect(html).toContain('2,000.0');
+});
+
+it('reports all three gauge phases from observed data and marks missing phases pending',()=>{
+  const live={mode:'cold' as const,completed:20,success:20,errors:0,elapsed_ms:1000,rps:20,p95_ms:4};
+  const html=renderToStaticMarkup(<BenchmarkMonitor run={{state:'running',phase:'cold',settings,completed:120,total:330,results:[direct],live}}/>);
+  expect(html).toContain('data-state="measured"');
+  expect(html).toContain('data-state="active"');
+  expect(html).toContain('data-state="waiting"');
+  expect(html).toContain('20 / 100');
+  expect(html).toContain('100 / 100');
+});

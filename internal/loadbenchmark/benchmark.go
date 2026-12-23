@@ -20,10 +20,16 @@ import (
 )
 
 // Settings specifies a bounded, reproducible read workload.
+const (
+	rateFixed     = "fixed"
+	rateUnlimited = "unlimited"
+)
+
 type Settings struct {
 	Requests    int     `json:"requests"`
 	Concurrency int     `json:"concurrency"`
 	RPS         int     `json:"rps"`
+	RateMode    string  `json:"rate_mode"`
 	Seed        int64   `json:"seed"`
 	View        string  `json:"view"`
 	Network     Network `json:"network"`
@@ -36,8 +42,25 @@ func (s Settings) defaults() (Settings, error) {
 	if s.Concurrency == 0 {
 		s.Concurrency = 8
 	}
-	if s.RPS == 0 {
-		s.RPS = 200
+	// Preserve legacy clients: an omitted mode (even with rps=0) uses the
+	// same fixed-rate defaults as before. Unlimited is explicit.
+	if s.RateMode == "" {
+		s.RateMode = rateFixed
+	}
+	switch s.RateMode {
+	case rateFixed:
+		if s.RPS == 0 {
+			s.RPS = 200
+		}
+		if s.RPS < 20 || s.RPS > 500 {
+			return Settings{}, errors.New("fixed rps must be 20–500")
+		}
+	case rateUnlimited:
+		if s.RPS != 0 {
+			return Settings{}, errors.New("unlimited rate mode requires rps=0 or omitted")
+		}
+	default:
+		return Settings{}, errors.New("rate_mode must be fixed or unlimited")
 	}
 	if s.Seed == 0 {
 		s.Seed = 42
@@ -51,8 +74,8 @@ func (s Settings) defaults() (Settings, error) {
 	if s.View != "basic" && s.View != "overview" {
 		return Settings{}, errors.New("view must be basic or overview")
 	}
-	if s.Requests < 100 || s.Requests > 5000 || s.Concurrency < 1 || s.Concurrency > 32 || s.RPS < 20 || s.RPS > 500 {
-		return Settings{}, errors.New("requests must be 100–5000, concurrency 1–32, rps 20–500")
+	if s.Requests < 100 || s.Requests > 5000 || s.Concurrency < 1 || s.Concurrency > 32 {
+		return Settings{}, errors.New("requests must be 100–5000, concurrency 1–32")
 	}
 	return s, nil
 }
@@ -354,20 +377,29 @@ func (s *Service) stats(ctx context.Context) (stats, error) {
 	return v, nil
 }
 
-func (s *Service) play(ctx context.Context, settings Settings, ids []int, mode, namespace string, paced bool, reference map[int][sha256.Size]byte) ([]sample, time.Duration) {
+func (s *Service) play(ctx context.Context, settings Settings, ids []int, mode, namespace string, measured bool, reference map[int][sha256.Size]byte) ([]sample, time.Duration) {
 	// Dispatch in trace order, with bounded in-flight concurrency. When overloaded
 	// the global dispatch rate drops instead of accumulating an unbounded queue.
 	out := make([]sample, len(ids))
 	sem := make(chan struct{}, settings.Concurrency)
 	var wg sync.WaitGroup
-	interval := time.Second / time.Duration(settings.RPS)
-	began := time.Now()
+	// Measurement is independent of pacing. Unlimited immediately refills
+	// free concurrency slots and records the same HTTP samples as fixed.
+	paced := measured && settings.RateMode != rateUnlimited
+	var interval time.Duration
 	if paced {
+		interval = time.Second / time.Duration(settings.RPS)
+	}
+	began := time.Now()
+	if measured {
 		s.beginMeasurement(began, len(ids))
 	}
 	next := began
 loop:
 	for i, id := range ids {
+		if ctx.Err() != nil {
+			break
+		}
 		if paced {
 			if delay := time.Until(next); delay > 0 {
 				timer := time.NewTimer(delay)
@@ -384,7 +416,13 @@ loop:
 			break loop
 		case sem <- struct{}{}:
 		}
-		next = time.Now().Add(interval)
+		if ctx.Err() != nil {
+			<-sem
+			break
+		}
+		if paced {
+			next = time.Now().Add(interval)
+		}
 		wg.Go(func() {
 			defer func() { <-sem }()
 			out[i] = s.request(ctx, mode, namespace, settings.View, id)
@@ -393,12 +431,12 @@ loop:
 				hash, ok := reference[id]
 				valid = ok && hash == out[i].hash
 			}
-			s.progress(out[i], paced, valid)
+			s.progress(out[i], measured, valid)
 		})
 	}
 	wg.Wait()
 	ended := time.Now()
-	if paced {
+	if measured {
 		s.endMeasurement(ended)
 	}
 	return out, ended.Sub(began)

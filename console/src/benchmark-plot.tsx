@@ -39,13 +39,15 @@ export function axisLimit(n:number) {
 // The gauge follows only the active measured phase, never the warmup or
 // a previous phase while the next one is starting. An unavailable rate is not zero.
 export function gaugeReading(run?:Run, starting=false) {
-  const target=run?.settings.rps ?? 200;
+  const unlimited=run?.settings.rate_mode==='unlimited';
+  const target=unlimited?undefined:run?.settings.rps || 200;
   const live=run?.state==='running' && run.live?.mode===run.phase && run.live.completed>0 ? run.live : undefined;
   const final=run?.state==='done' || run?.state==='error' ? run.results?.at(-1) : undefined;
   const sample=starting ? undefined : live??final;
   const measured=sample && Number.isFinite(sample.rps) && sample.rps>=0 ? sample.rps : undefined;
-  const max=axisLimit(Math.max(target*1.25,measured??0));
-  return {target, max, measured, mode:sample?.mode, live:!starting && !!live, final:!starting && !!final};
+  const observed=(run?.results??[]).reduce((max,r)=>Number.isFinite(r.rps)?Math.max(max,r.rps):max,0);
+  const max=axisLimit(Math.max((target??0)*1.25,measured??0,unlimited?observed:0));
+  return {target, unlimited, max, scaleKnown:!unlimited||measured!==undefined||observed>0, measured, mode:sample?.mode, live:!starting && !!live, final:!starting && !!final};
 }
 
 function RpsGauge({run,starting}:{run?:Run;starting:boolean}) {
@@ -59,13 +61,31 @@ function RpsGauge({run,starting}:{run?:Run;starting:boolean}) {
     <svg viewBox="0 0 200 104" aria-hidden="true">
       <path d="M 28 82 A 72 72 0 0 1 172 82" className="rps-arc"/>
       {Array.from({length:11},(_,i)=><line key={i} x1={100} y1={10} x2={100} y2={i%5===0?19:15} transform={`rotate(${-90+i*18} 100 82)`} className={i%5===0?'rps-tick major':'rps-tick'}/>)}
-      <g transform={`rotate(${rotate(g.target)} 100 82)`}><path d="M 96 4 L 104 4 L 100 10 Z" className="rps-target"/></g>
+      {g.target!==undefined&&<g transform={`rotate(${rotate(g.target)} 100 82)`}><path d="M 96 4 L 104 4 L 100 10 Z" className="rps-target"/></g>}
       {g.measured!==undefined && <g className="benchmark-needle" style={{transform:`rotate(${rotate(g.measured)}deg)`}}><path d="M 95 82 L 100 22 L 105 82 Z" /><circle cx={100} cy={82} r={5}/></g>}
-      <text x="28" y="100" textAnchor="middle">0</text><text x="172" y="100" textAnchor="middle">{number(locale,g.max)}</text>
+      <text x="28" y="100" textAnchor="middle">0</text><text x="172" y="100" textAnchor="middle">{g.scaleKnown?number(locale,g.max):'—'}</text>
     </svg>
     <div className="rps-gauge-value"><strong>{g.measured===undefined?'—':number(locale,g.measured,1)}</strong><span>RPS</span></div>
-    <div className="rps-gauge-target"><i aria-hidden="true"/>{t('Target','Цель')} {number(locale,g.target)}</div>
+    <div className="rps-gauge-target">{g.unlimited?t('Unlimited RPS · auto scale','Без лимита RPS · автошкала'):<><i aria-hidden="true"/>{t('Target','Цель')} {number(locale,g.target??200)}</>}</div>
     <small>{status}{phase && ` · ${phase}`}</small>
+    <ol className="rps-gauge-phases" aria-label={t('Measurement phases','Этапы измерения')}>
+      {modes.map(mode=>{
+        const row=reading(run,mode);
+        const active=!starting&&run?.state==='running'&&run.phase===mode&&!row.final;
+        const final=!starting?row.final:undefined;
+        const live=active?row.live:undefined;
+        const broken=final&&(final.errors>0||final.db_selects!==final.pg_selects);
+        const state=broken?'error':final?'measured':active?'active':'waiting';
+        const label=broken?t('Errors','Ошибки'):final?t('Measured','Измерено'):active?t('Measuring','Измерение'):t('Pending','Ожидает');
+        const count=final?final.requests:live?.completed;
+        const total=final?.requests??run?.settings.requests;
+        return <li key={mode} data-state={state}>
+          <span className="rps-step-marker" aria-hidden="true">{broken?'!':final?'✓':active?'●':'○'}</span>
+          <strong>{phaseLabel(mode,t)}</strong>
+          <small title={label}>{count!==undefined&&total!==undefined?`${number(locale,count)} / ${number(locale,total)}`:label}<span className="rps-step-sr">{count!==undefined?` · ${label}`:''}</span></small>
+        </li>;
+      })}
+    </ol>
   </section>;
 }
 function signature(value: number, locale: string) { return value === 0 ? '0%' : `${value > 0 ? '+' : '−'}${number(locale, Math.abs(value), 1)}%`; }
@@ -118,7 +138,7 @@ export function PhasePlot({run,starting=false,network}:{run?:Run;starting?:boole
       <div className="instrument-delta"><span>{t('SQL per 100 requests','SQL на 100 запросов')}</span><strong data-direction={deltaSQL==null?'':deltaSQL<0?'lower':deltaSQL>0?'higher':''}>{deltaSQL==null?'—':signature(deltaSQL,locale)}</strong></div>
       <small>{!comparing ? t('Available from the second phase.','Появится со второго этапа.') : isLive ? t('Preliminary: current sample vs the completed baseline.','Предварительно: текущая выборка и полный прямой этап.') : t('Completed phases; lower is better for both metrics.','Завершённые этапы. Меньшая задержка и меньше SELECT означают улучшение.')}</small></div>
     </aside></div>
-    {run && run.state!=='idle' && <div className="instrument-config">{run.settings.view==='basic'?t('Basic profile','Базовый профиль'):t('Profile overview','Расширенный профиль')} · {number(locale,run.settings.requests)} {t('requests per phase','запросов за этап')} · RTT {Object.values({client:run.settings.network?.client_rtt_ms??0,cache:run.settings.network?.cache_rtt_ms??0,db:run.settings.network?.db_rtt_ms??0}).join(' / ')} {t('ms','мс')}</div>}
+    {run && run.state!=='idle' && <div className="instrument-config">{run.settings.view==='basic'?t('Basic profile','Базовый профиль'):t('Profile overview','Расширенный профиль')} · {number(locale,run.settings.requests)} {t('requests per phase','запросов за этап')} · {run.settings.rate_mode==='unlimited'?t('Unlimited RPS','Без ограничения RPS'):`${t('Target','Цель')} ${number(locale,run.settings.rps)} RPS`} · RTT {Object.values({client:run.settings.network?.client_rtt_ms??0,cache:run.settings.network?.cache_rtt_ms??0,db:run.settings.network?.db_rtt_ms??0}).join(' / ')} {t('ms','мс')}</div>}
     <footer className="instrument-readout"><b>{current?phaseLabel(current.mode,t):t('Phase','Этап')}</b><span>{t('Requests','Запросы')} <strong>{count==null?'—':number(locale,count)}</strong></span><span>HTTP p95 <strong>{single?.success?`${number(locale,single.p95_ms,2)} ${t('ms','мс')}`:'—'}</strong></span><span>RPS <strong>{single?number(locale,single.rps,1):'—'}</strong></span><span>{t('Errors','Ошибки')} <strong>{single?number(locale,single.errors):'—'}</strong></span>{!hasData && <small>{t('No latency measured yet','Задержка ещё не измеряется')}</small>}</footer>
   </section>;
 }

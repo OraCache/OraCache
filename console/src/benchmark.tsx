@@ -10,7 +10,8 @@ import './benchmark.css';
 type Mode = 'direct' | 'cold' | 'warm';
 type View = 'basic' | 'overview';
 export interface NetworkSettings { client_rtt_ms: number; cache_rtt_ms: number; db_rtt_ms: number }
-interface Settings { requests: number; concurrency: number; rps: number; seed: number; view: View; network?: NetworkSettings }
+export type RateMode='fixed'|'unlimited';
+interface Settings { rate_mode?:RateMode; requests: number; concurrency: number; rps: number; seed: number; view: View; network?: NetworkSettings }
 export const localNetwork: NetworkSettings = {client_rtt_ms:0,cache_rtt_ms:0,db_rtt_ms:0};
 export const networkPresets = {
   local: localNetwork,
@@ -39,10 +40,10 @@ export interface Run {
   state: 'idle' | 'running' | 'done' | 'error'; phase: string; completed: number; total: number;
   settings: Settings; results: Result[] | null; error?: string; live?: LiveMeasurement;
 }
-const defaultSettings: Settings = { requests: 1000, concurrency: 8, rps: 200, seed: 42, view: 'overview', network:localNetwork };
+const defaultSettings: Settings = { rate_mode:'fixed', requests: 1000, concurrency: 8, rps: 200, seed: 42, view: 'overview', network:localNetwork };
 const controls = [
   { key: 'requests', title: 'Requests / phase', ru: 'Запросов за этап', min: 100, max: 5000 },
-  { key: 'concurrency', title: 'Concurrent clients', ru: 'Параллельных клиентов', min: 1, max: 32 },
+  { key: 'concurrency', title: 'Concurrent requests', ru: 'Параллельные запросы', min: 1, max: 32 },
   { key: 'rps', title: 'Target requests/s', ru: 'Целевых запросов/с', min: 20, max: 500 },
   { key: 'seed', title: 'Trace seed', ru: 'Seed последовательности', min: 1, max: 2147483647 },
 ] as const;
@@ -184,7 +185,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
     requestEpoch.current++;
     setStarting(true); setStartError('');
     try {
-      const data = await send<Run>('/benchmark/runs', settings);
+      const data = await send<Run>('/benchmark/runs', {...settings,rps:settings.rate_mode==='unlimited'?0:settings.rps});
       requestEpoch.current++;
       setRun(data);
     } catch (e) { setStartError(message(e)); }
@@ -202,17 +203,22 @@ export function BenchmarkPage({ config }: { config?: Config }) {
     } catch (e) { setProfileError(message(e)); }
     finally { setReading(false); }
   }
-  const valid = controls.every(c => Number.isInteger(settings[c.key]) && settings[c.key] >= c.min && settings[c.key] <= c.max) && validNetwork(settings.network ?? localNetwork);
+  const unlimited = settings.rate_mode==='unlimited';
+  const valid = controls.every(c => (c.key==='rps' && unlimited) || Number.isInteger(settings[c.key]) && settings[c.key] >= c.min && settings[c.key] <= c.max) && validNetwork(settings.network ?? localNetwork);
   return <div className="stack benchmark-page">
     <Heading title={t("Cache Benchmark", "Тестирование кэша")} caption={t('PostgreSQL and OraCache on the same HTTP workload','PostgreSQL и OraCache под одинаковой HTTP-нагрузкой')} icon={<BarChart3 size={24} />} />
     {!enabled ? <Panel title={t("Profile demo environment", "Демонстрационный стенд профилей")}><Empty>{config ? t('Benchmark services are not configured. Launch the profile demo stack to enable this page.', 'Сервисы тестирования не настроены. Запустите демонстрационный стенд профилей.') : t('Waiting for console configuration…', 'Ожидание конфигурации консоли…')}</Empty></Panel> : <>
       <div className="bench-launch">
         <form className="benchmark-form" onSubmit={e => { e.preventDefault(); void start(); }}>
           <label className="benchmark-view-control">{t("Workload", "Сценарий нагрузки")}<select value={settings.view} disabled={active} onChange={e => setSettings(s => ({ ...s, view: e.target.value as View }))}><option value="overview">{t("Profile overview", "Расширенный профиль")}</option><option value="basic">{t("Basic profile", "Базовый профиль")}</option></select></label>
-          {controls.map(c => <label key={c.key}>{t(c.title, c.ru)}<input type="number" required min={c.min} max={c.max} step={1} value={Number.isNaN(settings[c.key]) ? '' : settings[c.key]} disabled={active}
-            onChange={e => setSettings(s => ({ ...s, [c.key]: e.target.valueAsNumber }))} /></label>)}
+          {controls.filter(c=>c.key!=='rps').map(c => <label key={c.key}>{t(c.title,c.ru)}<input type="number" name={c.key} required min={c.min} max={c.max} step={1} value={Number.isNaN(settings[c.key])?'':settings[c.key]} disabled={active}
+            onChange={e=>setSettings(s=>({...s,[c.key]:e.target.valueAsNumber}))} aria-describedby={c.key==='concurrency'?'bench-concurrency-help':undefined}/></label>)}
+          <label>{t('Rate mode','Режим нагрузки')}<select name="rate_mode" value={settings.rate_mode??'fixed'} disabled={active} onChange={e=>setSettings(s=>({...s,rate_mode:e.target.value as RateMode}))}><option value="fixed">{t('Fixed RPS','Фиксированный RPS')}</option><option value="unlimited">{t('Unlimited RPS','Без лимита RPS')}</option></select></label>
+          <label>{t('Target requests/s','Целевых запросов/с')}<input type="number" name="rps" required={!unlimited} min={20} max={500} step={1} value={unlimited||Number.isNaN(settings.rps)?'':settings.rps} placeholder={unlimited?t('No limit','Без лимита'):undefined} disabled={active||unlimited}
+            onChange={e=>setSettings(s=>({...s,rps:e.target.valueAsNumber}))}/></label>
           <button type="submit" className="primary" disabled={!valid || active || reading || !run || !!error}><Play size={16} />{active ? t('Running…', 'Выполняется…') : t('Compare modes', 'Сравнить режимы')}</button>
         </form>
+        <small id="bench-concurrency-help" className="bench-concurrency-help">{unlimited?t('Each free slot starts another request immediately, up to 32 simultaneous requests.','Каждый свободный слот сразу отправляет следующий запрос. Не более 32 запросов одновременно.'):t('Concurrent requests = maximum in flight; total dispatch is capped at the target RPS.','Параллельные запросы — максимум одновременно. Общая частота отправки — не выше заданного RPS.')}</small>
         {error && <Problem>{problemText(error, lang)}</Problem>}
         {startError && <Problem>{problemText(startError, lang)}</Problem>}
         {run?.error && <Problem>{problemText(run.error, lang)}</Problem>}
@@ -224,7 +230,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
         <p>{t('Added RTT is split across both directions by a network proxy. The values are configured, not measured ping.','Добавленная задержка RTT разделяется сетевым прокси между направлениями. Это заданные значения, а не измеренный ping.')}</p>
         <p>{t('The generator replays the same profile IDs, seed and HTTP endpoint: first PostgreSQL, then an empty cache namespace, then the same warmed keys.','Генератор повторяет те же ID, seed и HTTP-метод: сначала PostgreSQL, затем пустой кэш, затем те же прогретые ключи.')}</p>
         <p className="benchmark-note">{t("Basic profile: one indexed lookup. Profile overview: profile plus related indexed social connections and activity data. Both use real SQL without artificial delays.", "Базовый профиль: один индексный поиск. Расширенный: профиль, связи и активность по индексам. Оба используют реальные SQL-запросы без искусственной задержки.")}</p>
-        {!!run && run.state !== 'idle' && <><p>{viewName(run.settings.view,t)} · {run.settings.requests} {t('requests per phase','запросов за этап')} · {run.settings.concurrency} {t('concurrent','параллельно')} · {t('target','цель')} {run.settings.rps} RPS · seed {run.settings.seed}</p><AppliedNetwork run={run}/></>}
+        {!!run && run.state !== 'idle' && <><p>{viewName(run.settings.view,t)} · {run.settings.requests} {t('requests per phase','запросов за этап')} · {run.settings.concurrency} {t('concurrent requests','параллельных запросов')} · {run.settings.rate_mode==='unlimited'?t('Unlimited RPS','Без ограничения RPS'):`${t('target','цель')} ${run.settings.rps} RPS`} · seed {run.settings.seed}</p><AppliedNetwork run={run}/></>}
         <p>{t('Progress includes database preparation. The chart shows cumulative phase aggregates, not individual requests or a time series. Only successful full HTTP responses enter latency percentiles.','Общий прогресс включает подготовку БД. График сравнивает накопленные показатели этапов, а не отдельные запросы или временные ряды. В перцентили входят только полные успешные HTTP-ответы.')}</p>
       </div></details>
       <details className="bench-disclosure"><summary><span>{t('Inspect a profile','Просмотр профиля')}</span><small>{t('Manual HTTP request','Ручной HTTP-запрос')}</small></summary>

@@ -57,7 +57,7 @@
 
 /* Benchmark instrument: align all three phase readings to one shared, zero-based scale. */
 .bench-launch, .bench-instrument, .bench-disclosure { background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); min-width:0; }
-.bench-launch .benchmark-form { display:grid; grid-template-columns:minmax(155px,1.5fr) repeat(4,minmax(82px,1fr)) auto; gap:12px; }
+.bench-launch .benchmark-form { display:grid; grid-template-columns:minmax(145px,1.2fr) repeat(3,minmax(76px,.75fr)) minmax(155px,1.3fr) minmax(95px,.75fr) auto; gap:12px; }
 .bench-launch .benchmark-form label { max-width:none; }
 .bench-launch .benchmark-form input,.bench-launch .benchmark-form select { min-width:0; width:100%; }
 .bench-launch .benchmark-form button { margin:0; white-space:nowrap; }
@@ -177,3 +177,15 @@
   .rps-gauge-value strong { font-size:28px; }
 }
 @media(prefers-reduced-motion:reduce) { .benchmark-needle { transition:none; } }
+
+.bench-concurrency-help { display:block; padding:0 16px 10px; font-size:11px; color:var(--muted); }
+
+.rps-gauge-phases { width:100%; min-width:0; list-style:none; margin:4px 0 0; padding:7px 0 0; border-top:1px solid var(--line); display:grid; gap:4px; }
+.rps-gauge-phases li { min-width:0; display:grid; grid-template-columns:12px minmax(0,1fr) auto; align-items:center; gap:4px; text-align:left; font-size:11px; color:var(--muted); line-height:1.35; }
+.rps-gauge-phases li strong { font-size:11px; font-weight:550; }
+.rps-gauge-phases li small { text-align:right; font-size:10px; white-space:nowrap; font-variant-numeric:tabular-nums; }
+.rps-gauge-phases li[data-state=active] { color:var(--accent); }
+.rps-gauge-phases li[data-state=measured] .rps-step-marker { color:var(--green); }
+.rps-gauge-phases li[data-state=error] .rps-step-marker { color:var(--red); }
+.rps-step-sr { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+@media(max-width:1040px) { .rps-gauge-phases { max-width:min(360px,100%); } }

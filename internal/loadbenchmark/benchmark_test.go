@@ -38,14 +38,22 @@ func TestTraceReproducible(t *testing.T) {
 }
 
 func TestSettingsBounds(t *testing.T) {
-	for _, settings := range []Settings{{Requests: 99}, {Requests: 5001}, {Concurrency: 33}, {Concurrency: -1}, {RPS: 19}, {RPS: 501}, {View: "invalid"}} {
+	for _, settings := range []Settings{{Requests: 99}, {Requests: 5001}, {Concurrency: 33}, {Concurrency: -1}, {RPS: 19}, {RPS: 501}, {View: "invalid"}, {RateMode: "turbo"}, {RateMode: rateUnlimited, RPS: 200}, {RateMode: rateUnlimited, RPS: -1}, {RateMode: rateUnlimited, Concurrency: 33}} {
 		if _, err := settings.defaults(); err == nil {
 			t.Errorf("accepted %+v", settings)
 		}
 	}
 	defaults, err := (Settings{}).defaults()
-	if err != nil || defaults != (Settings{Requests: 1000, Concurrency: 8, RPS: 200, Seed: 42, View: "basic"}) {
+	if err != nil || defaults != (Settings{Requests: 1000, Concurrency: 8, RPS: 200, Seed: 42, View: "basic", RateMode: rateFixed}) {
 		t.Fatalf("defaults: %+v %v", defaults, err)
+	}
+	maximum, err := (Settings{RateMode: rateUnlimited, Requests: 5000, Concurrency: 32}).defaults()
+	if err != nil || maximum.RPS != 0 || maximum.RateMode != rateUnlimited {
+		t.Fatalf("unlimited defaults: %+v %v", maximum, err)
+	}
+	explicit, err := (Settings{RateMode: rateFixed, RPS: 20}).defaults()
+	if err != nil || explicit.RPS != 20 {
+		t.Fatalf("fixed settings: %+v %v", explicit, err)
 	}
 }
 
@@ -209,5 +217,139 @@ func TestLiveMeasurementsSnapshot(t *testing.T) {
 	svc.finish(context.Canceled)
 	if result := svc.current(); result.Live != nil || result.State != "error" {
 		t.Fatalf("error state %+v", result)
+	}
+}
+
+// A gated HTTP handler proves queued work is bounded and immediately
+// dispatched after a slot frees. No expected wall-clock RPS is hardcoded.
+func TestUnlimitedRefillsAndCancels(t *testing.T) {
+	entered := make(chan struct{}, 10)
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		select {
+		case <-release:
+			w.Header().Set("X-Profile-Source", "direct")
+			w.Header().Set("X-DB-Queries", "1")
+			_, _ = w.Write([]byte("{}"))
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	svc, err := New(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := (Settings{RateMode: rateUnlimited, Requests: 100, Concurrency: 3}).defaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	svc.phase("direct")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		svc.play(ctx, settings, []int{1, 2, 3, 4, 5, 6}, "direct", "test", true, nil)
+	}()
+	wait := func() {
+		t.Helper()
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal("slot was not dispatched")
+		}
+	}
+	for i := 0; i < 3; i++ {
+		wait()
+	}
+	select {
+	case <-entered:
+		t.Fatal("more than three requests in flight")
+	case <-time.After(30 * time.Millisecond):
+	}
+	select {
+	case release <- struct{}{}:
+	case <-ctx.Done():
+		t.Fatal("no active request")
+	}
+	wait() // replacement starts immediately rather than waiting on another slot.
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("canceled dispatch did not stop")
+	}
+	select {
+	case <-entered:
+		t.Fatal("a request was started after cancellation")
+	default:
+	}
+	snap := svc.current()
+	if snap.Live == nil || snap.Live.Success != 1 || snap.Live.Completed != 4 || snap.Live.RPS <= 0 {
+		t.Fatalf("unlimited samples not recorded: %+v", snap.Live)
+	}
+}
+
+func TestFixedPacingStillApplies(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Profile-Source", "direct")
+		w.Header().Set("X-DB-Queries", "1")
+		_, _ = w.Write([]byte("{}"))
+	}))
+	defer target.Close()
+	svc, err := New(target.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	svc.phase("direct")
+	settings, err := (Settings{RateMode: rateFixed, RPS: 20, Concurrency: 4}).defaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	samples, elapsed := svc.play(ctx, settings, []int{1, 2, 3, 4}, "direct", "fixed", true, nil)
+	if elapsed < 150*time.Millisecond {
+		t.Fatalf("dispatch did not respect global cadence: %v", elapsed)
+	}
+	for _, item := range samples {
+		if item.err != nil {
+			t.Fatal(item.err)
+		}
+	}
+	if snap := svc.current(); snap.Live == nil || snap.Live.Success != 4 {
+		t.Fatalf("fixed live snapshot: %+v", snap)
+	}
+}
+
+func TestUnlimitedFullComparison(t *testing.T) {
+	f := &fakeProfiles{cache: map[string]bool{}}
+	target := httptest.NewServer(f)
+	defer target.Close()
+	svc, err := New(target.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req := httptest.NewRequest(http.MethodPost, "/runs", strings.NewReader(`{"requests":100,"concurrency":4,"rate_mode":"unlimited"}`))
+	w := httptest.NewRecorder()
+	svc.Handler(ctx).ServeHTTP(w, req)
+	if w.Code != 202 {
+		t.Fatalf("start: %d %s", w.Code, w.Body)
+	}
+	svc.Wait()
+	result := svc.current()
+	if result.State != "done" || len(result.Results) != 3 || result.Settings.RateMode != rateUnlimited || result.Settings.RPS != 0 || result.Completed != result.Total {
+		t.Fatalf("unexpected run: %+v", result)
+	}
+	for _, r := range result.Results {
+		if r.Success != 100 || r.Errors != 0 || r.RPS <= 0 || r.DBSelects != r.PGSelects {
+			t.Fatalf("invalid result: %+v", r)
+		}
+	}
+	if result.Results[0].DBSelects != 100 || result.Results[1].Misses < 1 || result.Results[2].Hits != 100 || result.Results[2].DBSelects != 0 {
+		t.Fatalf("wrong comparison: %+v", result.Results)
 	}
 }
