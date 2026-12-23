@@ -14,8 +14,13 @@ test('configures a WAN experiment from Russian UI and displays real results', as
   await page.getByRole('button',{name:'Русский',exact:true}).click();
   await page.getByRole('link',{name:'Тест кэша',exact:true}).click();
   await expect(page.getByRole('heading',{name:'Тестирование кэша',level:1})).toBeVisible();
-  await page.getByText('Схема сети и RTT',{exact:true}).click();
   const network=page.locator('.benchmark-network');
+  await expect(network).toBeVisible();
+  await expect(page.locator('.rps-gauge')).toBeVisible();
+  const gaugeBox=await page.locator('.rps-gauge').boundingBox();
+  const networkBox=await network.boundingBox();
+  expect(gaugeBox!.x).toBeGreaterThan(networkBox!.x);
+  expect(gaugeBox!.y).toBe(networkBox!.y);
   const scenario=page.getByLabel('Сетевой сценарий');
   await expect(scenario).toHaveValue('local');
   await scenario.selectOption('custom');
@@ -36,6 +41,7 @@ test('configures a WAN experiment from Russian UI and displays real results', as
   await expect(scenario).toBeDisabled();
   await expect(network.getByLabel(/Профили ↔ БД/)).toBeDisabled();
   await expect(page.locator('.phase-band[data-state="live"] .band-fill')).toBeVisible({timeout:25_000});
+  await expect(page.locator('.rps-gauge[data-state="live"] .benchmark-needle')).toBeVisible();
   // Wait for observed workload traffic; not synthetic CSS decoration while idle.
   await expect(network.locator('.benchmark-link-rail.traffic').first()).toBeVisible({timeout:25_000});
   await expect(network.locator('.benchmark-packet-track').first()).toBeVisible();
@@ -43,10 +49,11 @@ test('configures a WAN experiment from Russian UI and displays real results', as
   await page.getByRole('button',{name:'Приостановить анимацию',exact:true}).click();
   await expect(network.locator('.benchmark-packet-track')).toHaveCount(0);
   await page.getByRole('button',{name:'Возобновить анимацию',exact:true}).click();
-  await page.getByText('Схема сети и RTT',{exact:true}).click();
   await page.locator('#bench-telemetry').scrollIntoViewIfNeeded();
   await expect(page.locator('.phase-band.cold[data-state="live"]')).toBeVisible();
   await expect(page.locator('.instrument-comparison')).toContainText('Предварительно');
+  await expect(page.locator('.rps-gauge[data-state="live"]')).toContainText('Холодный кэш');
+  await expect(page.locator('.rps-gauge[data-state="live"] .rps-gauge-value strong')).not.toHaveText('—');
   if(capture) await page.screenshot({path:join(capture,'oracache-during.png')});
   await expect(page.getByText('Сравнение завершено',{exact:true})).toBeVisible({timeout:45_000});
   const res = await page.request.get('/api/v1/benchmark/runs/current');
@@ -55,6 +62,7 @@ test('configures a WAN experiment from Russian UI and displays real results', as
   expect(run.state).toBe('done');
   expect(run.settings.network).toEqual({client_rtt_ms:4,cache_rtt_ms:4,db_rtt_ms:60});
   expect(run.results.map((r:{mode:string})=>r.mode)).toEqual(['direct','cold','warm']);
+  await expect(page.locator('.rps-gauge[data-state="final"] .rps-gauge-value strong')).toHaveText(run.results[2].rps.toLocaleString('ru-RU',{minimumFractionDigits:1,maximumFractionDigits:1}));
   expect(run.results[0].pg_selects).toBe(240);
   expect(run.results[2].pg_selects).toBe(0);
   for(const result of run.results){expect(result.success).toBe(240);expect(result.errors).toBe(0);expect(result.db_selects).toBe(result.pg_selects);}
@@ -92,6 +100,7 @@ test('configures a WAN experiment from Russian UI and displays real results', as
   await page.emulateMedia({reducedMotion:'reduce'});
   expect(await page.locator('body').evaluate(el=>el.scrollWidth)).toBeLessThanOrEqual(390);
   expect(await page.locator('.band-fill').first().evaluate(el=>getComputedStyle(el).transitionDuration)).toBe('0s');
+  expect(await page.locator('.benchmark-needle').first().evaluate(el=>getComputedStyle(el).transitionDuration)).toBe('0s');
   if(capture) await page.screenshot({path:join(capture,'oracache-mobile.png')});
   await page.getByRole('button',{name:'Переключить на английский'}).click();
   await expect(page.getByRole('heading',{name:'Cache Benchmark',level:1})).toBeVisible();

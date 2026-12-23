@@ -1,4 +1,4 @@
-import { plottedValue, axisLimit } from './benchmark-plot';
+import { plottedValue, axisLimit, gaugeReading } from './benchmark-plot';
 import { I18nProvider } from './i18n';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
@@ -101,4 +101,20 @@ it('keeps phase means and percentiles on a shared zero-based axis',()=>{
   expect(axisLimit(2.44)).toBe(2.5);
   expect(axisLimit(69)).toBe(100);
   expect(axisLimit(0)).toBe(1);
+});
+
+it('displays the speedometer using only the actual rate for the active measured phase',()=>{
+  const base={state:'running' as const,phase:'warming_db',settings,completed:3,total:330,results:[direct]};
+  expect(gaugeReading(base).measured).toBeUndefined();
+  expect(gaugeReading({...base,phase:'cold'}).measured).toBeUndefined();
+  const live={mode:'cold' as const,completed:30,success:30,errors:0,elapsed_ms:100,rps:301,p95_ms:4};
+  const run={...base,phase:'cold',live};
+  expect(gaugeReading(run)).toMatchObject({measured:301,target:200,max:500,mode:'cold',live:true});
+  expect(gaugeReading({...run,live:{...live,completed:0}}).measured).toBeUndefined();
+  expect(gaugeReading(run,true).measured).toBeUndefined();
+  expect(gaugeReading({...run,state:'done',results:[direct,warm]})).toMatchObject({measured:warm.rps,mode:'warm',live:false,final:true});
+  const html=renderToStaticMarkup(<BenchmarkMonitor run={run}/>);
+  expect(html).toContain('301.0');
+  expect(html).toContain('benchmark-needle');
+  expect(html).toContain('Live phase average');
 });

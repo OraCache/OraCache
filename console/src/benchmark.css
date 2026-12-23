@@ -10,7 +10,7 @@
 .benchmark-profile-result pre { background:var(--canvas); padding:12px; border:1px solid var(--line); border-radius:6px; overflow:auto; max-height:220px; white-space:pre-wrap; overflow-wrap:anywhere; margin:0; }
 .benchmark-page .problem { margin: 0 0 8px; }
 /* Editable network diagram. Moving dots indicate observed paths, not packet timing. */
-.benchmark-network { width:100%; min-width:0; flex:1 0 100%; padding:16px; background:var(--canvas); border:1px solid var(--line); border-radius:var(--radius); display:grid; gap:16px; }
+.benchmark-network { container-type:inline-size; width:100%; min-width:0; flex:1 0 100%; padding:16px; background:var(--canvas); border:1px solid var(--line); border-radius:var(--radius); display:grid; gap:16px; }
 .benchmark-network-head { display:flex; flex-wrap:wrap; align-items:end; gap:12px; }
 .benchmark-network-head > div { flex:1 1 270px; }
 .benchmark-network-head h3 { font-size:15px; margin-bottom:4px; }
@@ -42,8 +42,8 @@
 .benchmark-applied { border:1px solid var(--line); border-radius:8px; padding:10px 12px; display:flex; gap:9px; align-items:center; flex-wrap:wrap; font-size:12px; color:var(--muted); }
 .benchmark-applied strong { color:var(--text); }
 .benchmark-applied span { background:var(--raised); border:1px solid var(--line-soft); border-radius:6px; padding:3px 7px; }
-@media (max-width: 930px) { .benchmark-net-grid { grid-template-columns:minmax(100px,1fr) minmax(100px,1fr) minmax(100px,1fr); grid-template-rows:repeat(3,auto); }.net-client { grid-column:1;grid-row:1; }.benchmark-net-link.client_rtt_ms { grid-column:2;grid-row:1; }.net-profiles { grid-column:3;grid-row:1; }.benchmark-net-link.cache_rtt_ms { grid-column:2;grid-row:2; }.net-cache { grid-column:3;grid-row:2; }.benchmark-net-link.db_rtt_ms { grid-column:2;grid-row:3; }.net-db { grid-column:3;grid-row:3; } }
-@media (max-width: 560px) { .benchmark-net-grid { grid-template-columns:1fr 1fr; }.net-profiles { grid-column:1/-1;grid-row:2; }.net-cache { grid-column:2;grid-row:3; }.benchmark-net-link.cache_rtt_ms { grid-column:1;grid-row:3; }.net-db { grid-column:2;grid-row:4; }.benchmark-net-link.db_rtt_ms { grid-column:1;grid-row:4; } .benchmark-network { padding:10px; } }
+@container (max-width: 590px) { .benchmark-net-grid { grid-template-columns:minmax(100px,1fr) minmax(100px,1fr) minmax(100px,1fr); grid-template-rows:repeat(3,auto); }.net-client { grid-column:1;grid-row:1; }.benchmark-net-link.client_rtt_ms { grid-column:2;grid-row:1; }.net-profiles { grid-column:3;grid-row:1; }.benchmark-net-link.cache_rtt_ms { grid-column:2;grid-row:2; }.net-cache { grid-column:3;grid-row:2; }.benchmark-net-link.db_rtt_ms { grid-column:2;grid-row:3; }.net-db { grid-column:3;grid-row:3; } }
+@container (max-width: 340px) { .benchmark-net-grid { grid-template-columns:1fr 1fr; }.net-profiles { grid-column:1/-1;grid-row:2; }.net-cache { grid-column:2;grid-row:3; }.benchmark-net-link.cache_rtt_ms { grid-column:1;grid-row:3; }.net-db { grid-column:2;grid-row:4; }.benchmark-net-link.db_rtt_ms { grid-column:1;grid-row:4; } }
 @media (prefers-reduced-motion: reduce) { .benchmark-packet { animation:none; left:50%; opacity:1; } }
 
 
@@ -132,3 +132,48 @@
 @media(max-width:780px) { .instrument-grid { grid-template-columns:1fr; }.instrument-comparison { display:grid; grid-template-columns:1fr 1fr; gap:8px 18px; border-left:0; border-top:1px solid var(--line-soft); padding:14px 18px; }.instrument-comparison h3,.instrument-comparison small {grid-column:1/-1;}.instrument-options { margin-bottom:12px; } }
 @media(max-width:540px) { .bench-launch .benchmark-form { grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }.instrument-header,.instrument-plot { padding:12px; }.instrument-header > div:first-child { align-items:start; gap:3px; flex-direction:column; }.instrument-chart { --labels:95px;--values:43px; }.phase-band,.plot-head,.plot-axis {column-gap:5px;}.band-number{display:none;}.band-label strong{font-size:12px;}.instrument-readout{gap:4px 12px;padding:8px 12px;}.instrument-readout b{flex-basis:100%;}.instrument-options button {padding:3px 6px;}.bench-disclosure>summary {padding:10px;}.bench-disclosure summary small {text-align:right;} }
 @media (prefers-reduced-motion:reduce) { .band-fill { transition:none; } }
+
+/* One telemetry panel: editable network and actual RPS instrument above,
+   comparisons below. Preserve an explicit scale and don't animate the numbers. */
+.instrument-live-row { display:grid; grid-template-columns:minmax(0,1fr) clamp(190px,21vw,275px); border-bottom:1px solid var(--line); }
+.instrument-live-row.gauge-only { grid-template-columns:1fr; }
+.instrument-live-row .benchmark-network { border:0; border-radius:0; background:var(--panel); padding:14px 20px; gap:9px; }
+.instrument-live-row .benchmark-network-head { align-items:center; gap:8px; }
+.instrument-live-row .benchmark-network-head > div:first-child { flex:1 1 175px; min-width:0; }
+.instrument-live-row .benchmark-network-head h3 { margin:0; font-size:14px; }
+.instrument-live-row .benchmark-network-head p { font-size:11px; }
+.instrument-live-row .benchmark-network-head label { flex:0 1 230px; min-width:min(100%,180px); display:grid; gap:3px; font-size:11px; color:var(--muted); }
+.instrument-live-row .benchmark-net-motion { margin:0; }
+.instrument-live-row .benchmark-network-head button { font-size:11px; min-height:30px; }
+.instrument-live-row .benchmark-net-node { padding:8px 5px; gap:3px; }
+.instrument-live-row .benchmark-net-node svg { width:18px; height:18px; }
+.instrument-live-row .benchmark-network-foot { font-size:11px; }
+.instrument-live-row .benchmark-net-grid { row-gap:7px; column-gap:7px; }
+.rps-gauge { text-align:center; min-width:0; display:grid; justify-items:center; align-content:center; gap:4px; padding:16px 12px; border-left:1px solid var(--line); background:var(--canvas); }
+.rps-gauge svg { width:min(190px,100%); display:block; overflow:visible; font-variant-numeric:tabular-nums; }
+.rps-gauge svg text { fill:var(--muted); font-size:12px; }
+.rps-arc { fill:none; stroke:var(--line); stroke-width:5; stroke-linecap:round; }
+.rps-tick { stroke:var(--faint); stroke-width:1; }
+.rps-tick.major { stroke:var(--muted); stroke-width:1.5; }
+.rps-target { fill:var(--muted); }
+.benchmark-needle { transform-origin:100px 82px; fill:var(--accent); transition:transform 240ms cubic-bezier(.23,1,.32,1); }
+.rps-gauge-value { display:flex; align-items:baseline; gap:5px; font-variant-numeric:tabular-nums; }
+.rps-gauge-value strong { font-size:32px; font-weight:650; letter-spacing:-.03em; line-height:1.1; }
+.rps-gauge-value span,.rps-gauge-target { font-size:12px; color:var(--muted); }
+.rps-gauge-target { display:flex; align-items:center; gap:4px; }
+.rps-gauge-target i { width:0; height:0; border-top:5px solid var(--muted); border-inline:3px solid transparent; }
+.rps-gauge small { font-size:11px; color:var(--muted); line-height:1.35; }
+.instrument-deltas { display:grid; gap:12px; }
+.instrument-deltas h3 { font-size:14px; }
+@media(max-width:1040px) { .instrument-live-row { grid-template-columns:1fr; }.rps-gauge { border-left:0; border-top:1px solid var(--line); } }
+@media(max-width:780px) {
+  .instrument-comparison { display:block; }
+  .instrument-deltas { grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px 18px; }
+  .instrument-deltas h3,.instrument-deltas > small { grid-column:1/-1; }
+}
+@media(max-width:540px) {
+  .instrument-live-row .benchmark-network { padding:12px; }
+  .instrument-live-row .benchmark-network-head label { flex:1 1 220px; }
+  .rps-gauge-value strong { font-size:28px; }
+}
+@media(prefers-reduced-motion:reduce) { .benchmark-needle { transition:none; } }

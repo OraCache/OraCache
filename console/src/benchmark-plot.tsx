@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import type { LiveMeasurement, Result, Run } from './benchmark';
 import { useI18n, type Translate } from './i18n';
 
@@ -36,9 +36,41 @@ export function axisLimit(n:number) {
   const unit = 10 ** Math.floor(Math.log10(n));
   return ([1,2,2.5,5,10].find(v=>v*unit >= n) ?? 10) * unit;
 }
+// The gauge follows only the active measured phase, never the warmup or
+// a previous phase while the next one is starting. An unavailable rate is not zero.
+export function gaugeReading(run?:Run, starting=false) {
+  const target=run?.settings.rps ?? 200;
+  const live=run?.state==='running' && run.live?.mode===run.phase && run.live.completed>0 ? run.live : undefined;
+  const final=run?.state==='done' || run?.state==='error' ? run.results?.at(-1) : undefined;
+  const sample=starting ? undefined : live??final;
+  const measured=sample && Number.isFinite(sample.rps) && sample.rps>=0 ? sample.rps : undefined;
+  const max=axisLimit(Math.max(target*1.25,measured??0));
+  return {target, max, measured, mode:sample?.mode, live:!starting && !!live, final:!starting && !!final};
+}
+
+function RpsGauge({run,starting}:{run?:Run;starting:boolean}) {
+  const {t,locale}=useI18n();
+  const g=gaugeReading(run,starting);
+  const rotate=(value:number)=>-90+180*value/g.max;
+  const phase=g.mode ? phaseLabel(g.mode,t) : undefined;
+  const status=phase && g.live ? t('Live phase average','Среднее текущего этапа')
+    : phase && g.final ? t('Last completed phase','Последний завершённый этап') : t('Awaiting measured data','Ожидание замера');
+  return <section className="rps-gauge" aria-label={t('Measured throughput','Измеренная пропускная способность')} data-state={g.live?'live':g.final?'final':'waiting'}>
+    <svg viewBox="0 0 200 104" aria-hidden="true">
+      <path d="M 28 82 A 72 72 0 0 1 172 82" className="rps-arc"/>
+      {Array.from({length:11},(_,i)=><line key={i} x1={100} y1={10} x2={100} y2={i%5===0?19:15} transform={`rotate(${-90+i*18} 100 82)`} className={i%5===0?'rps-tick major':'rps-tick'}/>)}
+      <g transform={`rotate(${rotate(g.target)} 100 82)`}><path d="M 96 4 L 104 4 L 100 10 Z" className="rps-target"/></g>
+      {g.measured!==undefined && <g className="benchmark-needle" style={{transform:`rotate(${rotate(g.measured)}deg)`}}><path d="M 95 82 L 100 22 L 105 82 Z" /><circle cx={100} cy={82} r={5}/></g>}
+      <text x="28" y="100" textAnchor="middle">0</text><text x="172" y="100" textAnchor="middle">{number(locale,g.max)}</text>
+    </svg>
+    <div className="rps-gauge-value"><strong>{g.measured===undefined?'—':number(locale,g.measured,1)}</strong><span>RPS</span></div>
+    <div className="rps-gauge-target"><i aria-hidden="true"/>{t('Target','Цель')} {number(locale,g.target)}</div>
+    <small>{status}{phase && ` · ${phase}`}</small>
+  </section>;
+}
 function signature(value: number, locale: string) { return value === 0 ? '0%' : `${value > 0 ? '+' : '−'}${number(locale, Math.abs(value), 1)}%`; }
 
-export function PhasePlot({run,starting=false}:{run?:Run;starting?:boolean}) {
+export function PhasePlot({run,starting=false,network}:{run?:Run;starting?:boolean;network?:ReactNode}) {
   const {t,locale} = useI18n();
   const [metric, setMetric] = useState<Metric>('latency');
   const rows = modes.map(mode=>reading(run, mode));
@@ -63,6 +95,7 @@ export function PhasePlot({run,starting=false}:{run?:Run;starting?:boolean}) {
   return <section className="bench-instrument" aria-labelledby="bench-telemetry">
     <header className="instrument-header"><div><h2 id="bench-telemetry">{t('Run telemetry','Телеметрия прогона')}</h2><span className="instrument-status" role="status"><i aria-hidden="true" data-live={run?.state==='running'}/>{status}</span></div>
       <div className="instrument-progress"><strong>{phaseProgress == null ? '—' : `${number(locale,phaseProgress)}%`}</strong><progress aria-label={t('Overall benchmark progress','Общий прогресс тестирования')} value={phaseProgress??0} max="100"/></div></header>
+    <div className={network?"instrument-live-row":"instrument-live-row gauge-only"}>{network}<RpsGauge run={run} starting={starting}/></div>
     <div className="instrument-grid"><div className="instrument-plot">
       <div className="instrument-options" role="group" aria-label={t('Chart metric','Показатель графика')}>{metrics.map(m=><button type="button" aria-pressed={metric===m} key={m} onClick={()=>setMetric(m)}>{metricLabel(m,t)}</button>)}</div>
       <div className="instrument-chart" aria-label={metricLabel(metric,t)}>
@@ -79,10 +112,11 @@ export function PhasePlot({run,starting=false}:{run?:Run;starting?:boolean}) {
       </div>
       <p className="plot-caption">{metric==='latency' ? t('Bar: p95. End marks: p50 and p99 once a phase finishes.', 'Полоса: p95. Засечки: p50 и p99 завершённого этапа.') : metric==='sql' ? t('Live: response counters. Final: application and PostgreSQL counts must agree.', 'В процессе: счётчики ответов. Итог: сверка приложения с PostgreSQL.') : metric==='qps' ? t('PostgreSQL counters from pg_stat_statements, available after each phase.', 'Счётчики pg_stat_statements доступны после каждого завершённого этапа.') : metric==='hits' ? t('HIT / (HIT + MISS). Direct reads bypass the cache.', 'HIT / (HIT + MISS). При прямом чтении кэш не участвует.') : metric==='rps' ? t('Completed HTTP requests per second, including errors.', 'Завершённые HTTP-запросы в секунду, включая ошибки.') : t('Failed HTTP requests or responses that differ from the baseline.', 'Ошибки HTTP или несовпадения с эталонным ответом.')}</p>
     </div><aside className="instrument-comparison">
+      <div className="instrument-deltas">
       <h3>{comparing ? `${phaseLabel(comparing.mode,t)} ${t('vs direct','/ напрямую')}` : t('Compared with direct reads','Сравнение с прямым чтением')}</h3>
       <div className="instrument-delta"><span>HTTP p95</span><strong data-direction={deltaP95==null?'':deltaP95<0?'lower':deltaP95>0?'higher':''}>{deltaP95==null?'—':signature(deltaP95,locale)}</strong></div>
       <div className="instrument-delta"><span>{t('SQL per 100 requests','SQL на 100 запросов')}</span><strong data-direction={deltaSQL==null?'':deltaSQL<0?'lower':deltaSQL>0?'higher':''}>{deltaSQL==null?'—':signature(deltaSQL,locale)}</strong></div>
-      <small>{!comparing ? t('Available from the second phase.','Появится со второго этапа.') : isLive ? t('Preliminary: current sample vs the completed baseline.','Предварительно: текущая выборка и полный прямой этап.') : t('Completed phases; lower is better for both metrics.','Завершённые этапы. Меньшая задержка и меньше SELECT означают улучшение.')}</small>
+      <small>{!comparing ? t('Available from the second phase.','Появится со второго этапа.') : isLive ? t('Preliminary: current sample vs the completed baseline.','Предварительно: текущая выборка и полный прямой этап.') : t('Completed phases; lower is better for both metrics.','Завершённые этапы. Меньшая задержка и меньше SELECT означают улучшение.')}</small></div>
     </aside></div>
     {run && run.state!=='idle' && <div className="instrument-config">{run.settings.view==='basic'?t('Basic profile','Базовый профиль'):t('Profile overview','Расширенный профиль')} · {number(locale,run.settings.requests)} {t('requests per phase','запросов за этап')} · RTT {Object.values({client:run.settings.network?.client_rtt_ms??0,cache:run.settings.network?.cache_rtt_ms??0,db:run.settings.network?.db_rtt_ms??0}).join(' / ')} {t('ms','мс')}</div>}
     <footer className="instrument-readout"><b>{current?phaseLabel(current.mode,t):t('Phase','Этап')}</b><span>{t('Requests','Запросы')} <strong>{count==null?'—':number(locale,count)}</strong></span><span>HTTP p95 <strong>{single?.success?`${number(locale,single.p95_ms,2)} ${t('ms','мс')}`:'—'}</strong></span><span>RPS <strong>{single?number(locale,single.rps,1):'—'}</strong></span><span>{t('Errors','Ошибки')} <strong>{single?number(locale,single.errors):'—'}</strong></span>{!hasData && <small>{t('No latency measured yet','Задержка ещё не измеряется')}</small>}</footer>

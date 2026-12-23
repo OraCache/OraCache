@@ -104,10 +104,10 @@ export function NetworkDiagram({network, change, disabled = false, run}: {networ
   const {t, locale} = useI18n();
   const fmt = format(locale);
   const [custom, setCustom] = useState(false);
-  const preset = custom ? "custom" : selectedPreset(network);
   const [motion, setMotion] = useState(true);
   const live = run?.state === 'running' ? run.live : undefined;
   const applied = run?.state === 'running' ? run.settings.network ?? localNetwork : network;
+  const preset = disabled && run?.state === 'running' ? selectedPreset(applied) : custom ? 'custom' : selectedPreset(network);
   const activeTraffic = (kind:keyof NetworkSettings) => kind==='client_rtt_ms' ? (live?.completed ?? 0) : kind==='cache_rtt_ms' ? (live?.mode === 'direct' ? 0 : (live?.hits ?? 0)+(live?.misses ?? 0)) : (live?.db_selects ?? 0);
   const link = (kind:keyof NetworkSettings, label:string, countLabel:string) => {
     const count=activeTraffic(kind);
@@ -119,15 +119,15 @@ export function NetworkDiagram({network, change, disabled = false, run}: {networ
     </div>;
   };
   return <section className="benchmark-network">
-    <div className="benchmark-network-head"><div><h3>{t('Link settings','Параметры связей')}</h3><p>{t('Added round-trip delay, split across both directions by a network proxy. These are configured examples, not measured ping.','Добавленная задержка в обе стороны, разделённая между двумя направлениями сетевым прокси. Это заданные значения, а не измеренный ping.')}</p></div>
+    <div className="benchmark-network-head"><div><h3>{t('Network topology & RTT','Схема сети и RTT')}</h3><p>{t('Added round-trip delays, not measured ping.','Добавленные задержки, не измеренный ping.')}</p></div>
       <label>{t('Network scenario','Сетевой сценарий')}<select value={preset} disabled={disabled} onChange={e=>{const key=e.target.value as NetworkPreset|'custom';if(key==='custom'){setCustom(true);}else{setCustom(false);change({...networkPresets[key]});}}}>
         <option value="local">{t('Local · 0 / 0 / 0','Локальный · 0 / 0 / 0')}</option>
         <option value="regional">{t('Regional example · 20 / 4 / 40','Пример региона · 20 / 4 / 40')}</option>
         <option value="remote_db">{t('Remote database · 4 / 4 / 60','Удалённая БД · 4 / 4 / 60')}</option>
         <option value="cross_region">{t('Cross-region example · 40 / 80 / 120','Межрегиональный пример · 40 / 80 / 120')}</option>
         <option value="custom">{t('Custom','Вручную')}</option>
-      </select></label><button type="button" disabled={disabled||preset==='local'} onClick={()=>{setCustom(false);change({...localNetwork});}}>{t('Reset to zero','Сбросить задержки')}</button></div>
-    <div className="benchmark-net-motion"><button type="button" className="bare" aria-pressed={!motion} onClick={()=>setMotion(value=>!value)}>{motion ? t("Pause flow animation", "Приостановить анимацию") : t("Resume flow animation", "Возобновить анимацию")}</button></div><div className="benchmark-net-grid">
+      </select></label><button type="button" disabled={disabled||preset==='local'} onClick={()=>{setCustom(false);change({...localNetwork});}}>{t('Reset to zero','Сбросить задержки')}</button>
+    <div className="benchmark-net-motion"><button type="button" className="bare" aria-pressed={!motion} onClick={()=>setMotion(value=>!value)}>{motion ? t("Pause flow animation", "Приостановить анимацию") : t("Resume flow animation", "Возобновить анимацию")}</button></div></div><div className="benchmark-net-grid">
       <div className="benchmark-net-node net-client"><Monitor size={21}/><strong>{t('Client / load generator','Клиент / генератор')}</strong><small>HTTP</small></div>
       {link('client_rtt_ms',t('Client ↔ profiles','Клиент ↔ профили'),t('completed requests','выполненных запросов'))}
       <div className="benchmark-net-node net-profiles"><Server size={21}/><strong>{t('Profile service','Сервис профилей')}</strong><small>{t('Go · HTTP API','Go · HTTP API')}</small></div>
@@ -202,7 +202,6 @@ export function BenchmarkPage({ config }: { config?: Config }) {
     } catch (e) { setProfileError(message(e)); }
     finally { setReading(false); }
   }
-  const displayedNetwork = run?.state==='running' ? run.settings.network ?? localNetwork : settings.network ?? localNetwork;
   const valid = controls.every(c => Number.isInteger(settings[c.key]) && settings[c.key] >= c.min && settings[c.key] <= c.max) && validNetwork(settings.network ?? localNetwork);
   return <div className="stack benchmark-page">
     <Heading title={t("Cache Benchmark", "Тестирование кэша")} caption={t('PostgreSQL and OraCache on the same HTTP workload','PostgreSQL и OraCache под одинаковой HTTP-нагрузкой')} icon={<BarChart3 size={24} />} />
@@ -218,11 +217,11 @@ export function BenchmarkPage({ config }: { config?: Config }) {
         {startError && <Problem>{problemText(startError, lang)}</Problem>}
         {run?.error && <Problem>{problemText(run.error, lang)}</Problem>}
       </div>
-      <BenchmarkMonitor run={run} starting={starting}/>
-      <div className="bench-network-fold"><details className="bench-disclosure"><summary><span>{t('Network topology & RTT','Схема сети и RTT')}</span><small>{[displayedNetwork.client_rtt_ms,displayedNetwork.cache_rtt_ms,displayedNetwork.db_rtt_ms].join(' / ')} {t('ms','мс')}</small></summary><NetworkDiagram network={settings.network ?? localNetwork} run={run} change={network=>setSettings(s=>({...s,network}))} disabled={active}/></details></div>
+      <BenchmarkMonitor run={run} starting={starting} network={<NetworkDiagram network={settings.network??localNetwork} run={run} change={network=>setSettings(s=>({...s,network}))} disabled={active}/>}/>
       <BenchmarkResults results={run?.results??[]} run={run}/>
       <details className="bench-disclosure"><summary><span>{t('Run methodology','Методика прогона')}</span></summary>
       <div className="bench-method">
+        <p>{t('Added RTT is split across both directions by a network proxy. The values are configured, not measured ping.','Добавленная задержка RTT разделяется сетевым прокси между направлениями. Это заданные значения, а не измеренный ping.')}</p>
         <p>{t('The generator replays the same profile IDs, seed and HTTP endpoint: first PostgreSQL, then an empty cache namespace, then the same warmed keys.','Генератор повторяет те же ID, seed и HTTP-метод: сначала PostgreSQL, затем пустой кэш, затем те же прогретые ключи.')}</p>
         <p className="benchmark-note">{t("Basic profile: one indexed lookup. Profile overview: profile plus related indexed social connections and activity data. Both use real SQL without artificial delays.", "Базовый профиль: один индексный поиск. Расширенный: профиль, связи и активность по индексам. Оба используют реальные SQL-запросы без искусственной задержки.")}</p>
         {!!run && run.state !== 'idle' && <><p>{viewName(run.settings.view,t)} · {run.settings.requests} {t('requests per phase','запросов за этап')} · {run.settings.concurrency} {t('concurrent','параллельно')} · {t('target','цель')} {run.settings.rps} RPS · seed {run.settings.seed}</p><AppliedNetwork run={run}/></>}
