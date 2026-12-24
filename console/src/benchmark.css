@@ -895,3 +895,25 @@
 .topology-observation[open]>summary>strong>svg {transform:rotate(90deg);}
 .topology-observation h4 {font-size:12px;margin:12px 0 4px;font-weight:650;}
 @media(prefers-reduced-motion:reduce){.topology-observation>summary>strong>svg {transition:none;}}
+
+/* Archive hierarchy: identify records and compare first, expand precision and
+   individual evidence deliberately. All original fields remain in the DOM. */
+.archive-facts-strip {display:grid;grid-template-columns:repeat(3,minmax(0,.8fr)) minmax(0,1.65fr);gap:10px;padding:10px 12px;min-width:0;}
+.archive-facts-strip>span {display:grid;gap:3px;min-width:0;align-content:start;}
+.archive-facts-strip small {font-size:10px;line-height:1.35;color:var(--muted);}
+.archive-facts-strip b {font-weight:650;font-size:12px;line-height:1.45;overflow-wrap:anywhere;font-variant-numeric:tabular-nums;}
+.archive-full-config,.archive-comparison-exact {border-top:1px solid var(--line);min-width:0;}
+.archive-full-config>summary,.archive-comparison-exact>summary {display:flex;align-items:center;gap:6px;min-height:36px;padding:8px 12px;font-size:12px;font-weight:650;cursor:pointer;line-height:1.4;}
+.archive-full-config>summary>svg,.archive-comparison-exact>summary>svg {flex:none;color:var(--muted);transition:transform 150ms ease-out;}
+.archive-full-config[open]>summary>svg,.archive-comparison-exact[open]>summary>svg {transform:rotate(90deg);}
+.archive-full-config>.topology-observation {margin:8px 10px;}
+.archive-full-config .archive-topology {margin:7px 10px;}
+.archive-comparison .record-set-downloads {padding:0 12px 10px;margin:0;}
+.archive-comparison-exact[open] .table-wrap {border-top:1px solid var(--line);}
+.history-item-network {line-height:1.45;overflow-wrap:anywhere;}
+@media(min-width:721px){.history-list {position:sticky;top:89px;max-height:calc(100dvh - 136px);overflow:auto;overscroll-behavior:contain;}}
+@media(max-width:600px){.archive-facts-strip {grid-template-columns:repeat(2,minmax(0,1fr));gap:7px 10px;padding:9px 10px;}.archive-full-config>.topology-observation {margin:6px 8px;}.archive-comparison-exact>summary {padding:8px;}}
+@media(prefers-reduced-motion:reduce){.archive-full-config>summary>svg,.archive-comparison-exact>summary>svg{transition:none;}}
+.archive-facts h3 {display:flex;align-items:center;gap:7px;line-height:1.35;}
+.archive-slot {display:inline-flex;align-items:center;justify-content:center;min-width:21px;height:21px;padding:3px 6px;border-radius:4px;background:var(--accent-wash);color:var(--accent);border:1px solid var(--accent-line);font-weight:750;font-size:12px;flex:none;}
+.archive-slot[data-slot=b] {background:var(--raised);border-color:var(--control-line);color:var(--text);}

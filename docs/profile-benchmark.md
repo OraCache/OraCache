@@ -510,3 +510,12 @@ The live hero allows only provisional relative differences with valid
 observed samples and a complete direct baseline. A failed, cancelled or
 unverified terminal run keeps absolute data and exact exports, but never
 shows a colored relative performance conclusion.
+
+The journal's compact A/B cards retain the original complete configuration
+behind an explicitly labeled disclosure, including both topology observations
+and WAN checks. The grouped chart and report/JSON downloads precede the
+exact A/B table; the table and full original records remain available. Record
+list entries identify configured RTT, and precise topology shard links
+preserve both region and partition filters. Historical repeatability cohorts
+with no recorded boundary checks are labeled as configuration matches, not
+verified end-to-end stability.

@@ -199,8 +199,9 @@ function RegionCard({ region, snapshot, selected, select, style }: {
     {groups.slice(0, 4).map(group => {
       const membership = groupMembers(snapshot, group);
       const members = membership?.members?.map(member => member.node_id) ?? group.replica_node_ids ?? [];
+      const scoped=new URLSearchParams({region:region.region_id,partition:String(group.partition_id??0)});
       return <div key={group.group_id ?? group.partition_id ?? 0} className="map-group">
-        <Link className="partition-chip" to={`/shards?region=${region.region_id}`}>P{group.partition_id ?? 0}</Link>
+        <Link className="partition-chip" to={`/shards?${scoped}`}>P{group.partition_id ?? 0}</Link>
         {members.slice(0, 6).map(id => {
           const member = membership?.members?.find(item => item.node_id === id);
           const role = memberRole(member, group, id);
@@ -210,10 +211,10 @@ function RegionCard({ region, snapshot, selected, select, style }: {
             <span className={`dot ${!fresh?'amber':!ready ? 'offline' : role === 'Leader' ? 'green' : role === 'Follower' ? 'amber' : 'outline'}`} />{id}
           </button>;
         })}
-        {members.length > 6 && <Link to="/nodes">+{members.length - 6}</Link>}
+        {members.length > 6 && <Link to={`/nodes?${scoped}`} aria-label={t('Show all members of ','Показать все реплики ')+region.region_id+' P'+(group.partition_id??0)}>+{members.length - 6}</Link>}
       </div>;
     })}
-    {groups.length > 4 && <Link to={`/shards?region=${region.region_id}`}>{t("View all groups", "Все группы")}</Link>}
+    {groups.length > 4 && <Link to={`/shards?${new URLSearchParams({region:region.region_id})}`}>{t("View all groups", "Все группы")}</Link>}
   </article>;
 }
 

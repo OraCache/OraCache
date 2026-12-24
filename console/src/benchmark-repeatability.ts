@@ -89,7 +89,7 @@ function networkKey(run:Run):string|undefined {
 }
 
 export function sameRecordedConditions(a:Run,b:Run):boolean {
-  if(!sameRequestPlan(a,b)||!completeEvidence(a)||!completeEvidence(b)||networkEvidence(a)!==networkEvidence(b))return false;
+  if(!sameRequestPlan(a,b)||!completeEvidence(a)||!completeEvidence(b)||networkEvidence(a)!==networkEvidence(b)||a.topology_status!==b.topology_status)return false;
   const topology=recordedTopologyKey(a.topology),network=networkKey(a);
   return topology!==undefined&&network!==undefined&&topology===recordedTopologyKey(b.topology)&&network===networkKey(b);
 }

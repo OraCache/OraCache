@@ -1,3 +1,4 @@
+import {networkEvidence} from './benchmark-network-evidence';
 import { RecordSetDownloads } from './benchmark-report';
 import { ChartNoAxesCombined, RotateCcw } from 'lucide-react';
 import type { Run } from './benchmark';
@@ -31,6 +32,7 @@ export function RepeatabilityPanel({selected,history,select,prepare,canPrepare}:
         <div className="repeatability-axis" aria-hidden="true"><div>{[0,1,2,3,4].map(tick=><span key={tick}>{format(tick*ceiling/4)}</span>)}</div></div>
       </div>
       <p className="repeatability-note">{t('Each dot is an observed run p95; the diamond is their median, not a pooled p95 or confidence interval.','Каждая точка — p95 отдельного прогона; ромб — их медиана, не объединённый p95 и не доверительный интервал.')} {cohort.length===2?t('Only two observations; prefer at least three.','Только два наблюдения; лучше не менее трёх.'):''} {t('Even identical recorded settings do not control background load or random cache placement.','Даже одинаковые зафиксированные настройки не контролируют фоновую нагрузку и случайное размещение ключей.')}</p>
+      {(networkEvidence(selected)!=='verified'||selected.topology_status!=='matched')&&<p className="repeatability-note">{t('Historical condition match uses saved configuration; full WAN/topology boundary verification was not recorded.','Историческое совпадение условий основано на зафиксированных настройках; полные граничные проверки WAN/топологии не записаны.')}</p>}
       {selected.settings.requests<20&&<p className="repeatability-note amber">{t('Each p95 here is the observed maximum (fewer than 20 samples).','Каждый p95 здесь равен наблюдаемому максимуму (менее 20 наблюдений).')}</p>}
       <Table heads={[t('Run','Прогон'),...metrics.map(m=>m.label+' · p95 '+ms)]}>
         {cohort.map(run=><tr key={run.id}><th scope="row"><button className="repeatability-link" type="button" aria-current={run.id===selected.id?'true':undefined} onClick={()=>{if(run.id)select(run.id);}}>#{run.id?.slice(0,8)}</button></th>{metrics.map(m=><td key={m.key}>{format(m.samples.find(s=>s.id===run.id)!.value)}</td>)}</tr>)}

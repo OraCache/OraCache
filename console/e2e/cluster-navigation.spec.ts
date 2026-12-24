@@ -11,6 +11,12 @@ test('navigates actual partition routes and member groups via filters, keyboard 
   await page.setViewportSize({width:1440,height:950});
   await page.goto('/settings');
   await page.getByRole('button',{name:'Русский',exact:true}).click();
+  await page.goto('/topology');
+  await page.getByRole('button',{name:'Открыть регион region-b'}).click();
+  await page.locator('.map-region').filter({hasText:'region-b'}).getByRole('link',{name:'P1',exact:true}).click();
+  await expect(page).toHaveURL(/shards\?region=region-b&partition=1/);
+  await expect(page.locator('.regional-groups tbody tr')).toHaveCount(1);
+  await expect(page.locator('.regional-groups tbody')).toContainText('region-b-s1-n1');
   await page.goto('/shards');
   const atlas=page.locator('.shard-atlas');
   await expect(atlas.locator('.atlas-cell')).toHaveCount(6);
