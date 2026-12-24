@@ -36,7 +36,7 @@ export function sameRequestPlan(a:Run,b:Run):boolean {
 }
 
 export function completeEvidence(run:Run):boolean {
-  if(run.state!=='done'||run.completed!==run.total||!validCount(run.settings.requests)||run.settings.requests===0)return false;
+  if((run.topology_status!==undefined&&run.topology_status!=='matched')||run.state!=='done'||run.completed!==run.total||!validCount(run.settings.requests)||run.settings.requests===0)return false;
   const n=run.settings.requests;
   if(experimentScenario(run)==='replication'){
     const a=run.write_ack,targets=regionTargets(run),rows=run.replication_results??[];
@@ -60,13 +60,13 @@ export function recordedTopologyKey(topology:BenchmarkTopology|undefined):string
   if(!topology?.ready||!topology.routing_mode||!topology.regions.length||!topology.partition_count||safeRevision(topology.revision)===undefined||(topology.routing_revision!==undefined&&safeRevision(topology.routing_revision)===undefined))return undefined;
   const regions=sorted(topology.regions);
   if(regions.filter(r=>r.role==='master').length!==1||regions.some(r=>!r.id||!r.role||!r.gateways.length||!r.partitions.length||
-    r.gateways.some(g=>!g.id||typeof g.ready!=='boolean')||r.partitions.some(p=>!p.group_id||!p.leader||!p.replicas.length||
+    r.gateways.some(g=>!g.id||typeof g.ready!=='boolean'||(g.route_revision!==undefined&&safeRevision(g.route_revision)===undefined)||(g.routing_revision!==undefined&&safeRevision(g.routing_revision)===undefined))||r.partitions.some(p=>!p.group_id||!p.leader||!p.replicas.length||
       p.replicas.some(n=>!n.id||!n.role||typeof n.ready!=='boolean'))))return undefined;
   return JSON.stringify({
     revision:safeRevision(topology.revision),routing:topology.routing_mode,routingRevision:safeRevision(topology.routing_revision)??null,
     partitions:topology.partition_count,targets:[...(topology.replication_targets??[])].sort(),
-    regions:regions.map(r=>({id:r.id,role:r.role,gateways:sorted(r.gateways).map(g=>[g.id,g.ready]),
-      partitions:[...r.partitions].sort((a,b)=>a.id-b.id).map(p=>[p.id,p.group_id,p.leader,sorted(p.replicas).map(n=>[n.id,n.role,n.ready])])}))
+    regions:regions.map(r=>({id:r.id,role:r.role,gateways:sorted(r.gateways).map(g=>[g.id,g.ready,g.address??null,safeRevision(g.route_revision)??null,safeRevision(g.routing_revision)??null,g.read_routes??null,g.write_routes??null,g.issue??null]),
+      partitions:[...r.partitions].sort((a,b)=>a.id-b.id).map(p=>[p.id,p.group_id,p.leader,p.observed_term??null,p.membership_config_index??null,p.membership_term??null,p.membership_confirmed??null,p.membership_joint??null,p.membership_matches??null,sorted(p.replicas).map(n=>[n.id,n.role,n.ready,n.address??null,n.peer_id??null])])}))
   });
 }
 function networkKey(run:Run):string|undefined {

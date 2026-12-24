@@ -237,11 +237,16 @@ type livePhase struct {
 
 // Run is the published snapshot of the current or most recent experiment.
 type Run struct {
-	ID                 string             `json:"id,omitempty"`
-	StartedAt          string             `json:"started_at,omitempty"`
-	FinishedAt         string             `json:"finished_at,omitempty"`
-	Series             []PhaseSeries      `json:"series,omitempty"`
-	Topology           *Topology          `json:"topology,omitempty"`
+	ID              string        `json:"id,omitempty"`
+	StartedAt       string        `json:"started_at,omitempty"`
+	FinishedAt      string        `json:"finished_at,omitempty"`
+	Series          []PhaseSeries `json:"series,omitempty"`
+	Topology        *Topology     `json:"topology,omitempty"`
+	TopologyStartAt string        `json:"topology_start_at,omitempty"`
+	TopologyEnd     *Topology     `json:"topology_end,omitempty"`
+	TopologyEndAt   string        `json:"topology_end_at,omitempty"`
+	TopologyStatus  string        `json:"topology_status,omitempty"`
+
 	WorkloadPlan       *WorkloadPlan      `json:"workload_plan,omitempty"`
 	ReplicationPlan    *ReplicationPlan   `json:"replication_plan,omitempty"`
 	WriteAck           *AckStats          `json:"write_ack,omitempty"`
@@ -460,6 +465,11 @@ func (s *Service) start(ctx context.Context, settings Settings) (Run, bool) {
 			t := s.topology(runCtx)
 			s.mu.Lock()
 			s.run.Topology = &t
+			s.run.TopologyStartAt = time.Now().UTC().Format(time.RFC3339Nano)
+			s.run.TopologyStatus = "start_only"
+			if !t.Ready {
+				s.run.TopologyStatus = "unavailable"
+			}
 			s.mu.Unlock()
 			if err := runCtx.Err(); err != nil {
 				s.finish(err)
@@ -473,10 +483,21 @@ func (s *Service) start(ctx context.Context, settings Settings) (Run, bool) {
 		err := s.runWithNetwork(runCtx, settings, ids, warmIDs, namespace)
 		if err == nil && s.cp != nil {
 			after := s.topology(runCtx)
-			before := s.current().Topology
+			s.mu.Lock()
+			s.run.TopologyEnd, s.run.TopologyEndAt = &after, time.Now().UTC().Format(time.RFC3339Nano)
+			switch {
+			case !after.Ready:
+				s.run.TopologyStatus = "unavailable"
+			case !sameTopology(s.run.Topology, &after):
+				s.run.TopologyStatus = "changed"
+			default:
+				s.run.TopologyStatus = "matched"
+			}
+			topologyStatus := s.run.TopologyStatus
+			s.mu.Unlock()
 			if runCtx.Err() != nil {
 				err = runCtx.Err()
-			} else if !after.Ready || !sameTopology(before, &after) {
+			} else if topologyStatus != "matched" {
 				err = errors.New("topology changed or became unavailable during benchmark")
 			}
 		}

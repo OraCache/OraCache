@@ -834,3 +834,15 @@
 .record-download-error {font-size:11px;color:var(--red);max-width:48ch;overflow-wrap:anywhere;line-height:1.45;}
 .record-set-downloads {display:flex;align-items:start;gap:8px;flex-wrap:wrap;padding:9px 12px;border-top:1px solid var(--line);}
 .record-set-downloads button {font-size:12px;min-height:32px;}
+.topology-route-count {font-size:9px!important;color:var(--muted);font-variant-numeric:tabular-nums;}
+.topology-term {margin-left:5px;font-size:10px;font-variant-numeric:tabular-nums;color:var(--muted);}
+.topology-shard>small>.amber {margin-left:5px;}
+.topology-region-evidence {font-size:11px;padding:0 10px 8px;min-width:0;}
+.topology-region-evidence summary {cursor:pointer;padding:7px 0;color:var(--muted);}
+.topology-gateway-evidence,.topology-group-evidence {display:grid;gap:3px;padding:7px 0;border-top:1px solid var(--line);overflow-wrap:anywhere;}
+.topology-gateway-evidence small,.topology-group-evidence small {font-size:10px;line-height:1.35;color:var(--muted);}
+.topology-observation-badge {display:inline-flex;vertical-align:middle;margin-left:4px;}
+.topology-observation {min-width:0;font-size:12px;border:1px solid var(--line);border-radius:7px;padding:8px 10px;}
+.topology-observation summary {cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;}
+.topology-observation p {font-size:11px;color:var(--muted);line-height:1.5;margin:7px 0;}
+.topology-observation .table-wrap {max-width:100%;margin-top:7px;}

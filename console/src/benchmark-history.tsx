@@ -1,3 +1,4 @@
+import { TopologyObservation } from './benchmark-topology-observation';
 import { RawRunDownload } from './benchmark-export-controls';
 import { sameRequestPlan, safeRevision } from './benchmark-repeatability';
 import { comparableRuns, comparisonDelta, comparisonRows } from './benchmark-comparison';
@@ -55,6 +56,7 @@ function RunFacts({run}:{run:Run}) {
     {regional.length>0&&<details className="archive-topology"><summary><Layers3 size={14} aria-hidden="true"/>{t('Recorded topology','Топология на момент замера')} · rev {safeRevision(topology?.revision)??t('see source','см. JSON')}</summary>
       {regional.map(r=><div key={r.id}><strong>{r.id}</strong><small>{r.role} · {r.gateways.length} GW · {r.partitions.length} {t('shards','шард.')}</small><span>{r.partitions.map(p=>`P${p.id}: ${p.replicas.length} ${t('replicas','репл.')}`).join(' · ')}</span></div>)}
     </details>}
+    <TopologyObservation run={run}/>
   </section>;
 }
 

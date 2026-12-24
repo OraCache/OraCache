@@ -52,6 +52,25 @@ class Topology(unittest.TestCase):
                                     self.assertEqual(services[proxy]["networks"]["sender"]["aliases"],[node])
                                     self.assertEqual(files[proxy+".json"][0]["upstream"],"real-"+node+":28091")
                         self.assertEqual([name for name,x in services.items() if x.get("ports")],["oracache-console"])
+    def test_requires_observed_ready_membership_and_exact_gateway_maps(self):
+        _, _, regional = fixture.config(2, 1, 1, 1)
+        data = {"ready": True, "routing_mode": "fixed", "partition_count": 1, "revision": 7,
+                "replication_targets": ["region-b"], "regions": []}
+        for region, gws in regional.items():
+            node = f"{region}-s0-n1"
+            data["regions"].append({"id": region, "role": "master" if region == "region-a" else "slave",
+                "gateways": [{"id": g["id"], "ready": True, "route_revision": 7, "read_routes": 1, "write_routes": 1} for g in gws],
+                "partitions": [{"id": 0, "leader": node, "membership_confirmed": True, "membership_matches": True,
+                                "membership_joint": False, "replicas": [{"id": node, "role": "leader", "ready": True}]}]})
+        self.assertTrue(fixture.matches_expected_topology(data, regional, 1, 1))
+        data["regions"][1]["gateways"][0]["route_revision"] = 6
+        self.assertFalse(fixture.matches_expected_topology(data, regional, 1, 1))
+        data["regions"][1]["gateways"][0]["route_revision"] = 7
+        data["regions"][1]["partitions"][0]["membership_confirmed"] = False
+        self.assertFalse(fixture.matches_expected_topology(data, regional, 1, 1))
+        data["regions"][1]["partitions"][0]["membership_confirmed"] = True
+        data["regions"][0]["partitions"][0]["replicas"][0]["ready"] = False
+        self.assertFalse(fixture.matches_expected_topology(data, regional, 1, 1))
     def test_invalid(self):
         for args in ((0,1,1,1,4089),(5,1,1,1,4089),(1,3,1,1,4089),(1,1,2,1,4089),
                      (1,1,1,3,4089),(1,1,1,1,4088)):

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,19 +25,33 @@ type regionalGateway struct {
 	Routes  string `json:"routes"`
 }
 type GatewayStatus struct {
-	ID    string `json:"id"`
-	Ready bool   `json:"ready"`
+	ID              string  `json:"id"`
+	Address         string  `json:"address,omitempty"`
+	Ready           bool    `json:"ready"`
+	RouteRevision   *uint64 `json:"route_revision,omitempty"`
+	RoutingRevision *uint64 `json:"routing_revision,omitempty"`
+	ReadRoutes      *int    `json:"read_routes,omitempty"`
+	WriteRoutes     *int    `json:"write_routes,omitempty"`
+	Issue           string  `json:"issue,omitempty"`
 }
 type ReplicaStatus struct {
-	ID    string `json:"id"`
-	Ready bool   `json:"ready"`
-	Role  string `json:"role"`
+	ID      string `json:"id"`
+	Ready   bool   `json:"ready"`
+	Role    string `json:"role"`
+	Address string `json:"address,omitempty"`
+	PeerID  string `json:"peer_id,omitempty"`
 }
 type PartitionStatus struct {
-	ID       uint32          `json:"id"`
-	GroupID  string          `json:"group_id"`
-	Leader   string          `json:"leader"`
-	Replicas []ReplicaStatus `json:"replicas"`
+	ID                  uint32          `json:"id"`
+	GroupID             string          `json:"group_id"`
+	Leader              string          `json:"leader"`
+	Replicas            []ReplicaStatus `json:"replicas"`
+	ObservedTerm        string          `json:"observed_term,omitempty"`
+	MembershipIndex     string          `json:"membership_config_index,omitempty"`
+	MembershipTerm      string          `json:"membership_term,omitempty"`
+	MembershipConfirmed *bool           `json:"membership_confirmed,omitempty"`
+	MembershipJoint     *bool           `json:"membership_joint,omitempty"`
+	MembershipMatches   *bool           `json:"membership_matches,omitempty"`
 }
 type RegionStatus struct {
 	ID         string            `json:"id"`
@@ -139,13 +154,36 @@ func (s *Service) topology(ctx context.Context) Topology {
 		t.RoutingRevision = res.GetTopology().GetRevision()
 	}
 	t.PartitionCount = c.GetPartitionCount()
-	t.Ready = t.PartitionCount > 0 && len(c.GetRegions()) == len(s.gateways)
+	master, masterCount := "", 0
+	for _, region := range c.GetRegions() {
+		if region.GetRole() == cp.RegionRole_REGION_ROLE_MASTER {
+			master, masterCount = region.GetRegionId(), masterCount+1
+		}
+	}
+	addresses := make(map[string]map[string]string)
+	for _, node := range c.GetNodes() {
+		if addresses[node.GetRegion()] == nil {
+			addresses[node.GetRegion()] = make(map[string]string)
+		}
+		addresses[node.GetRegion()][node.GetNodeId()] = node.GetAddress()
+	}
+	leaders := make(map[string]map[uint32]routeLeader)
+	for _, part := range c.GetPartitions() {
+		region := part.GetRegion()
+		if leaders[region] == nil {
+			leaders[region] = make(map[uint32]routeLeader)
+		}
+		node := part.GetLeaderNodeId()
+		leaders[region][part.GetPartitionId()] = routeLeader{NodeID: node, Region: region, Address: addresses[region][node]}
+	}
+	t.Ready = t.Revision > 0 && t.PartitionCount > 0 && masterCount == 1 && len(c.GetRegions()) == len(s.gateways)
 	for _, region := range c.GetRegions() {
 		id := region.GetRegionId()
 		role := "slave"
 		if region.GetRole() == cp.RegionRole_REGION_ROLE_MASTER {
 			role = "master"
 		} else if region.GetRole() != cp.RegionRole_REGION_ROLE_SLAVE {
+			role = "unknown"
 			t.Ready = false
 		}
 		r := RegionStatus{ID: id, Role: role, Gateways: []GatewayStatus{}, Partitions: []PartitionStatus{}}
@@ -153,33 +191,72 @@ func (s *Service) topology(ctx context.Context) Topology {
 			if p.GetRegion() != id {
 				continue
 			}
-			part := PartitionStatus{ID: p.GetPartitionId(), GroupID: p.GetGroupId(), Leader: p.GetLeaderNodeId(), Replicas: []ReplicaStatus{}}
-			if !p.GetReady() || !p.GetReadable() || (role == "master" && !p.GetWritable()) {
+			part := PartitionStatus{ID: p.GetPartitionId(), GroupID: p.GetGroupId(), Leader: p.GetLeaderNodeId(),
+				Replicas: []ReplicaStatus{}, ObservedTerm: strconv.FormatUint(p.GetObservedTerm(), 10)}
+			if !p.GetReady() || !p.GetReadable() || part.Leader == "" || part.GroupID == "" || (role == "master" && !p.GetWritable()) {
 				t.Ready = false
 			}
 			ready := map[string]bool{}
 			for _, n := range p.GetReadyReplicaNodeIds() {
 				ready[n] = true
 			}
-			learners := map[string]bool{}
+			// Applied membership is independent of the assignment. A stable demo
+			// benchmark requires a confirmed non-joint composition, not inferred
+			// follower roles or merely a responding leader.
+			var membership *cp.GroupMembership
 			for _, m := range c.GetMemberships() {
-				if m.GetGroupId() == p.GetGroupId() && m.GetConfirmed() {
-					for _, member := range m.GetMembers() {
-						if member.GetLearner() {
-							learners[member.GetNodeId()] = true
-						}
+				if m.GetGroupId() == p.GetGroupId() && m.GetRegion() == id && m.GetPartitionId() == part.ID {
+					if membership != nil {
+						membership = nil
+						break
 					}
+					membership = m
 				}
 			}
+			confirmed := membership != nil && membership.GetConfirmed()
+			joint := membership != nil && membership.GetJoint()
+			members := make(map[string]*cp.GroupMember)
+			if membership != nil {
+				part.MembershipIndex = strconv.FormatUint(membership.GetConfigIndex(), 10)
+				part.MembershipTerm = strconv.FormatUint(membership.GetTerm(), 10)
+				for _, member := range membership.GetMembers() {
+					members[member.GetNodeId()] = member
+				}
+			}
+			matches := confirmed && len(members) == len(p.GetReplicaNodeIds()) && len(members) == len(membership.GetMembers())
+			assigned := make(map[string]bool)
 			for _, n := range p.GetReplicaNodeIds() {
-				rr := "follower"
-				if learners[n] {
-					rr = "learner"
+				m, found := members[n]
+				if !found || assigned[n] {
+					matches = false
+				}
+				assigned[n] = true
+				rr := "unknown"
+				if confirmed && found {
+					switch {
+					case m.GetLearner():
+						rr = "learner"
+					case m.GetOutgoingVoter() && !m.GetVoter():
+						rr = "outgoing_voter"
+					case m.GetVoter():
+						rr = "follower"
+					}
 				}
 				if n == part.Leader {
 					rr = "leader"
 				}
-				part.Replicas = append(part.Replicas, ReplicaStatus{n, ready[n], rr})
+				if rr == "unknown" {
+					matches = false
+				}
+				replica := ReplicaStatus{ID: n, Ready: ready[n], Role: rr, Address: addresses[id][n]}
+				if confirmed && found {
+					replica.PeerID = strconv.FormatUint(m.GetPeerId(), 10)
+				}
+				part.Replicas = append(part.Replicas, replica)
+			}
+			part.MembershipConfirmed, part.MembershipJoint, part.MembershipMatches = &confirmed, &joint, &matches
+			if !confirmed || joint || !matches || p.GetObservedTerm() == 0 || membership.GetTerm() != p.GetObservedTerm() || !members[part.Leader].GetVoter() {
+				t.Ready = false
 			}
 			sort.Slice(part.Replicas, func(i, j int) bool { return part.Replicas[i].ID < part.Replicas[j].ID })
 			r.Partitions = append(r.Partitions, part)
@@ -189,9 +266,9 @@ func (s *Service) topology(ctx context.Context) Topology {
 		}
 		sort.Slice(r.Partitions, func(i, j int) bool { return r.Partitions[i].ID < r.Partitions[j].ID })
 		for _, gw := range s.gateways[id] {
-			ok := s.gatewayReady(ctx, gw, id, t.Revision, t.PartitionCount)
-			r.Gateways = append(r.Gateways, GatewayStatus{gw.ID, ok})
-			if !ok {
+			status := s.gatewayStatus(ctx, gw, id, master, t, leaders[id], leaders[master])
+			r.Gateways = append(r.Gateways, status)
+			if !status.Ready {
 				t.Ready = false
 			}
 		}
@@ -210,51 +287,77 @@ func (s *Service) topology(ctx context.Context) Topology {
 	}
 	return t
 }
-func (s *Service) gatewayReady(ctx context.Context, g regionalGateway, id string, revision uint64, partitions uint32) bool {
-	req, e := http.NewRequestWithContext(ctx, http.MethodGet, g.Routes, nil)
-	if e != nil {
-		return false
-	}
-	res, e := s.client.Do(req)
-	if e != nil {
-		return false
-	}
-	defer res.Body.Close()
-	var r struct {
-		Revision   uint64                     `json:"revision"`
-		Region     string                     `json:"local_region"`
-		Partitions uint32                     `json:"partition_count"`
-		Read       map[string]json.RawMessage `json:"read_routes"`
-		Write      map[string]json.RawMessage `json:"write_routes"`
-	}
-	return res.StatusCode == 200 && json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&r) == nil && r.Revision == revision && r.Region == id && r.Partitions == partitions && len(r.Read) == int(partitions) && len(r.Write) == int(partitions)
+
+type routeLeader struct {
+	NodeID  string
+	Address string
+	Region  string
 }
 
-func sameTopology(a, b *Topology) bool {
-	if a == nil || b == nil || a.Revision != b.Revision || a.RoutingMode != b.RoutingMode || a.RoutingRevision != b.RoutingRevision || a.PartitionCount != b.PartitionCount || len(a.Regions) != len(b.Regions) || !reflect.DeepEqual(a.ReplicationTargets, b.ReplicationTargets) {
+type gatewayMap struct {
+	Revision         uint64                 `json:"revision"`
+	TopologyRevision uint64                 `json:"topology_revision"`
+	Region           string                 `json:"local_region"`
+	Master           string                 `json:"master_region"`
+	Partitions       uint32                 `json:"partition_count"`
+	Read             map[uint32]routeLeader `json:"read_routes"`
+	Write            map[uint32]routeLeader `json:"write_routes"`
+}
+
+func matchesLeaderMap(observed, expected map[uint32]routeLeader, partitions uint32) bool {
+	if len(observed) != int(partitions) || len(expected) != int(partitions) {
 		return false
 	}
-	for i, ar := range a.Regions {
-		br := b.Regions[i]
-		if ar.ID != br.ID || ar.Role != br.Role || len(ar.Gateways) != len(br.Gateways) || len(ar.Partitions) != len(br.Partitions) {
+	for id, want := range expected {
+		got, ok := observed[id]
+		if !ok || want.NodeID == "" || got.NodeID != want.NodeID || got.Region != want.Region ||
+			want.Address == "" || got.Address != want.Address {
 			return false
-		}
-		for j, ag := range ar.Gateways {
-			if ag.ID != br.Gateways[j].ID {
-				return false
-			}
-		}
-		for j, ap := range ar.Partitions {
-			bp := br.Partitions[j]
-			if ap.ID != bp.ID || ap.GroupID != bp.GroupID || len(ap.Replicas) != len(bp.Replicas) {
-				return false
-			}
-			for k, rep := range ap.Replicas {
-				if rep.ID != bp.Replicas[k].ID {
-					return false
-				}
-			}
 		}
 	}
 	return true
+}
+
+// gatewayStatus checks the actual routing map against the same CP live-view.
+// For fixed sharding all read and write leaders must match; for virtual
+// buckets retain the catalog checks (the map alone is not bucket coverage).
+func (s *Service) gatewayStatus(ctx context.Context, g regionalGateway, id, master string, topology Topology, local, writes map[uint32]routeLeader) GatewayStatus {
+	out := GatewayStatus{ID: g.ID, Address: g.Address, Issue: "routes_unavailable"}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.Routes, nil)
+	if err != nil {
+		return out
+	}
+	res, err := s.client.Do(req)
+	if err != nil {
+		return out
+	}
+	defer res.Body.Close()
+	var r gatewayMap
+	if res.StatusCode != 200 || json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&r) != nil {
+		return out
+	}
+	readCount, writeCount := len(r.Read), len(r.Write)
+	out.RouteRevision, out.RoutingRevision, out.ReadRoutes, out.WriteRoutes = &r.Revision, &r.TopologyRevision, &readCount, &writeCount
+	switch {
+	case master == "" || r.Region != id || r.Master != master:
+		out.Issue = "route_region_mismatch"
+	case r.Revision != topology.Revision || r.TopologyRevision != topology.RoutingRevision:
+		out.Issue = "route_revision_mismatch"
+	case r.Partitions != topology.PartitionCount || readCount != int(topology.PartitionCount) || writeCount != int(topology.PartitionCount):
+		out.Issue = "route_count_mismatch"
+	case topology.RoutingMode == routingFixed && !matchesLeaderMap(r.Read, local, topology.PartitionCount):
+		out.Issue = "read_leader_mismatch"
+	case topology.RoutingMode == routingFixed && !matchesLeaderMap(r.Write, writes, topology.PartitionCount):
+		out.Issue = "write_leader_mismatch"
+	default:
+		out.Ready, out.Issue = true, ""
+	}
+	return out
+}
+
+// All observations are canonicalized by region, shard, replica and configured
+// gateway order. Compare actual leaders, terms, membership and readiness too;
+// equality is evidence only at the two observed endpoints, not continuous.
+func sameTopology(a, b *Topology) bool {
+	return a != nil && b != nil && a.Ready && b.Ready && reflect.DeepEqual(a, b)
 }

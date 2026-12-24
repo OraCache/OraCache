@@ -141,22 +141,53 @@ def write_files(manifest, files, state):
         temporary.write_text(json.dumps(value,indent=2)+"\n")
         temporary.replace(target)
 
-def ready(compose, regional, partitions):
-    deadline=time.monotonic()+120
-    pending={g["routes"] for gateways in regional.values() for g in gateways}
-    while pending and time.monotonic()<deadline:
-        for route in sorted(pending):
-            try:
-                raw=shell(compose+["exec","-T","oracache-load","wget","-T","2","-q","-O","-",route],capture_output=True,timeout=5).stdout
-                data=json.loads(raw)
-                if len(data.get("read_routes",{}))==partitions and len(data.get("write_routes",{}))==partitions:
-                    pending.remove(route)
-            except (subprocess.SubprocessError,json.JSONDecodeError):
-                pass
-        if pending:
-            time.sleep(1)
-    if pending:
-        raise RuntimeError(f"regional routes not ready: {', '.join(sorted(pending))}")
+def matches_expected_topology(data, regional, partitions, replicas):
+    """Check actual CP shape and every Gateway map, not just container state."""
+    if not data.get("ready") or data.get("routing_mode") != "fixed" or data.get("partition_count") != partitions:
+        return False
+    observed = {r["id"]: r for r in data.get("regions", [])}
+    if set(observed) != set(regional) or set(data.get("replication_targets", [])) != set(regional) - {"region-a"}:
+        return False
+    for region, expected in regional.items():
+        actual = observed[region]
+        if actual.get("role") != ("master" if region == "region-a" else "slave"):
+            return False
+        gateways = actual.get("gateways", [])
+        if {g["id"] for g in gateways} != {g["id"] for g in expected} or len(gateways) != len(expected):
+            return False
+        if not all(g.get("ready") and g.get("route_revision") == data.get("revision")
+                   and g.get("read_routes") == partitions and g.get("write_routes") == partitions for g in gateways):
+            return False
+        groups = actual.get("partitions", [])
+        if {p["id"] for p in groups} != set(range(partitions)) or len(groups) != partitions:
+            return False
+        for group in groups:
+            members = group.get("replicas", [])
+            if (not group.get("membership_confirmed") or group.get("membership_joint")
+                    or not group.get("membership_matches") or len(members) != replicas
+                    or not all(n.get("ready") and n.get("role") in ("leader", "follower") for n in members)
+                    or sum(n.get("role") == "leader" for n in members) != 1
+                    or not any(n.get("id") == group.get("leader") and n.get("role") == "leader" for n in members)):
+                return False
+    return True
+
+
+def ready(compose, regional, partitions, replicas):
+    deadline = time.monotonic() + 120
+    last = "no actual topology response"
+    while time.monotonic() < deadline:
+        try:
+            raw = shell(compose + ["exec", "-T", "oracache-load", "wget", "-T", "6", "-q", "-O", "-",
+                                   "http://127.0.0.1:8081/topology"], capture_output=True, timeout=8).stdout
+            data = json.loads(raw)
+            if matches_expected_topology(data, regional, partitions, replicas):
+                return
+            last = data.get("error") or "actual group membership, replica readiness or route maps not yet confirmed"
+        except (subprocess.SubprocessError, json.JSONDecodeError, KeyError, TypeError):
+            last = "waiting for the load generator topology endpoint"
+        time.sleep(1)
+    raise RuntimeError(f"regional topology not ready: {last}")
+
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
@@ -184,7 +215,7 @@ def main():
         raise ValueError(f"dedicated topology containers already exist; run 'python3 scripts/profile-topology.py down' (same Docker context) before changing settings")
     write_files(manifest,files,STATE)
     shell(compose+["up","--build","-d","--wait","--wait-timeout","120"])
-    ready(compose,regional,args.partitions)
+    ready(compose,regional,args.partitions,args.replicas)
     print(f"Ready: {args.regions} regions × {args.partitions} shards × {args.replicas} replicas, {args.gateways} Gateway(s)/region")
     print(f"http://127.0.0.1:{args.port}/benchmark")
 

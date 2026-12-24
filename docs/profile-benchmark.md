@@ -438,3 +438,25 @@ range of separate run p95 values (not a pooled percentile or confidence interval
 Both reports contain precise configuration contexts and the original full JSON
 of every member; offline print hides raw details, not the measurement summary.
 No network resources, scripts or external renderer are required.
+
+### Topology observations at run boundaries
+
+Each new experiment observes the actual CP configuration and the configured
+Gateway route maps before preparing load and after network cleanup. Fixed
+routing readiness requires each Gateway's current CP revision, correct local
+read map and master write map (leader identity, region and address), and each
+partition's confirmed non-joint applied membership matching its assigned
+replicas and observed Raft term. Gateway endpoints, map counts, membership
+configuration index, actual roles, peer IDs and addresses are recorded; no
+replica role is inferred solely from its position in the list. The regional
+fixture's readiness command verifies the requested counts against these
+observations before announcing readiness.
+
+The journal, results, topology dialog and offline report distinguish the live
+topology from immutable before/after observations. Equal observations allow a
+completed comparison but do **not** prove continuous stability between them.
+Changed or unavailable final observations produce an invalid experiment
+terminal state while preserving measurements. Failed or cancelled experiments
+retain the available initial observation; historical records lacking boundary
+evidence are labeled accordingly and are never silently enriched. Exact raw JSON
+contains both observations, their timestamps and the topology status.

@@ -1,5 +1,6 @@
+import { TopologyObservation } from './benchmark-topology-observation';
 import { ProfileFreshness } from './benchmark-freshness';
-import { experimentScenario, recordedTopologyKey } from './benchmark-repeatability';
+import { experimentScenario, recordedTopologyKey, safeRevision } from './benchmark-repeatability';
 import type { LatencyDistribution } from './benchmark-latency';
 import { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
@@ -65,7 +66,7 @@ export interface Run {
   readonly cancel_requested?:boolean;
   state: 'idle' | 'running' | 'done' | 'error' | 'cancelled'; phase: string; completed: number; total: number;
   settings: Settings; results: Result[] | null; error?: string; live?: LiveMeasurement;
-  topology?:BenchmarkTopology; readonly workload_plan?:WorkloadPlan; readonly replication_plan?:ReplicationPlan; replication_results?:ReplicationResult[]; write_ack?:WriteAck; readonly write_observations?:readonly WriteObservation[];
+  topology?:BenchmarkTopology; readonly topology_start_at?:string; readonly topology_end?:BenchmarkTopology; readonly topology_end_at?:string; readonly topology_status?:'start_only'|'matched'|'changed'|'unavailable'; readonly workload_plan?:WorkloadPlan; readonly replication_plan?:ReplicationPlan; replication_results?:ReplicationResult[]; write_ack?:WriteAck; readonly write_observations?:readonly WriteObservation[];
 }
 const defaultSettings: Settings = { rate_mode:'fixed', requests: 1000, concurrency: 8, rps: 200, seed: 42, view: 'overview', access_pattern:'hot', network:localNetwork };
 const controls = [
@@ -386,7 +387,8 @@ export function BenchmarkPage({ config }: { config?: Config }) {
         <p>{t('Added RTT is split across both directions by a network proxy. The values are configured, not measured ping.','Добавленная задержка RTT разделяется сетевым прокси между направлениями. Это заданные значения, а не измеренный ping.')}</p>
         <p>{t('The generator replays the same profile IDs, seed and HTTP endpoint: first PostgreSQL, then an empty cache namespace, then the same warmed keys.','Генератор повторяет те же ID, seed и HTTP-метод: сначала PostgreSQL, затем пустой кэш, затем те же прогретые ключи.')}</p>
         <p className="benchmark-note">{t("Basic profile: one indexed lookup. Profile overview: profile plus related indexed social connections and activity data. Both use real SQL without artificial delays.", "Базовый профиль: один индексный поиск. Расширенный: профиль, связи и активность по индексам. Оба используют реальные SQL-запросы без искусственной задержки.")}</p>
-        {observedRun?.topology&&<p>{t('Measured topology','Топология замера')}: {observedRun.topology.regions.length} {t('regions','регионов')} · {observedRun.topology.partition_count} {t('shards per region','шардов на регион')} · rev {observedRun.topology.revision}</p>}
+        {observedRun?.topology&&<p>{t('Measured topology','Топология замера')}: {observedRun.topology.regions.length} {t('regions','регионов')} · {observedRun.topology.partition_count} {t('shards per region','шардов на регион')} · rev {safeRevision(observedRun.topology.revision)??t('see source','см. JSON')}</p>}
+        {observedRun&&<TopologyObservation run={observedRun}/>}
         {observedRun && <><p>{observedRun.settings.scenario==='replication'?t('Sequential write replication probe','Проверка репликации последовательных записей'):viewName(observedRun.settings.view,t)} · {observedRun.settings.requests} {observedRun.settings.scenario==='replication'?t('writes','записей'):t('requests per phase','запросов за этап')} · {observedRun.settings.concurrency} {t('concurrent requests','параллельных запросов')} · {observedRun.settings.rate_mode==='unlimited'?t('Unlimited RPS','Без ограничения RPS'):`${t('target','цель')} ${observedRun.settings.rps} RPS`} · seed {observedRun.settings.seed}</p><AppliedNetwork run={observedRun}/></>}
         <p>{t('Progress includes database preparation. The comparison chart shows cumulative phase aggregates; the timeline uses real completion windows recorded by the generator. Only successful full HTTP responses enter latency percentiles.','Общий прогресс включает подготовку БД. Сравнение показывает накопленные показатели этапов; динамика строится по реальным интервалам завершения запросов, записанным генератором. В перцентили входят только полные успешные HTTP-ответы.')}</p>
       </div></details>

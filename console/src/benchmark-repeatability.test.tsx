@@ -4,6 +4,7 @@ import type {Run,Result} from './benchmark';
 import type {BenchmarkTopology} from './benchmark-topology';
 import {completeEvidence,median,recordedTopologyKey,repeatedMetrics,repetitionCohort,sameRecordedConditions,sameRequestPlan} from './benchmark-repeatability';
 import {RepeatabilityPanel} from './benchmark-repeatability-panel';
+import {topologyObservationLabel,topologySnapshotRows,gatewaySnapshotRows} from './benchmark-topology-observation';
 import {english} from './i18n';
 
 const top:BenchmarkTopology={ready:true,revision:1,partition_count:1,routing_mode:'fixed',replication_targets:['b'],regions:[
@@ -47,6 +48,23 @@ describe('repeatability uses demonstrated records',()=>{
     const replaced={...top,regions:top.regions.map(r=>({...r,partitions:r.partitions.map(p=>({...p,leader:'different'}))}))};
     expect(recordedTopologyKey(replaced)).not.toBe(recordedTopologyKey(top));
     expect(recordedTopologyKey({...top,ready:false})).toBeUndefined();
+  });
+  it('distinguishes actual route and applied membership observations from the legacy snapshot',()=>{
+    const enriched:BenchmarkTopology={...top,regions:top.regions.map(r=>({...r,
+      gateways:r.gateways.map(g=>({...g,address:g.id+':9000',route_revision:1,read_routes:1,write_routes:1})),
+      partitions:r.partitions.map(p=>({...p,observed_term:'2',membership_term:'2',membership_config_index:'12',membership_confirmed:true,membership_joint:false,membership_matches:true,
+        replicas:p.replicas.map((n,i)=>({...n,peer_id:String(i+1),address:n.id+':9001'}))}))}))};
+    const observed:Run={...base,topology:enriched,topology_end:enriched,topology_status:'matched'};
+    expect(sameRecordedConditions(base,observed)).toBe(false);
+    expect(sameRecordedConditions(observed,observed)).toBe(true);
+    expect(completeEvidence({...observed,topology_status:'changed'})).toBe(false);
+    expect(completeEvidence({...observed,topology_status:'unavailable'})).toBe(false);
+    const newTerm={...enriched,regions:enriched.regions.map(r=>({...r,partitions:r.partitions.map(p=>({...p,observed_term:'3',membership_term:'3'}))}))};
+    expect(recordedTopologyKey(newTerm)).not.toBe(recordedTopologyKey(enriched));
+    expect(topologyObservationLabel(observed,english)).toBe('Start/end snapshots match');
+    expect(topologyObservationLabel(base,english)).toBe('End snapshot not recorded');
+    expect(topologySnapshotRows(enriched,'Start',english)[0]).toContain('12');
+    expect(gatewaySnapshotRows(enriched,'End',english)[0]).toContain('ag1:9000');
   });
   it('keeps ACK and individual regional delivery as separate repeated metrics',()=>{
     const replication:Run={...base,id:'a'.repeat(32),settings:{...base.settings,scenario:'replication',requests:4,concurrency:1,rps:0,rate_mode:'unlimited'},completed:4,total:4,results:[],workload_plan:undefined,

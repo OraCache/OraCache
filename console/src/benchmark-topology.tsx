@@ -1,3 +1,5 @@
+import { safeRevision } from './benchmark-repeatability';
+import { TopologyObservationBadge } from './benchmark-topology-observation';
 import { RawRunDownload } from './benchmark-export-controls';
 import { useId, useRef, useState } from 'react';
 import { ArrowDown, Check, ChevronDown, ChevronRight, Copy, GitBranch, Layers3, Server, ShieldCheck, X } from 'lucide-react';
@@ -8,8 +10,8 @@ import { ReplicationTrace } from './benchmark-replication-trace';
 
 export interface RegionTopology {
   id:string; role:string;
-  gateways: {id:string; ready:boolean}[];
-  partitions:{id:number; group_id:string; leader:string; replicas:{id:string; ready?:boolean; role?:string}[]}[];
+  gateways: {id:string; ready:boolean;address?:string;route_revision?:number|string;routing_revision?:number|string;read_routes?:number;write_routes?:number;issue?:string}[];
+  partitions:{id:number; group_id:string; leader:string; observed_term?:string;membership_config_index?:string;membership_term?:string;membership_confirmed?:boolean;membership_joint?:boolean;membership_matches?:boolean;replicas:{id:string; ready?:boolean; role?:string;address?:string;peer_id?:string}[]}[];
   replication_proxy_count?:number;
 }
 export interface BenchmarkTopology {
@@ -50,7 +52,7 @@ export function liveShape(topology?:BenchmarkTopology):Shape|undefined {
   if(!validShape(shape)||regions.filter(r=>r.role==='master').length!==1)return undefined;
   if(!regions.every(r=>(r.role==='master'||r.role==='slave')&&
     r.gateways.length===shape.gateways&&r.partitions.length===shape.partitions&&
-    r.partitions.every(p=>p.replicas.length===shape.replicas&&p.replicas.every(rep=>rep.role!=='learner'))&&
+    r.partitions.every(p=>p.replicas.length===shape.replicas&&p.replicas.every(rep=>rep.role===undefined||rep.role==='leader'||rep.role==='follower'))&&
     countNodes(r)===shape.partitions*shape.replicas))return undefined;
   return shape;
 }
@@ -115,6 +117,30 @@ export function TopologySetup({active,topology}:{active:boolean;topology?:Benchm
     </div>
   </section>;
 }
+function gatewayIssue(issue:string|undefined,t:(en:string,ru:string)=>string):string|undefined {
+  if(!issue)return undefined;
+  return ({
+    routes_unavailable:t('Route map unavailable','Карта маршрутов недоступна'),
+    route_region_mismatch:t('Region or master differs','Регион или master не совпадает'),
+    route_revision_mismatch:t('Catalog / routing revision differs','Ревизия каталога / маршрутов не совпадает'),
+    route_count_mismatch:t('Route map is incomplete','Карта маршрутов неполная'),
+    read_leader_mismatch:t('Read leader differs from CP','Лидер чтения не совпадает с CP'),
+    write_leader_mismatch:t('Write leader differs from CP','Лидер записи не совпадает с CP'),
+  } as Record<string,string>)[issue]??issue;
+}
+function RegionRoutingEvidence({region}:{region:RegionTopology}) {
+  const {t}=useI18n();
+  const hasEvidence=region.gateways.some(g=>g.route_revision!==undefined||g.issue)||region.partitions.some(p=>p.membership_confirmed!==undefined);
+  if(!hasEvidence)return null;
+  const revision=(value:number|string|undefined)=>safeRevision(value)??'—';
+  return <details className="topology-region-evidence"><summary>{t('Observed routes and membership','Наблюдаемые маршруты и состав')}</summary>
+    {region.gateways.map(g=><div key={g.id} className="topology-gateway-evidence"><b>{g.id}</b><small>{g.address??'—'} · CP rev {revision(g.route_revision)} · {t('routing rev','рев. маршрутов')} {revision(g.routing_revision)}</small><span>{t('Read / write map entries','Записи чтения / записи')}: {g.read_routes??'—'} / {g.write_routes??'—'}{g.issue&&<small className="amber">{gatewayIssue(g.issue,t)}</small>}</span></div>)}
+    {region.partitions.map(p=><div key={p.group_id} className="topology-group-evidence"><b>P{p.id} · {p.group_id}</b>
+      <small>{t('Observed term','Терм')} {p.observed_term??'—'} · {t('Membership config index','Индекс состава')} {p.membership_config_index??'—'} · {p.membership_confirmed===true?t('confirmed','подтверждён'):t('not confirmed','не подтверждён')}{p.membership_joint?' · joint':''}{p.membership_matches===false?' · '+t('assignment differs','состав отличается'):''}</small>
+      {p.replicas.map(rep=><small key={rep.id}>{rep.id} · {rep.role??'—'} · Peer {rep.peer_id??'—'} · {rep.address??'—'}</small>)}
+    </div>)}
+  </details>;
+}
 export function ClusterDiagram({topology,delays,change,disabled=false,frozen=false,replicationResults=[],motion=true}:{topology?:BenchmarkTopology;frozen?:boolean;delays:Record<string,number>;change:(target:string,value:number)=>void;disabled?:boolean;replicationResults?:ReplicationResult[];motion?:boolean}) {
   const {t,locale}=useI18n();
   const [collapsed,setCollapsed]=useState<Record<string,boolean>>({});
@@ -127,12 +153,12 @@ export function ClusterDiagram({topology,delays,change,disabled=false,frozen=fal
       <small>{regionCounts(r,t)}</small>
     </button>
     {!collapsed[r.id]&&<>
-    <div className="topology-gateways"><small>Gateway</small>{r.gateways.map((g,i)=><span key={g.id} data-ready={g.ready} title={g.ready?t('Ready','Готов'):t('Not ready','Не готов')}><Server size={13} aria-hidden="true"/>{g.id}{r===master&&i===0?<em title={t('Read benchmark gateway','Gateway теста чтений')}>{t('Read','Чтение')}</em>:null}</span>)}</div>
-    <div className="topology-shards">{r.partitions.map(p=><div key={p.group_id} className="topology-shard"><small>{t('Shard','Шард')} {p.id}</small><div>{p.replicas.map(rep=><span key={rep.id} className={rep.id===p.leader?'leader':'follower'} data-ready={rep.ready} title={rep.id+' · '+(rep.role??(rep.id===p.leader?'leader':'replica'))+' · '+(rep.ready?t('Ready','Готов'):t('Not ready','Не готов'))}>{rep.id===p.leader?'L':rep.role==='learner'?'N':'R'}<span className="topology-replica-id">{rep.id}</span></span>)}</div></div>)}</div>
-    <footer>{r.partitions.length} {t('shards','шард.')} · {countNodes(r)} {t('nodes','узлов')} · RF{replicationFactor(r)}</footer></>}
+    <div className="topology-gateways"><small>Gateway</small>{r.gateways.map((g,i)=><span key={g.id} data-ready={g.ready} title={g.ready?t('Ready','Готов'):gatewayIssue(g.issue,t)??t('Not ready','Не готов')}><Server size={13} aria-hidden="true"/>{g.id}{g.read_routes!==undefined&&g.write_routes!==undefined&&<small className="topology-route-count" title={t('Read / write route map entries','Записи карты чтения / записи')}>{g.read_routes}/{g.write_routes}</small>}{r===master&&i===0?<em title={t('Read benchmark gateway','Gateway теста чтений')}>{t('Read','Чтение')}</em>:null}</span>)}</div>
+    <div className="topology-shards">{r.partitions.map(p=><div key={p.group_id} className="topology-shard"><small>{t('Shard','Шард')} {p.id}{p.observed_term!==undefined&&<span className="topology-term">T{p.observed_term}</span>}{p.membership_confirmed===false&&<span className="amber" title={t('Membership not confirmed','Состав не подтверждён')}>!</span>}</small><div>{p.replicas.map(rep=><span key={rep.id} className={rep.id===p.leader?'leader':'follower'} data-ready={rep.ready} title={rep.id+' · '+(rep.role??(rep.id===p.leader?'leader':'replica'))+' · '+(rep.ready?t('Ready','Готов'):t('Not ready','Не готов'))}>{rep.id===p.leader?'L':rep.role==='learner'?'N':rep.role==='outgoing_voter'?'O':rep.role==='unknown'?'?':'R'}<span className="topology-replica-id">{rep.id}</span></span>)}</div></div>)}</div>
+    <RegionRoutingEvidence region={r}/><footer>{r.partitions.length} {t('shards','шард.')} · {countNodes(r)} {t('nodes','узлов')} · RF{replicationFactor(r)}</footer></>}
   </article>;
   return <section className="bench-topology" aria-label={t('Actual cluster topology','Фактическая топология кластера')}>
-    <div className="topology-title"><span><ShieldCheck size={15} aria-hidden="true"/>{frozen?t('Topology at run start','Топология на старте прогона'):t('Control Plane topology','Топология Control Plane')}</span><small>{topology.ready?(frozen?t('Ready at start','Готова на старте'):t('Ready','Готова')):t('Not ready','Не готова')} · rev {topology.revision}{topology.routing_mode&&` · ${topology.routing_mode==='fixed'?t('Fixed','Fixed'):t('Virtual buckets','Virtual buckets')}`}{topology.routing_revision!==undefined&&` rev ${topology.routing_revision}`} · {topology.partition_count} {t('shards','шард.')}</small></div>
+    <div className="topology-title"><span><ShieldCheck size={15} aria-hidden="true"/>{frozen?t('Topology at run start','Топология на старте прогона'):t('Control Plane topology','Топология Control Plane')}</span><small>{topology.ready?(frozen?t('Ready at start','Готова на старте'):t('Ready','Готова')):t('Not ready','Не готова')} · rev {safeRevision(topology.revision)??t('see source','см. JSON')}{topology.routing_mode&&` · ${topology.routing_mode==='fixed'?t('Fixed','Fixed'):t('Virtual buckets','Virtual buckets')}`}{topology.routing_revision!==undefined&&` rev ${safeRevision(topology.routing_revision)??t('see source','см. JSON')}`} · {topology.partition_count} {t('shards','шард.')}</small></div>
     {topology.error&&<p role="alert">{topology.error}</p>}
     {master?regionCard(master):null}
     {followers.length>0&&<div className="topology-slaves" style={{gridTemplateColumns:`repeat(${followers.length}, minmax(0,1fr))`}}>{followers.map(r=>{
@@ -171,7 +197,7 @@ export function CacheTopologyBlock({topology,delays,change,disabled=false,frozen
     </button>
     <dialog className="cache-topology-dialog" id={id} ref={dialog} aria-labelledby={id+'-title'} onClose={()=>{setOpened(false);trigger.current?.focus();}} onClick={e=>{if(e.target===dialog.current)dialog.current?.close();}}>
       <div className="cache-dialog-inner">
-        <header className="cache-dialog-header"><div><span className="cache-dialog-mark"><Layers3 size={22} aria-hidden="true"/></span><div><h2 id={id+'-title'}>OraCache <span>{t('Topology','Топология')}</span></h2><p>{frozen?t('Run-start snapshot · Control Plane','Снимок на старте прогона · Control Plane'):t('Actual cluster · Control Plane','Фактический кластер · Control Plane')}{regions.length>0?` · rev ${topology?.revision}`:''}</p></div></div><button type="button" className="cache-dialog-close" aria-label={t('Close topology','Закрыть топологию')} onClick={()=>dialog.current?.close()}><X size={20} aria-hidden="true"/></button></header>
+        <header className="cache-dialog-header"><div><span className="cache-dialog-mark"><Layers3 size={22} aria-hidden="true"/></span><div><h2 id={id+'-title'}>OraCache <span>{t('Topology','Топология')}</span></h2><p>{frozen?t('Run-start snapshot · Control Plane','Снимок на старте прогона · Control Plane'):t('Actual cluster · Control Plane','Фактический кластер · Control Plane')}{regions.length>0?` · rev ${safeRevision(topology?.revision)??t('see source','см. JSON')}`:''}</p></div></div><button type="button" className="cache-dialog-close" aria-label={t('Close topology','Закрыть топологию')} onClick={()=>dialog.current?.close()}><X size={20} aria-hidden="true"/></button></header>
         <div className="cache-dialog-content">
           {regions.length>0&&<div className="cache-dialog-stats"><span><strong>{regions.length}</strong>{t('Regions','Регионов')}</span><span><strong>{topology?.partition_count}</strong>{t('Shards / region','Шардов / регион')}</span><span><strong>{totalGateway}</strong>Gateway</span><span><strong>{regions.reduce((sum,r)=>sum+countNodes(r),0)}</strong>Storage Node</span></div>}
           {targets.length>0&&<div className="cache-repl-settings"><div><strong>{t('Replication RTT','RTT репликации')}</strong><small>{frozen?t('Applied during this run','Зафиксировано для текущего прогона'):disabled?t('Settings locked','Настройки заблокированы'):t('Next run · enter each slave delay below','Следующий прогон · задайте RTT каждого slave ниже')}</small></div><label>{t('Replication profile','Профиль репликации')}<select aria-label={t('Replication profile','Профиль репликации')} value={preset} disabled={disabled} onChange={e=>{if(e.target.value!=='custom')setPreset(Number(e.target.value));}}><option value="0">{t('Local · 0 ms','Локальный · 0 мс')}</option><option value="40">{t('Regional · 40 ms','Региональный · 40 мс')}</option><option value="120">{t('Cross-region · 120 ms','Межрегиональный · 120 мс')}</option><option value="custom" disabled>{t('Custom links','Свои задержки')}</option></select></label></div>}
@@ -200,7 +226,7 @@ export function ReplicationMonitor({run,network,starting=false}:{run?:Run;networ
       <small>{t('Master write ACK','Подтверждение записи master')}</small><strong>{ack?measured(ack.success,ack.p95_ms):'—'} <span>{t('ms','мс')} p95</span></strong>
       <dl><dt>{t('Confirmed','Подтверждено')}</dt><dd>{ack?`${fmt(locale,ack.success)} / ${fmt(locale,ack.attempted)}`:'—'}</dd><dt>{t('Errors','Ошибки')}</dt><dd>{ack?fmt(locale,ack.errors):'—'}</dd>{!!ack?.cancelled&&<><dt>{t('Cancelled','Прервано')}</dt><dd>{ack.cancelled}</dd></>}<dt>p50</dt><dd>{ack?measured(ack.success,ack.p50_ms):'—'} {t('ms','мс')}</dd><dt>p99</dt><dd>{ack?measured(ack.success,ack.p99_ms):'—'} {t('ms','мс')}</dd></dl>{plan&&<div className="replication-connect-fact"><span>{t('gRPC connection setup','Подключение gRPC')}</span><strong>{plan.connect_ms===undefined?'—':fmt(locale,plan.connect_ms,2)+' '+t('ms','мс')}</strong><small>{t('Before the timed writes','До измеряемых записей')}</small></div>}
     </aside></div>
-    <div className="replication-measurements">{run?.topology&&<small className="replication-topology-snapshot">{t('Measured topology','Топология замера')}: {run.topology.regions.length} {t('regions','регионов')} · {run.topology.partition_count} {t('shards per region','шардов/регион')} · rev {run.topology.revision}</small>}<div className="replication-chart-heading"><h3>{t('Observed delivery after master ACK','Наблюдаемая доставка после ACK master')}</h3><div className="instrument-options" role="group" aria-label={t('Lag percentile','Перцентиль задержки доставки')}>{(['p50_ms','p95_ms','p99_ms'] as const).map(p=><button key={p} type="button" aria-pressed={p===percentile} onClick={()=>setPercentile(p)}>{p.slice(0,3)}</button>)}</div></div>
+    <div className="replication-measurements">{run?.topology&&<small className="replication-topology-snapshot">{t('Measured topology','Топология замера')}: {run.topology.regions.length} {t('regions','регионов')} · {run.topology.partition_count} {t('shards per region','шардов/регион')} · rev {safeRevision(run.topology.revision)??t('see source','см. JSON')} <TopologyObservationBadge run={run}/></small>}<div className="replication-chart-heading"><h3>{t('Observed delivery after master ACK','Наблюдаемая доставка после ACK master')}</h3><div className="instrument-options" role="group" aria-label={t('Lag percentile','Перцентиль задержки доставки')}>{(['p50_ms','p95_ms','p99_ms'] as const).map(p=><button key={p} type="button" aria-pressed={p===percentile} onClick={()=>setPercentile(p)}>{p.slice(0,3)}</button>)}</div></div>
       {!results.length?<p className="plot-caption">{t('No completed replication observations yet.','Пока нет завершённых измерений репликации.')}</p>:results.map(r=><div className="replication-chart-row" key={r.region}><b>{r.region}<small className="replication-measured-rtt">{t('Run RTT','RTT прогона')} +{fmt(locale,run?.settings.network?.replication_rtt_ms?.[r.region]??0)} {t('ms','мс')}</small></b><div className="replication-chart-track" aria-hidden="true">{r.delivered>0&&<div style={{transform:`scaleX(${Math.min(1,r[percentile]/max)})`}}/>}</div><strong>{measured(r.delivered,r[percentile])} {t('ms','мс')}</strong><small>{fmt(locale,r.delivered)}/{fmt(locale,r.attempted)} {t('delivered','доставлено')}</small></div>)}
       <p className="plot-caption">{results.some(r=>r.delivered>0)&&<>{percentile.slice(0,3)+t('. Scale: 0–','. Шкала: 0–')}{fmt(locale,max,1)} {t('ms.','мс.')} </>}{t('A strictly local slave read observes the value; this is not network RTT.','Значение проверяется локальным чтением slave; это не сетевая RTT.')}{plan&&' '+t(`Poll interval ${plan.poll_interval_ms} ms; deadline ${plan.slave_deadline_ms} ms per slave.`,`Интервал опроса ${plan.poll_interval_ms} мс; таймаут ${plan.slave_deadline_ms} мс на slave.`)}{results.some(r=>r.delivered>0&&r.delivered<20)&&' '+t('Small sample: p95 and p99 describe near-maximum observed values.','Малая выборка: p95 и p99 характеризуют почти максимальные наблюдения.')}</p>
     </div>
