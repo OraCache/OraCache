@@ -23,10 +23,6 @@ COPY cmd/oracache ./cmd/oracache
 WORKDIR /src/cmd/oracache
 RUN go build -trimpath -o /out/oractl . && ln -s oractl /out/oracache
 
-FROM build AS build-loadgen
-COPY cmd/storage-load ./cmd/storage-load
-RUN go build -trimpath -o /storage-load ./cmd/storage-load
-
 FROM scratch AS oracache
 COPY --from=build-oracache /out/ /
 COPY --chown=65532:65532 --from=build-oracache /state/ /state/
@@ -36,8 +32,3 @@ FROM alpine:3.23 AS oractl
 RUN apk add --no-cache jq wget
 COPY --from=build-oractl /out/ /usr/local/bin/
 CMD ["sleep", "infinity"]
-
-FROM scratch AS loadgen
-COPY --from=build-loadgen /storage-load /storage-load
-USER 65532:65532
-ENTRYPOINT ["/storage-load"]

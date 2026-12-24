@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        image: [oracache, oractl, loadgen]
+        image: [oracache, oractl]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -44,7 +44,7 @@ jobs:
       packages: write
     strategy:
       matrix:
-        image: [oracache, oractl, loadgen]
+        image: [oracache, oractl]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
