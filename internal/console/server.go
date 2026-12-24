@@ -172,6 +172,7 @@ func (s *Server) Handler(assets fs.FS) (http.Handler, error) {
 	mux.HandleFunc("POST /api/v1/benchmark/runs", s.limit(s.benchmark))
 	mux.HandleFunc("GET /api/v1/benchmark/profiles/{id}", s.limit(s.benchmark))
 	mux.HandleFunc("POST /api/v1/benchmark/profiles/{id}", s.limit(s.benchmark))
+	mux.HandleFunc("POST /api/v1/benchmark/profile-freshness", s.limit(s.benchmark))
 	mux.HandleFunc("POST /api/v1/data/{method}", s.limit(s.data))
 	mux.HandleFunc("POST /api/v1/compare", s.limit(s.compare))
 	mux.HandleFunc("POST /api/v1/profile/{direction}", s.limit(convertProfile))

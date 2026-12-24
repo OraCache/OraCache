@@ -1,3 +1,4 @@
+import { ProfileFreshness } from './benchmark-freshness';
 import { experimentScenario, recordedTopologyKey } from './benchmark-repeatability';
 import type { LatencyDistribution } from './benchmark-latency';
 import { useEffect, useRef, useState } from 'react';
@@ -185,6 +186,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
   const [profileView, setProfileView] = useState<View>('overview');
   const [mode, setMode] = useState<'direct' | 'cache'>('cache');
   const [reading, setReading] = useState(false);
+  const [freshnessBusy,setFreshnessBusy]=useState(false);
   const [profile, setProfile] = useState<{ value: unknown; source: string; selects: string; view: View; id:number; bodyBytes:number; cacheKey?:string; region?:string }>();
   const [profileError, setProfileError] = useState('');
   const active = starting || run?.state === 'running';
@@ -265,7 +267,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
     return ()=>{disposed=true;controller.abort();clearTimeout(timer);};
   },[enabled,active]);
   function reuseSettings(record:Run) {
-    if(settingsLocked||reading||!topology)return;
+    if(settingsLocked||reading||freshnessBusy||!topology)return;
     const saved=record.settings.network??localNetwork;
     const targets=topology.replication_targets??[];
     const recordedTargets=Object.keys(saved.replication_rtt_ms??{});
@@ -282,6 +284,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
     setStartError('');
   }
   async function start() {
+    if(active||reading||freshnessBusy||!run||error||!valid||!available)return;
     requestEpoch.current++;
     setStarting(true); setStartError('');
     try {
@@ -310,6 +313,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
     }
   }
   async function inspect() {
+    if(active||reading||freshnessBusy)return;
     setReading(true); setProfileError(''); setProfile(undefined);
     try {
       const res = await fetch(`/api/v1/benchmark/profiles/${profileID}?mode=${mode}&view=${profileView}`);
@@ -339,7 +343,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
   const draft: Run = {state:'idle',phase:'idle',completed:0,total:0,results:[],settings:{...settings,scenario}};
   const diagram=<NetworkDiagram network={settings.network??localNetwork} run={observedRun} topology={currentTopology} scenario={scenario} change={network=>setSettings(s=>({...s,network}))} disabled={settingsLocked}/>;
   return <div className="stack benchmark-page">
-    <Heading title={t("Cache Benchmark", "Тестирование кэша")} caption={scenario==='replication'?t('Independent regional delivery measurements via gRPC','Независимые замеры межрегиональной доставки gRPC'):t('PostgreSQL and OraCache on the same HTTP workload','PostgreSQL и OraCache под одинаковой HTTP-нагрузкой')} icon={<BarChart3 size={24} />} action={enabled&&<><ReportButton run={observedRun}/><RunJournal current={run} prepare={reuseSettings} canPrepare={!settingsLocked&&!reading&&!!topology}/></>}/>
+    <Heading title={t("Cache Benchmark", "Тестирование кэша")} caption={scenario==='replication'?t('Independent regional delivery measurements via gRPC','Независимые замеры межрегиональной доставки gRPC'):t('PostgreSQL and OraCache on the same HTTP workload','PostgreSQL и OraCache под одинаковой HTTP-нагрузкой')} icon={<BarChart3 size={24} />} action={enabled&&<><ReportButton run={observedRun}/><RunJournal current={run} prepare={reuseSettings} canPrepare={!settingsLocked&&!reading&&!freshnessBusy&&!!topology}/></>}/>
     {!enabled ? <Panel title={t("Profile demo environment", "Демонстрационный стенд профилей")}><Empty>{config ? t('Benchmark services are not configured. Launch the profile demo stack to enable this page.', 'Сервисы тестирования не настроены. Запустите демонстрационный стенд профилей.') : t('Waiting for console configuration…', 'Ожидание конфигурации консоли…')}</Empty></Panel> : <>
       <div className="bench-launch">
         <div className="bench-experiment" role="group" aria-label={t('Experiment','Эксперимент')}>
@@ -358,7 +362,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
             onChange={e=>setSettings(s=>({...s,rps:e.target.valueAsNumber}))}/></label>
           </>:<label>{t('Sequential writes','Последовательных записей')}<input type="number" min={1} max={100} step={1} required value={Number.isNaN(writes)?'':writes} disabled={settingsLocked} onChange={event=>setWrites(event.target.valueAsNumber)}/></label>}
           {run?.state==='running'?<button type="button" className="bench-stop" disabled={!run.id||stopping} onClick={()=>{void stop();}}><Square size={15} aria-hidden="true"/>{stopping?t('Stopping…','Остановка…'):t('Stop run','Остановить прогон')}</button>:
-          <button type="submit" className="primary" disabled={!valid || !available || active || reading || !run || !!error}><Play size={16} aria-hidden="true"/>{active ? t('Running…', 'Выполняется…') : scenario==='replication'?t('Measure replication','Проверить репликацию'):t('Compare modes', 'Сравнить режимы')}</button>}
+          <button type="submit" className="primary" disabled={!valid || !available || active || reading || freshnessBusy || !run || !!error}><Play size={16} aria-hidden="true"/>{active ? t('Running…', 'Выполняется…') : scenario==='replication'?t('Measure replication','Проверить репликацию'):t('Compare modes', 'Сравнить режимы')}</button>}
         </form>
         <small id="bench-concurrency-help" className="bench-concurrency-help">{scenario==='replication'?t('One write at a time; each slave is probed locally for the confirmed value. No profile/DB traffic.','Записи последовательно; каждый slave проверяется локальным чтением подтверждённого значения. Без запросов в профили и БД.'):unlimited?t('Each free slot starts another request immediately, up to 32 simultaneous requests.','Каждый свободный слот сразу отправляет следующий запрос. Не более 32 запросов одновременно.'):t('Concurrent requests = maximum in flight; total dispatch is capped at the target RPS.','Параллельные запросы — максимум одновременно. Общая частота отправки — не выше заданного RPS.')}</small>
         {prepared&&experimentScenario(prepared.source)===scenario&&<div className="benchmark-draft-banner" role="status"><RotateCcw size={16} aria-hidden="true"/><div><strong>{t('Draft from run','Черновик из прогона')} #{prepared.source.id?.slice(0,8)}</strong><small>{t('Review and start manually.','Проверьте настройки и запустите вручную.')} {sameDraftTopology?t('Recorded topology matches the current snapshot.','Текущая топология совпадает с зафиксированной.'):t('Current topology is different or unverified; deployment is unchanged.','Текущая топология отличается или не подтверждена; развёртывание не менялось.')}
@@ -388,15 +392,16 @@ export function BenchmarkPage({ config }: { config?: Config }) {
       </div></details>
       <details className="bench-disclosure"><summary><span>{t('Inspect a profile','Просмотр профиля')}</span><small>{t('Manual HTTP request','Ручной HTTP-запрос')}</small></summary>
         <form className="benchmark-profile" onSubmit={e => { e.preventDefault(); void inspect(); }}>
-          <label>{t("Profile ID", "ID профиля")}<input type="number" min={1} max={10000} required value={Number.isNaN(profileID) ? '' : profileID} disabled={active || reading} onChange={e => setProfileID(e.target.valueAsNumber)} /></label>
-          <label>{t("Profile view", "Вид профиля")}<select value={profileView} disabled={active || reading} onChange={e => setProfileView(e.target.value as View)}><option value="overview">{t("Profile overview", "Расширенный профиль")}</option><option value="basic">{t("Basic profile", "Базовый профиль")}</option></select></label>
-          <label>{t("Read path", "Путь чтения")}<select value={mode} disabled={active || reading} onChange={e => setMode(e.target.value as 'direct' | 'cache')}><option value="direct">{t("Direct PostgreSQL", "Напрямую в PostgreSQL")}</option><option value="cache">{t("Via OraCache", "Через OraCache")}</option></select></label>
-          <button disabled={active || reading || !run || !!error || !Number.isInteger(profileID) || profileID < 1 || profileID > 10000}><Search size={16} />{t("Read profile", "Прочитать профиль")}</button>
+          <label>{t("Profile ID", "ID профиля")}<input type="number" min={1} max={10000} required value={Number.isNaN(profileID) ? '' : profileID} disabled={active || reading || freshnessBusy} onChange={e => setProfileID(e.target.valueAsNumber)} /></label>
+          <label>{t("Profile view", "Вид профиля")}<select value={profileView} disabled={active || reading || freshnessBusy} onChange={e => setProfileView(e.target.value as View)}><option value="overview">{t("Profile overview", "Расширенный профиль")}</option><option value="basic">{t("Basic profile", "Базовый профиль")}</option></select></label>
+          <label>{t("Read path", "Путь чтения")}<select value={mode} disabled={active || reading || freshnessBusy} onChange={e => setMode(e.target.value as 'direct' | 'cache')}><option value="direct">{t("Direct PostgreSQL", "Напрямую в PostgreSQL")}</option><option value="cache">{t("Via OraCache", "Через OraCache")}</option></select></label>
+          <button disabled={active || reading || freshnessBusy || !run || !!error || !Number.isInteger(profileID) || profileID < 1 || profileID > 10000}><Search size={16} />{t("Read profile", "Прочитать профиль")}</button>
         </form>
         <p className="benchmark-note benchmark-profile-note">{t("Manual cache reads use their own namespace. Repeat a read to observe MISS → HIT. Inspection is disabled during comparison to keep database counts isolated.", "Ручные чтения используют отдельное пространство ключей. Повторите чтение для перехода MISS → HIT. Просмотр отключён во время сравнения для чистоты счётчиков БД.")}</p>
         {profileError && <Problem>{problemText(profileError, lang)}</Problem>}
         {profile && <div className="benchmark-profile-result"><div className="row"><Badge label={sourceName(profile.source,t)} tone={profile.source === "hit" ? "good" : "neutral"} /><strong>#{profile.id} · {viewName(profile.view, t)}</strong><strong>{t("SQL SELECTs:","SQL SELECT:")} {profile.selects}</strong>{manualKeyLink(profile.cacheKey,profile.region)&&<Link className="button subtle benchmark-inspect-key" to={manualKeyLink(profile.cacheKey,profile.region)!}>{t('Inspect cached key','Открыть ключ в кэше')}<ArrowRight size={14} aria-hidden="true"/></Link>}</div><DemoProfileSummary value={profile.value} bodyBytes={profile.bodyBytes}/><details className="profile-raw-json"><summary>{t('Complete JSON response','Полный JSON-ответ')}</summary><pre tabIndex={0} role="region" aria-label={t('Profile JSON response','JSON-ответ профиля')}>{JSON.stringify(profile.value, null, 2)}</pre></details></div>}
       </details>
+      <ProfileFreshness disabled={active||reading||!run||!!error} onBusy={setFreshnessBusy}/>
     </>}
   </div>;
 }

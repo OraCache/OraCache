@@ -11,11 +11,9 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	"google.golang.org/grpc"
@@ -77,7 +75,7 @@ const (
 
 type repository interface {
 	read(context.Context, int, view) ([]byte, error)
-	update(context.Context, string) error
+	update(context.Context, string, *string) error
 	stats(context.Context) (databaseStats, error)
 	ready(context.Context) error
 }
@@ -96,13 +94,22 @@ func (p *postgres) read(ctx context.Context, id int, v view) ([]byte, error) {
 	err := p.db.QueryRowContext(ctx, query, id).Scan(&payload)
 	return payload, err
 }
-func (p *postgres) update(ctx context.Context, city string) error {
-	r, err := p.db.ExecContext(ctx, "UPDATE profiles SET city=$1 WHERE id=1", city)
+func (p *postgres) update(ctx context.Context, city string, expected *string) error {
+	query := "UPDATE profiles SET city=$1 WHERE id=1"
+	args := []any{city}
+	if expected != nil {
+		query += " AND city=$2"
+		args = append(args, *expected)
+	}
+	r, err := p.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
 	n, err := r.RowsAffected()
 	if err == nil && n != 1 {
+		if expected != nil {
+			return errCityChanged
+		}
 		return sql.ErrNoRows
 	}
 	return err
@@ -158,6 +165,7 @@ func (s *service) handler() http.Handler {
 	mux.HandleFunc("GET /stats", s.stats)
 	mux.HandleFunc("GET /profiles/{id}", s.profile)
 	mux.HandleFunc("POST /profiles/1", s.update)
+	mux.HandleFunc("POST /profiles/1/freshness", s.freshness)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -308,14 +316,8 @@ func (s *service) read(ctx context.Context, id int, mode, ns string, v view) ([]
 	}
 }
 func (s *service) update(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		City string `json:"city"`
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, 2048)
-	d := json.NewDecoder(r.Body)
-	d.DisallowUnknownFields()
-	if d.Decode(&req) != nil || !errors.Is(d.Decode(new(json.RawMessage)), io.EOF) || strings.TrimSpace(req.City) == "" || utf8.RuneCountInString(req.City) > 100 {
-		fail(w, 400, "Expected a city of 1–100 characters")
+	req, ok := decodeCityChange(w, r, false)
+	if !ok {
 		return
 	}
 	s.manual.Lock()
@@ -324,14 +326,15 @@ func (s *service) update(w http.ResponseWriter, r *http.Request) {
 	// persistent dirty HIT cannot survive. No concurrent reader can refill
 	// until the UPDATE finishes. If deletion fails, do not change the DB.
 	// This demonstration deliberately supports just one profile-service replica.
-	for _, v := range []view{basicView, overviewView} {
-		res, err := s.cache.Delete(r.Context(), &pb.DeleteRequest{Key: cacheKey("manual", 1, v)})
-		if err != nil || (res.GetStatus() != pb.DeleteStatus_DELETE_STATUS_DELETED && res.GetStatus() != pb.DeleteStatus_DELETE_STATUS_NOT_FOUND) {
-			fail(w, 503, "Invalidation failed; profile was not updated")
+	if _, ok := s.deleteManualKeys(r.Context()); !ok {
+		fail(w, 503, "Invalidation failed; profile was not updated")
+		return
+	}
+	if err := s.repo.update(r.Context(), req.City, req.ExpectedCity); err != nil {
+		if errors.Is(err, errCityChanged) {
+			fail(w, 409, "Profile city changed; refresh the current profile")
 			return
 		}
-	}
-	if err := s.repo.update(r.Context(), req.City); err != nil {
 		fail(w, 503, "Profile update failed")
 		return
 	}

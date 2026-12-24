@@ -384,3 +384,34 @@ database warm state remain uncontrolled. A/B comparisons of different WAN or
 topology may still report descriptive differences with the same proven workload;
 they do not count as repetitions of identical recorded conditions.
 See [NIST on medians](https://www.itl.nist.gov/div898/handbook/eda/section3/eda351.htm).
+
+### Explicit profile freshness proof
+
+A separate, opt-in manual section verifies cache-aside invalidation for synthetic
+profile **#1**, excluded from every measured load trace. It first reads the
+current city. After an operator enters a *different* city and explicitly submits
+the change, `POST /api/v1/benchmark/profile-freshness` accepts
+`{"expected_city":"old city","city":"new city"}`. The profile service holds its
+single-process manual lock for the entire bounded three-second proof. The Console
+serializes starts and manual requests and rejects it during an active benchmark.
+There is no background job, automatic retry or silent restoration.
+
+For each basic and overview view, the proof records a real direct response,
+cache read/fill, and repeated HIT before the update. Both manual cache keys are
+invalidated before a conditional SQL update of ID 1 (expected city must still
+match). Afterwards it observes direct → MISS/one SELECT → HIT/zero SELECT in
+each view; the SHA-256 and length match the corresponding full direct payload.
+The report includes individual observed sources, application SELECT counts,
+payload digests, key deletion statuses, timestamps and acknowledged mutation state.
+A partial failure or lost database acknowledgement is explicit and never
+presented as success. Read the actual current city again before retrying when
+the update status is unknown. The UI can prepare the previous city, but restoring
+it is another explicit conditional edit. The proof uses the profile service's
+primary Gateway path, not a local-only slave read; it is not a guarantee of
+instantaneous inter-regional freshness. The demo assumes one profile-service/Console
+instance and no uncontrolled writes to the synthetic fixture.
+
+The ordinary `POST /profiles/1` demo update remains compatible and additionally
+accepts optional `expected_city`. This is not a production cache/membership
+mutation or a change to OraCache core. The report is exportable independently
+from benchmark latency/SQL counters.

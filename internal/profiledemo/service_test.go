@@ -25,7 +25,13 @@ func (r *fakeRepo) read(_ context.Context, id int, v view) ([]byte, error) {
 	}
 	return []byte(fmt.Sprintf(`{"id":%d,"city":%q}`, id, r.city)), nil
 }
-func (r *fakeRepo) update(_ context.Context, city string) error { r.city = city; return nil }
+func (r *fakeRepo) update(_ context.Context, city string, expected *string) error {
+	if expected != nil && r.city != *expected {
+		return errCityChanged
+	}
+	r.city = city
+	return nil
+}
 func (r *fakeRepo) stats(context.Context) (databaseStats, error) {
 	return databaseStats{Calls: r.reads, Work: postgresWork{ExecutionMS: float64(r.reads) * 0.75, SharedHits: r.reads * 3, Rows: r.reads, StatsReset: "test-epoch"}}, nil
 }

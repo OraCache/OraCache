@@ -46,6 +46,10 @@ func TestBenchmarkProxyBoundary(t *testing.T) {
 	count := 0
 	profiles := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		count++
+		if r.Method == http.MethodPost && r.URL.Path == "/profiles/1/freshness" {
+			respond(w, 200, map[string]string{"state": "verified", "mutation_state": "applied"})
+			return
+		}
 		if r.URL.Path != "/profiles/1" || r.URL.Query().Get("namespace") != "manual" || r.URL.Query().Get("mode") != "cache" || r.URL.Query().Get("view") != "overview" || r.URL.Query().Has("other") {
 			t.Errorf("unexpected profile request %s", r.URL.String())
 		}
@@ -86,9 +90,11 @@ func TestBenchmarkProxyBoundary(t *testing.T) {
 	invoke(http.MethodGet, "/api/v1/benchmark/runs/bad", "", 400)
 	invoke(http.MethodPost, "/api/v1/benchmark/runs/bad/cancel", "{}", 400)
 	invoke(http.MethodPost, "/api/v1/benchmark/runs/"+strings.Repeat("a", 32)+"/cancel", "{}", 202)
+	invoke(http.MethodPost, "/api/v1/benchmark/profile-freshness", `{"city":"B","expected_city":"A"}`, 200)
 	invoke(http.MethodPost, "/api/v1/benchmark/runs", "{}", 202)
+	invoke(http.MethodPost, "/api/v1/benchmark/profile-freshness", `{"city":"C","expected_city":"B"}`, 409)
 	invoke(http.MethodGet, "/api/v1/benchmark/profiles/1?mode=cache", "", 409)
-	if count != 1 {
+	if count != 2 {
 		t.Fatalf("unexpected upstream profile requests %d", count)
 	}
 }

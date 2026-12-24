@@ -41,7 +41,11 @@ func (s *Server) benchmark(w http.ResponseWriter, r *http.Request) {
 		defer s.benchmarkMu.Unlock()
 		endpoint += "/runs"
 	default:
+		freshness := r.URL.Path == "/api/v1/benchmark/profile-freshness"
 		id, err := strconv.Atoi(r.PathValue("id"))
+		if freshness {
+			id, err = 1, nil
+		}
 		if err != nil || id < 1 || id > 10000 || (r.Method == http.MethodPost && id != 1) {
 			fail(w, http.StatusBadRequest, "Invalid demo profile ID")
 			return
@@ -73,7 +77,9 @@ func (s *Server) benchmark(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		endpoint = strings.TrimRight(s.cfg.ProfilesURL, "/") + "/profiles/" + strconv.Itoa(id)
-		if r.Method == http.MethodGet {
+		if freshness {
+			endpoint += "/freshness"
+		} else if r.Method == http.MethodGet {
 			endpoint += "?mode=" + mode + "&namespace=manual&view=" + view
 		}
 	}
