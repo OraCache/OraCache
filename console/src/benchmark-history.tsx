@@ -1,4 +1,6 @@
-import { completeEvidence, sameRequestPlan } from './benchmark-repeatability';
+import { RawRunDownload } from './benchmark-export-controls';
+import { sameRequestPlan, safeRevision } from './benchmark-repeatability';
+import { comparableRuns, comparisonDelta, comparisonRows } from './benchmark-comparison';
 import { RepeatabilityPanel } from './benchmark-repeatability-panel';
 export { sameRequestPlan } from './benchmark-repeatability';
 import { LatencyDistributionPanel } from './benchmark-distribution';
@@ -9,12 +11,11 @@ import { useQuery } from './api';
 import type { Result, Run } from './benchmark';
 import type { Metric } from './benchmark-plot';
 import { BenchmarkResults } from './benchmark-results';
-import { ReportButton } from './benchmark-report';
+import { RecordSetDownloads, ReportButton } from './benchmark-report';
 import { PhaseTimeline } from './benchmark-timeline';
 import { ReplicationTrace } from './benchmark-replication-trace';
 import { patternName, WorkloadPlanSummary } from './benchmark-workload';
-import { PGWorkPanel, pgWorkValue } from './benchmark-pgwork';
-import { modes, phaseLabel } from './benchmark-chart-utils';
+import { PGWorkPanel } from './benchmark-pgwork';
 import { problemText, useI18n, type Translate } from './i18n';
 import { Badge, Empty, Problem, Table } from './ui';
 
@@ -51,44 +52,18 @@ function RunFacts({run}:{run:Run}) {
       <div><dt>{scenario(run)==='read'?t('HTTP link RTT','RTT клиент / кэш / БД'):t('HTTP RTT (not used)','RTT HTTP (не используется)')}</dt><dd>{network?`${network.client_rtt_ms} / ${network.cache_rtt_ms} / ${network.db_rtt_ms} ${t('ms','мс')}`:'—'}</dd></div>
     </dl>
     {Object.keys(network?.replication_rtt_ms??{}).length>0&&<div className="archive-replication-context">{Object.entries(network?.replication_rtt_ms??{}).map(([id,ms])=><span key={id}>{id} <b>+{ms} {t('ms','мс')}</b></span>)}</div>}
-    {regional.length>0&&<details className="archive-topology"><summary><Layers3 size={14} aria-hidden="true"/>{t('Recorded topology','Топология на момент замера')} · rev {topology?.revision}</summary>
+    {regional.length>0&&<details className="archive-topology"><summary><Layers3 size={14} aria-hidden="true"/>{t('Recorded topology','Топология на момент замера')} · rev {safeRevision(topology?.revision)??t('see source','см. JSON')}</summary>
       {regional.map(r=><div key={r.id}><strong>{r.id}</strong><small>{r.role} · {r.gateways.length} GW · {r.partitions.length} {t('shards','шард.')}</small><span>{r.partitions.map(p=>`P${p.id}: ${p.replicas.length} ${t('replicas','репл.')}`).join(' · ')}</span></div>)}
     </details>}
   </section>;
 }
 
-type CompareRow={label:string;unit:string;a:number|undefined;b:number|undefined;lower?:boolean};
-function comparisonRows(a:Run,b:Run,t:Translate):CompareRow[] {
-  const ms=t('ms','мс');
-  if(scenario(a)==='replication') {
-    const targets=[...new Set([...(a.replication_results??[]).map(r=>r.region),...(b.replication_results??[]).map(r=>r.region)])];
-    const get=(r:Run,id:string)=>r.replication_results?.find(x=>x.region===id);
-    return [
-      {label:t('Master ACK p95','p95 подтверждения master'),unit:ms,a:a.write_ack?.success?a.write_ack.p95_ms:undefined,b:b.write_ack?.success?b.write_ack.p95_ms:undefined,lower:true},
-      {label:t('Confirmed writes','Подтверждённые записи'),unit:'',a:a.write_ack?.success,b:b.write_ack?.success,lower:false},
-      ...targets.flatMap(region=>[
-        {label:`${region} · RTT`,unit:ms,a:a.settings.network?.replication_rtt_ms?.[region],b:b.settings.network?.replication_rtt_ms?.[region]},
-        {label:`${region} · ${t('delivery p95','доставка p95')}`,unit:ms,a:get(a,region)?.delivered?get(a,region)?.p95_ms:undefined,b:get(b,region)?.delivered?get(b,region)?.p95_ms:undefined,lower:true},
-        {label:`${region} · ${t('delivered','доставлено')}`,unit:'',a:get(a,region)?.delivered,b:get(b,region)?.delivered,lower:false},
-      ]),
-    ];
-  }
-  return modes.flatMap(mode=>[
-    {label:`${phaseLabel(mode,t)} · HTTP p95`,unit:ms,a:latency(a,mode),b:latency(b,mode),lower:true},
-    {label:`${phaseLabel(mode,t)} · RPS`,unit:'RPS',a:findPhase(a,mode)?.rps,b:findPhase(b,mode)?.rps,lower:false},
-    {label:`${phaseLabel(mode,t)} · SQL SELECT`,unit:'',a:findPhase(a,mode)?.pg_selects,b:findPhase(b,mode)?.pg_selects,lower:true},
-    ...(a.results?.some(r=>r.pg_work)||b.results?.some(r=>r.pg_work)?[
-      {label:`${phaseLabel(mode,t)} · PG exec / 100`,unit:ms,a:pgWorkValue(findPhase(a,mode),'execution'),b:pgWorkValue(findPhase(b,mode),'execution'),lower:true},
-      {label:`${phaseLabel(mode,t)} · ${t('PG buffers / 100','PG буферы / 100')}`,unit:'',a:pgWorkValue(findPhase(a,mode),'buffers'),b:pgWorkValue(findPhase(b,mode),'buffers'),lower:true},
-    ]:[]),
-  ]);
-}
 
 /** Compare recorded absolute values; suppress deltas for incomplete or different request plans. */
 export function RunComparison({selected,comparison}:{selected:Run;comparison:Run}) {
   const {t,locale}=useI18n();
   const same=sameRequestPlan(selected,comparison);
-  const valid=same&&completeEvidence(selected)&&completeEvidence(comparison);
+  const valid=comparableRuns(selected,comparison);
   const display=(value:number|undefined,unit:string)=>value===undefined?'—':num(locale,value)+(unit?' '+unit:'');
   return <section className="archive-comparison">
     <h3>{t('Compare recorded runs','Сравнение сохранённых прогонов')}</h3>
@@ -96,11 +71,12 @@ export function RunComparison({selected,comparison}:{selected:Run;comparison:Run
     <p className={valid?'archive-comparison-note':'archive-comparison-note warn'}>{!same?t('Different or unverified request plans: absolute values only.','Параметры нагрузки отличаются или не подтверждены: только абсолютные значения.'):!valid?t('At least one run is incomplete or invalid: no relative conclusion.','Хотя бы один прогон неполный или невалидный: без относительного вывода.'):t('Same request plan; WAN, placement and machine load may differ. Delta is selected A relative to B, not proof of causation.','План нагрузки совпадает; WAN, размещение и нагрузка машины могут отличаться. Δ — A относительно B, не доказательство причинности.')}</p>
     <Table heads={[t('Metric','Метрика'),`A · #${shortID(selected)}`,`B · #${shortID(comparison)}`,'Δ A/B']}>
       {comparisonRows(selected,comparison,t).map(row=>{
-        const delta=valid&&row.lower!==undefined&&row.a!==undefined&&row.b!==undefined&&row.b>0?(row.a/row.b-1)*100:undefined;
+        const delta=comparisonDelta(row,valid);
         const good=delta!==undefined&&delta!==0&&(row.lower?delta<0:delta>0);
         return <tr key={row.label}><th scope="row">{row.label}</th><td>{display(row.a,row.unit)}</td><td>{display(row.b,row.unit)}</td><td className={delta===undefined||delta===0?'':good?'green':'amber'}>{delta===undefined?'—':`${delta>0?'+':''}${num(locale,delta,1)}%`}</td></tr>;
       })}
     </Table>
+    <RecordSetDownloads kind="comparison" runs={[selected,comparison]}/>
   </section>;
 }
 
@@ -129,7 +105,7 @@ function ArchivedDetail({run}:{run:Run}) {
     {!!run.replication_results?.length&&<Table heads={[t('Region','Регион'),t('Attempted','Записей'),t('Delivered','Доставлено'),t('Mismatches','Расхождения'),t('Timeouts','Таймауты'),t('Cancelled','Прервано'),'p50','p95','p99']}>
       {run.replication_results.map(r=><tr key={r.region}><th scope="row">{r.region}</th><td>{r.attempted}</td><td>{r.delivered}</td><td>{r.mismatches}</td><td>{r.timeouts}</td><td>{r.cancelled??0}</td><td>{value(r.delivered?r.p50_ms:undefined)}</td><td>{value(r.delivered?r.p95_ms:undefined)}</td><td>{value(r.delivered?r.p99_ms:undefined)}</td></tr>)}
     </Table>}
-    <a className="button" download={`oracache-replication-${shortID(run)}.json`} href={'data:application/json;charset=utf-8,'+encodeURIComponent(JSON.stringify(run,null,2))}>{t('Download run JSON','Скачать JSON прогона')}</a>
+    <RawRunDownload run={run}/>
   </>;
 }
 

@@ -1,3 +1,4 @@
+import {downloadRawRecord} from './download-record';
 import {expect,test} from '@playwright/test';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -47,8 +48,8 @@ test('renders real PostgreSQL execution and buffer counters with phase-boundary 
   await expect(page.getByRole('rowheader',{name:'Выполнение SQL (мс всего)'})).toBeVisible();
   await expect(page.getByRole('rowheader',{name:'Чтения shared buffers'})).toBeVisible();
   await expect(page.getByRole('rowheader',{name:'Статус счётчиков работы БД'})).toBeVisible();
-  const raw=await page.getByRole('link',{name:'Скачать JSON прогона'}).getAttribute('href');
-  expect(JSON.parse(decodeURIComponent(raw!.slice(raw!.indexOf(',')+1)))).toEqual(run);
+  const raw=await downloadRawRecord(page);
+  expect(JSON.parse(raw)).toEqual(run);
   if(capture){await page.locator('.bench-record').scrollIntoViewIfNeeded();await page.screenshot({path:join(capture,'pgwork-exact.png')});}
   await page.setViewportSize({width:390,height:844});
   await page.getByRole('button',{name:'Сменить тему'}).click();

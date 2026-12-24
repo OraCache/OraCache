@@ -1,5 +1,8 @@
 import { defaultLatencyThreshold, latencyBounds, thresholdPercent, validLatencyDistribution } from './benchmark-latency';
-import { Download } from 'lucide-react';
+import { RecordedDownload } from './benchmark-export-controls';
+import { recordBundle, terminalRecord, validRecordID, type RawRunRecord, type RecordKind } from './benchmark-record-export';
+import { experimentScenario, repeatedMetrics, repetitionCohort, safeRevision, sameRecordedConditions, sameRequestPlan } from './benchmark-repeatability';
+import { comparableRuns, comparisonDelta, comparisonRows } from './benchmark-comparison';
 import type { Run, Result } from './benchmark';
 import { axisLimit, modes, phaseLabel } from './benchmark-chart-utils';
 import { pgWorkIssueText, pgWorkValue } from './benchmark-pgwork';
@@ -92,28 +95,119 @@ function runContext(run:Run,f:Formats):string {
     [t('Started at (UTC)','Начало (UTC)'),run.started_at?.replace('T',' ').replace(/(\.\d{3})\d+Z$/,'$1Z')],[t('Finished at (UTC)','Окончание (UTC)'),run.finished_at?.replace('T',' ').replace(/(\.\d{3})\d+Z$/,'$1Z')],
     [replication?t('Writes requested','Запрошено записей'):t('Requests per phase','Запросов за этап'),s.requests],[t('Completed work steps','Завершено шагов'),`${run.completed}/${run.total}`],
     [t('Concurrent requests','Параллельных запросов'),s.concurrency],[t('Rate mode','Режим нагрузки'),replication?t('Sequential writes','Последовательные записи'):s.rate_mode==='unlimited'?t('Unlimited, bounded concurrency','Без лимита RPS, ограничение параллельностью'):`${s.rps} RPS · ${t('dispatch cap','предел отправки')}`],['Seed',s.seed],
-    [t('CP topology revision','Ревизия топологии CP'),top?.revision],[t('Routing mode','Режим маршрутизации'),top?.routing_mode],[t('Routing revision','Ревизия маршрутизации'),top?.routing_revision],[t('Regions / partitions','Регионы / партиции'),top?`${top.regions.length} / ${top.partition_count}`:'—']
+    [t('CP topology revision','Ревизия топологии CP'),safeRevision(top?.revision)??(top?.revision===undefined?'—':t('See original JSON','См. исходный JSON'))],[t('Routing mode','Режим маршрутизации'),top?.routing_mode],[t('Routing revision','Ревизия маршрутизации'),safeRevision(top?.routing_revision)??(top?.routing_revision===undefined?'—':t('See original JSON','См. исходный JSON'))],[t('Regions / partitions','Регионы / партиции'),top?`${top.regions.length} / ${top.partition_count}`:'—']
   ];
   const networkRows=[ [t('Client ↔ profile service','Клиент ↔ сервис профилей'),n(network?.client_rtt_ms,0)], [t('Profile service ↔ OraCache','Сервис профилей ↔ OraCache'),n(network?.cache_rtt_ms,0)],[t('Profile service ↔ PostgreSQL','Сервис профилей ↔ PostgreSQL'),n(network?.db_rtt_ms,0)],...Object.entries(network?.replication_rtt_ms??{}).map(([region,delay])=>[t('Replication → ','Репликация → ')+region,n(delay,0)]) ];
   const topology=(top?.regions??[]).map(region=>`<div class="topology-group">${heading(`${region.id} · ${region.role}`,3)}${paragraph(`Gateway: ${region.gateways.length} · ${t('Shards','Шарды')}: ${region.partitions.length}`)}${table(['Gateway',t('Ready','Готов')],region.gateways.map(g=>[g.id,g.ready?t('Yes','Да'):t('No','Нет')]))}${table([t('Shard / Raft group','Шард / Raft-группа'),t('Leader','Лидер'),t('Replicas (ID / role / ready)','Реплики (ID / роль / готовность)')],region.partitions.map(p=>[`P${p.id} · ${p.group_id}`,p.leader,p.replicas.map(r=>`${r.id} · ${r.role??'—'} · ${r.ready===undefined?'—':r.ready?t('ready','готов'):t('not ready','не готов')}`).join('; ')]))}</div>`).join('');
   return section(t('Recorded experiment configuration','Зафиксированные настройки эксперимента'),facts(settings)+(plan?heading(t('Exact request plan','Точный план запросов'),3)+facts([[t('Access pattern','Доступ к ключам'),patternName(plan.access_pattern,t)],[t('Sequence version','Версия последовательности'),plan.trace_version],[t('Unique / repeated IDs','Уникальные / повторные ID'),`${plan.unique_profiles} / ${plan.repeat_requests}`],[t('Hot requests','Горячих запросов'),plan.hot_requests],['SHA-256',plan.trace_sha256]])+note(patternRule(plan.access_pattern,t)):'')+heading(t('Configured additional RTT','Заданная дополнительная RTT'),3)+table([t('Link','Связь'),t('Added RTT (ms)','Дополнительная RTT (мс)')],networkRows)+(replication?note(t('The HTTP and database links were not used by the gRPC replication probe.','HTTP-связи и БД не использовались в gRPC-проверке репликации.')):'')+(topology?details(t('Recorded regional topology','Зафиксированная региональная топология'),topology,true):''));
 }
-export function canExportReport(run:Run|undefined):run is Run {return !!run?.id&&run.state!=='idle'&&run.state!=='running';}
+export function canExportReport(run:Run|undefined):run is Run {return !!run&&validRecordID(run.id)&&terminalRecord(run);}
 export function reportFilename(run:Run):string {return `oracache-${run.settings.scenario==='replication'?'replication':'benchmark'}-${run.id&&/^[a-f0-9]{32}$/.test(run.id)?run.id.slice(0,8):'recorded'}.html`;}
-export function benchmarkReport(run:Run,lang:Language):string {
+export function benchmarkReport(run:Run,lang:Language,rawJSON:string):string {
   const f=formatFor(lang),{t}=f;
   const replication=run.settings.scenario==='replication';
   const title=replication?t('Regional delivery report','Отчёт о межрегиональной доставке'):t('Cache performance report','Отчёт о производительности кэша');
   const method=replication?t('One synthetic write at a time, direct gRPC Put to master, independent local-only reads in slave regions. No PostgreSQL or profile HTTP traffic. The resulting latency is measured observation, not direct network RTT.','По одной синтетической записи, прямой gRPC Put в master и независимые local-only чтения в slave. Без PostgreSQL и HTTP-сервиса профилей. Задержка — наблюдаемый результат, не сетевой RTT.'):
     t('The same ordered profile IDs and HTTP endpoint are replayed: direct PostgreSQL, empty cache namespace, warmed cache. HTTP percentiles include successful full responses only. PostgreSQL counters come from pg_stat_statements at phase boundaries; application SELECTs are an independent check. Fixed mode caps dispatch rate; unlimited mode is bounded by the configured concurrent requests. Added RTT is split across directions by TCP proxies and is configuration, not measured ping. Work-step progress includes database preparation. A single run does not prove a universal speedup.','Повторяется одна последовательность ID профилей и HTTP-метод: напрямую PostgreSQL, пустое пространство кэша, прогретый кэш. В HTTP-перцентили входят только полные успешные ответы. Счётчики PostgreSQL — pg_stat_statements на границах этапов; счётчик SELECT приложения даёт независимую проверку. Фиксированный режим ограничивает частоту отправки; без лимита — ограничение параллельными запросами. Добавленная RTT распределяется TCP-прокси между направлениями и является настройкой, не измеренным ping. Прогресс включает подготовку БД. Один прогон не доказывает универсальное ускорение.');
-  return `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>${escapeHTML('OraCache · '+title)}</title><style>${stylesheet}</style></head><body><main><header class="cover"><div class="brand">Ora<span>Cache</span></div><div class="eyebrow">${escapeHTML(t('Recorded experiment · offline report','Записанный эксперимент · автономный отчёт'))}</div><h1>${escapeHTML(title)}</h1><p>${escapeHTML(t('Run ID','ID прогона')+': '+(run.id??'—'))}</p><div class="state">${escapeHTML(statusText(run.state,lang))}</div></header><div class="content">${run.error?`<p class="warning">${escapeHTML(run.error)}</p>`:''}${replication?replicationBody(run,f):readBody(run,f)}${runContext(run,f)}${section(t('Measurement boundaries','Границы измерения'),paragraph(method))}<section class="raw-data">${heading(t('Reproducible source record','Воспроизводимый исходный протокол'))}${note(t('Full exact run JSON is embedded below. Open it for all unrounded measurements and recorded observations. Ctrl/Cmd+P prints the formatted report; raw JSON remains in the HTML.','Ниже встроен полный JSON прогона без округления. Откройте его для точных значений и всех наблюдений. Ctrl/Cmd+P печатает оформленный отчёт; исходный JSON остаётся в HTML.'))}${details(t('Full original run JSON','Полный исходный JSON прогона'),`<pre id="raw-record" tabindex="0">${escapeHTML(JSON.stringify(run,null,2))}</pre>`)}</section></div><footer>${escapeHTML(t('Generated locally from recorded OraCache telemetry. Full exact JSON and interval/write detail remain in the HTML edition. No external resources or scripts.','Создан локально из записанной телеметрии OraCache. Полный точный JSON и детали интервалов/записей остаются в HTML-версии. Без внешних ресурсов и скриптов.'))}</footer></main></body></html>`;
+  return `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>${escapeHTML('OraCache · '+title)}</title><style>${stylesheet}</style></head><body><main><header class="cover"><div class="brand">Ora<span>Cache</span></div><div class="eyebrow">${escapeHTML(t('Recorded experiment · offline report','Записанный эксперимент · автономный отчёт'))}</div><h1>${escapeHTML(title)}</h1><p>${escapeHTML(t('Run ID','ID прогона')+': '+(run.id??'—'))}</p><div class="state">${escapeHTML(statusText(run.state,lang))}</div></header><div class="content">${run.error?`<p class="warning">${escapeHTML(run.error)}</p>`:''}${replication?replicationBody(run,f):readBody(run,f)}${runContext(run,f)}${section(t('Measurement boundaries','Границы измерения'),paragraph(method))}<section class="raw-data">${heading(t('Reproducible source record','Воспроизводимый исходный протокол'))}${note(t('Full exact run JSON is embedded below. Open it for all unrounded measurements and recorded observations. Ctrl/Cmd+P prints the formatted report; raw JSON remains in the HTML.','Ниже встроен полный JSON прогона без округления. Откройте его для точных значений и всех наблюдений. Ctrl/Cmd+P печатает оформленный отчёт; исходный JSON остаётся в HTML.'))}${details(t('Full original run JSON','Полный исходный JSON прогона'),`<pre id="raw-record" tabindex="0">${escapeHTML(rawJSON)}</pre>`)}</section></div><footer>${escapeHTML(t('Generated locally from recorded OraCache telemetry. Full exact JSON and interval/write detail remain in the HTML edition. No external resources or scripts.','Создан локально из записанной телеметрии OraCache. Полный точный JSON и детали интервалов/записей остаются в HTML-версии. Без внешних ресурсов и скриптов.'))}</footer></main></body></html>`;
 }
 export function ReportButton({run}:{run?:Run}) {
   const {t,lang}=useI18n();
   if(!canExportReport(run))return null;
-  const download=()=>{
-    const url=URL.createObjectURL(new Blob([benchmarkReport(run,lang)],{type:'text/html;charset=utf-8'}));
-    const anchor=document.createElement('a');anchor.href=url;anchor.download=reportFilename(run);document.body.appendChild(anchor);anchor.click();anchor.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
+  return <RecordedDownload key={run.id} runs={[run]} label={t('Download HTML report','Скачать HTML-отчёт')} build={records=>{
+    const record=records[0]!;
+    return {filename:reportFilename(record.run),mime:'text/html;charset=utf-8',content:benchmarkReport(record.run,lang,record.raw)};
+  }}/>;
+}
+
+const recordSetStyles=`
+.record-context{font-variant-numeric:tabular-nums}.record-context code{display:block;max-width:33ch;overflow-wrap:anywhere;white-space:normal}.record-context small{color:var(--muted);font-size:11px}.range-plot{border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;break-inside:avoid}.range-row,.range-axis{display:grid;grid-template-columns:minmax(82px,1fr) minmax(0,2fr) minmax(69px,.8fr);gap:10px;align-items:center;padding:7px 0;font-size:12px}.range-track{height:31px;position:relative;background:linear-gradient(to right,#ded4ca 1px,transparent 1px);background-size:25% 100%;border-right:1px solid #ded4ca}.range-line{position:absolute;height:3px;top:14px;background:#8b7b70;min-width:2px}.range-point,.range-median{position:absolute;top:50%;width:7px;height:7px;border-radius:50%;background:#a94400;border:1px solid white;transform:translate(-50%,-50%)}.range-point.selected{width:11px;height:11px;background:#d05a10}.range-median{width:9px;height:9px;border-radius:1px;background:#24201d;transform:translate(-50%,-50%) rotate(45deg);top:22%}.range-value{text-align:right;font-variant-numeric:tabular-nums}.range-value b{display:block;font-size:17px}.range-value small{font-size:10px;color:var(--muted)}.range-axis div{grid-column:2;display:flex;justify-content:space-between;font-size:10px;color:var(--muted)}.record-set-source pre{max-height:300px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}.record-set-info{font-size:12px;color:var(--muted)}.comparison-delta{font-weight:700}
+@media(max-width:680px){.range-row,.range-axis{grid-template-columns:minmax(62px,.8fr) minmax(0,1.3fr) minmax(55px,.7fr);gap:6px;}.range-row{font-size:11px}.range-axis div span:nth-child(2n){display:none}.range-value b{font-size:14px;}}
+@media print{.record-set .cover h1{font-size:23px}.record-set section{padding:6px 0}.record-set table th,.record-set table td{padding:3px 4px}.record-set .range-track{height:25px}.record-set .range-line{top:11px}.record-set-comparison .charts{grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}.record-set-comparison .chart{padding:7px}.record-set-comparison .chart h3{font-size:11px}.record-set-comparison .bar-row,.record-set-comparison .scale{grid-template-columns:minmax(45px,.85fr) minmax(0,1fr) minmax(32px,.65fr);gap:4px;font-size:10px}.range-plot{break-inside:avoid}.range-track,.range-line,.range-point,.range-median{-webkit-print-color-adjust:exact;print-color-adjust:exact}.record-set-source{display:none}.range-row{font-size:10px}.range-row,.range-axis{padding:5px 0}}
+`;
+
+function shortRun(run:Run):string{return '#'+(run.id?.slice(0,8)??'—');}
+function recordSetContext(records:readonly RawRunRecord[],f:Formats):string {
+  const {t,number:n,ms}=f;
+  return section(t('Recorded experiment contexts','Зафиксированные условия экспериментов'),table(
+    [t('Run / UTC start','Прогон / начало UTC'),t('Workload','Нагрузка'),t('Requests / rate','Запросы / темп'),t('Added RTT (ms)','Добавленная RTT (мс)'),t('Topology','Топология'),t('Trace / probe','План / протокол')],
+    records.map(({run})=>{
+      const s=run.settings,p=run.workload_plan,top=run.topology,net=s.network;
+      const replication=experimentScenario(run)==='replication';
+      return [
+        `${shortRun(run)} · ${run.started_at??'—'}`,
+        replication?t('Write & replicate','Записи и репликация'):`${s.view==='basic'?t('Basic profile','Базовый профиль'):t('Profile overview','Расширенный профиль')} · ${patternName(s.access_pattern,t)}`,
+        replication?`${s.requests} ${t('sequential writes','записей последовательно')}`:`${s.requests} × 3 · ${s.rate_mode==='unlimited'?t('Unlimited','Без лимита'):`${s.rps} RPS`} · ${s.concurrency} ${t('in flight','параллельно')} · seed ${s.seed}`,
+        net?[!replication?`${net.client_rtt_ms}/${net.cache_rtt_ms}/${net.db_rtt_ms} ${ms}`:'',...Object.entries(net.replication_rtt_ms??{}).map(([id,v])=>id+'='+n(v,0)+' '+ms)].filter(Boolean).join(' · '):'—',
+        top?`${top.regions.length} × ${top.partition_count} · ${top.routing_mode??'—'} · CP rev ${safeRevision(top.revision)??t('see source','см. JSON')}`:'—',
+        replication?`${run.replication_plan?.protocol??'—'} · ${run.replication_plan?.shard_strategy??'—'}`:p?.trace_sha256??'—',
+      ];
+    })
+  )+note(t('HTTP RTT columns: client / cache / PostgreSQL. Independent per-slave replication RTT values are shown by region. For complete topology membership, routing revisions and raw intervals, expand the individual contexts and original JSON below.','HTTP RTT: клиент / кэш / PostgreSQL. RTT репликации указаны по регионам. Полный состав топологии, ревизии маршрутизации и интервалы находятся в индивидуальных настройках и исходном JSON ниже.'))
+    +records.map(({run})=>details(`${shortRun(run)} · ${t('Full recorded configuration','Полная зафиксированная конфигурация')}`,runContext(run,f))).join(''));
+}
+
+function comparisonRecordBody(a:Run,b:Run,f:Formats):string {
+  const {t,number:n,ms}=f;
+  const comparable=comparableRuns(a,b),samePlan=sameRequestPlan(a,b),sameConditions=sameRecordedConditions(a,b);
+  const rows=comparisonRows(a,b,t);
+  const primary=rows.filter(row=>row.unit===ms&&row.label.includes('p95'));
+  const axis=axisLimit(Math.max(0,...primary.flatMap(row=>[row.a??0,row.b??0])));
+  const message=!samePlan?t('Different or unverified request plans: absolute values only.','Параметры нагрузки отличаются или не подтверждены: только абсолютные значения.'):
+    !comparable?t('At least one run is incomplete or invalid: no relative conclusion.','Хотя бы один прогон неполный или невалидный: без относительного вывода.'):
+    sameConditions?t('Same verified request plan and recorded WAN/topology conditions. This is a descriptive comparison, not a causal or statistically controlled claim.','Совпадают подтверждённый план нагрузки и зафиксированные WAN/топология. Сравнение описательное, не причинное и не статистически контролируемое.'):
+    t('Same verified request plan; WAN, placement or other conditions differ or are unverified. A relative delta describes recorded differences, not proof of cause.','Совпадает подтверждённый план нагрузки; WAN, размещение и другие условия различаются или не подтверждены. Относительная разница описывает замеры, а не доказывает причину.');
+  const value=(v:number|undefined,unit:string)=>v===undefined?'—':n(v,6)+(unit?' '+unit:'');
+  return section(t('A/B measured comparison','Сравнение замеров A/B'),
+    kpis([['A',shortRun(a),statusText(a.state,f.locale==='ru-RU'?'ru':'en')],['B',shortRun(b),statusText(b.state,f.locale==='ru-RU'?'ru':'en')],[t('Relative delta','Относительная разница'),comparable?'A / B':t('Absolute only','Только абсолютные'),t('Selected A relative to reference B','Выбранный A относительно B')]])+
+    paragraph(message)+`<div class="charts">${primary.map(row=>chart(row.label,[{label:'A '+shortRun(a),value:row.a,color:'direct'},{label:'B '+shortRun(b),value:row.b,color:'cold'}],f,ms,axis)).join('')}</div>`+
+    table([t('Metric','Метрика'),'A '+shortRun(a),'B '+shortRun(b),'Δ A/B'],rows.map(row=>{
+      const delta=comparisonDelta(row,comparable);
+      return [row.label,value(row.a,row.unit),value(row.b,row.unit),delta===undefined?'—':`${delta>0?'+':''}${n(delta,2)}%`];
+    }))+note(t('No delta is computed for zero or unavailable denominators. A and B charts share one latency scale; RTT is configured, not observed delivery time.','При нулевом или отсутствующем знаменателе Δ не вычисляется. Графики A и B имеют общую шкалу задержки; RTT задана, это не измеренное время доставки.')));
+}
+
+function repetitionRecordBody(runs:readonly Run[],f:Formats):string {
+  const {t,number:n,ms}=f,metrics=repeatedMetrics(runs,t);
+  const limit=axisLimit(Math.max(0,...metrics.map(metric=>metric.maximum)));
+  const pct=(value:number)=>100*value/limit;
+  const plot=`<div class="range-plot">${metrics.map(m=>`<div class="range-row"><strong>${escapeHTML(m.label)}</strong><div class="range-track" aria-hidden="true"><i class="range-line" style="left:${pct(m.minimum)}%;width:${pct(m.maximum-m.minimum)}%"></i>${m.samples.map(s=>`<i class="range-point${s.id===runs[0]?.id?' selected':''}" style="left:${pct(s.value)}%"></i>`).join('')}<i class="range-median" style="left:${pct(m.median)}%"></i></div><div class="range-value"><b>${escapeHTML(n(m.median,3))} ${escapeHTML(ms)}</b><small>${escapeHTML(n(m.minimum,3))}–${escapeHTML(n(m.maximum,3))}</small></div></div>`).join('')}<div class="range-axis"><div>${[0,1,2,3,4].map(tick=>`<span>${escapeHTML(n(limit*tick/4,2))}</span>`).join('')}</div></div></div>`;
+  return section(t('Repeatability of recorded p95 values','Повторяемость записанных p95'),
+    facts([[t('Independent records','Независимые прогоны'),runs.length],[t('Samples per phase / probe','Наблюдений за этап / пробу'),runs[0]?.settings.requests],[t('Matched conditions','Совпадение условий'),t('Verified recorded plan, WAN and topology','Подтверждённый план, WAN и топология')]])+
+    plot+note(t('Dots represent individual observed run p95 values. The diamond is their median; the line is the observed minimum–maximum. This is not a pooled p95 or confidence interval.','Точки — отдельные измеренные p95 прогонов. Ромб — их медиана, линия — наблюдаемый минимум–максимум. Это не объединённый p95 и не доверительный интервал.'))+
+    (runs.length===2?note(t('Only two observations; prefer at least three.','Только два наблюдения; лучше не менее трёх.')):'')+
+    (runs[0]!.settings.requests<20?note(t('Each p95 is the observed maximum with fewer than 20 samples.','При менее 20 наблюдениях каждый p95 равен наблюдаемому максимуму.')):'')+
+    table([t('Run','Прогон'),...metrics.map(m=>m.label+' · p95 '+ms)],runs.map(r=>[shortRun(r),...metrics.map(m=>n(m.samples.find(s=>s.id===r.id)?.value,6))]))+
+    note(t('Matching recorded settings do not control background load, database warm state or random cache placement.','Совпадающие зафиксированные настройки не контролируют фоновую нагрузку, состояние прогрева БД или случайное размещение ключей.')));
+}
+
+/** Full records are frozen and fetched before this function. Do not silently
+ * produce a repeatability report for a smaller surviving subset. */
+function verifyRecordSet(kind:RecordKind,records:readonly RawRunRecord[],t:Translate):Run[] {
+  const runs=records.map(record=>record.run);
+  if(runs.length<2||runs.length>8||new Set(runs.map(r=>r.id)).size!==runs.length||runs.some(r=>!validRecordID(r.id)||!terminalRecord(r)))throw new Error(t('Expected complete distinct retained records.','Нужны разные сохранённые полные записи.'));
+  if(kind==='comparison'&&(runs.length!==2||experimentScenario(runs[0]!)!==experimentScenario(runs[1]!)))throw new Error(t('Select two runs of the same experiment type.','Выберите два прогона одного типа эксперимента.'));
+  if(kind==='repeatability'&&repetitionCohort(runs[0]!,runs).length!==runs.length)throw new Error(t('Recorded conditions no longer match the selected cohort; no report was produced.','Условия записей не совпадают с выбранной группой; отчёт не создан.'));
+  return runs;
+}
+export function recordSetReport(kind:RecordKind,records:readonly RawRunRecord[],lang:Language):string {
+  const f=formatFor(lang),{t}=f;
+  const runs=verifyRecordSet(kind,records,t);
+  const title=kind==='comparison'?t('Recorded A/B comparison','Сравнение сохранённых замеров A/B'):t('Repeatability report','Отчёт о повторяемости');
+  const body=kind==='comparison'?comparisonRecordBody(runs[0]!,runs[1]!,f):repetitionRecordBody(runs,f);
+  const raw=section(t('Full original records','Полные исходные записи'),note(t('These exact JSON responses were loaded from the run journal. Numeric tokens and all observed intervals and writes are retained without browser reserialization.','Точные JSON-ответы загружены из журнала. Числовые токены, интервалы и наблюдения записей сохранены без пересериализации браузером.'))+records.map(({run,raw})=>details(`${shortRun(run)} · ${t('Original JSON','Исходный JSON')}`,`<pre data-record-id="${escapeHTML(run.id)}" tabindex="0">${escapeHTML(raw)}</pre>`)).join(''));
+  return `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>${escapeHTML('OraCache · '+title)}</title><style>${stylesheet}${recordSetStyles}</style></head><body class="record-set record-set-${kind}"><main><header class="cover"><div class="brand">Ora<span>Cache</span></div><div class="eyebrow">${escapeHTML(t('Recorded experiment set · offline report','Набор записанных экспериментов · автономный отчёт'))}</div><h1>${escapeHTML(title)}</h1><p>${escapeHTML(runs.map(shortRun).join(' · '))}</p><div class="state">${escapeHTML(`${runs.length} ${t('complete source records','полных исходных записей')}`)}</div></header><div class="content">${body}${recordSetContext(records,f)}<div class="record-set-source">${raw}</div></div><footer>${escapeHTML(t('Generated locally from original OraCache records. No external resources or scripts. The HTML edition retains full original JSON.','Создан локально из исходных записей OraCache. Без внешних ресурсов и скриптов. HTML-версия сохраняет полный исходный JSON.'))}</footer></main></body></html>`;
+}
+
+export function RecordSetDownloads({kind,runs}:{kind:RecordKind;runs:readonly Run[]}) {
+  const {t,lang}=useI18n();
+  const build=(records:readonly RawRunRecord[],json:boolean)=>{
+    // Re-evaluate the exact record set even for JSON export, not just HTML.
+    const filename=`oracache-${kind}-${records[0]!.run.id!.slice(0,8)}-${kind==='comparison'?records[1]!.run.id!.slice(0,8):records.length+'runs'}`;
+    if(json){verifyRecordSet(kind,records,t);return {filename:filename+'.json',mime:'application/json;charset=utf-8',content:recordBundle(kind,records)};}
+    return {filename:filename+'.html',mime:'text/html;charset=utf-8',content:recordSetReport(kind,records,lang)};
   };
-  return <button type="button" className="button" onClick={download}><Download size={16} aria-hidden="true"/>{t('Download HTML report','Скачать HTML-отчёт')}</button>;
+  const selection=runs.map(run=>run.id).join(':');
+  return <div className="record-set-downloads"><RecordedDownload key={selection+'-html'} runs={runs} label={kind==='comparison'?t('Download A/B report','Скачать отчёт A/B'):t('Download repeatability report','Скачать отчёт повторяемости')} build={records=>build(records,false)}/>
+    <RecordedDownload key={selection+'-json'} runs={runs} label={kind==='comparison'?t('Download A/B JSON','Скачать A/B JSON'):t('Download cohort JSON','Скачать JSON группы')} build={records=>build(records,true)}/></div>;
 }

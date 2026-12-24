@@ -13,7 +13,8 @@ test('downloads a self-contained printable report retaining the exact real run',
   const history=await(await page.request.get('/api/v1/benchmark/runs/history')).json() as Run[];
   const recorded=history.find(r=>r.state==='done'&&(regional?r.settings.scenario==='replication':r.settings.scenario!=='replication'));
   expect(recorded).toBeTruthy();
-  const exact=await(await page.request.get(`/api/v1/benchmark/runs/${recorded!.id}`)).json() as Run;
+  const original=await(await page.request.get(`/api/v1/benchmark/runs/${recorded!.id}`)).text();
+  const exact=JSON.parse(original) as Run;
   await page.goto('/settings');
   await page.getByRole('button',{name:'Русский',exact:true}).click();
   const current=await(await page.request.get('/api/v1/benchmark/runs/current')).json() as Run;
@@ -35,6 +36,7 @@ test('downloads a self-contained printable report retaining the exact real run',
   await context.setOffline(true);
   await offline.goto(pathToFileURL(path).toString());
   await expect(offline.getByRole('heading',{name:regional?'Отчёт о межрегиональной доставке':'Отчёт о производительности кэша',level:1})).toBeVisible();
+  expect(await offline.locator('#raw-record').textContent()).toBe(original);
   expect(JSON.parse((await offline.locator('#raw-record').textContent())!)).toEqual(exact);
   expect(await offline.locator('script').count()).toBe(0);
   expect(external).toEqual([]);

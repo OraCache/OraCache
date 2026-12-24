@@ -1,3 +1,4 @@
+import { RawRunDownload } from './benchmark-export-controls';
 import type { Result, Run } from './benchmark';
 import { Empty, Problem, Table } from './ui';
 import { useI18n, type Translate } from './i18n';
@@ -63,7 +64,7 @@ export function BenchmarkResults({results,run}:{results:Result[];run?:Run}) {
         </Table>
         <p className="benchmark-note">{t("Full HTTP response latency, measured by the load generator. PostgreSQL counts come from pg_stat_statements; application counts provide an independent check. Lower latency and SELECT rate are better.", "Задержка полного HTTP-ответа измеряется генератором нагрузки. Число SELECT — из pg_stat_statements; счётчик приложения даёт независимую проверку. Меньшая задержка и частота SELECT предпочтительнее.")}</p>
       </div>}
-      {run && <div className="bench-export"><a className="button" download="oracache-benchmark.json" href={'data:application/json;charset=utf-8,'+encodeURIComponent(JSON.stringify(run,null,2))}>{t('Download run JSON','Скачать JSON прогона')}</a></div>}
+      {run && <div className="bench-export"><RawRunDownload run={run}/></div>}
     </details>
   </section>;
 }

@@ -1,3 +1,4 @@
+import {downloadRawRecord} from './download-record';
 import { expect,test } from '@playwright/test';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -89,8 +90,8 @@ test('stops only the active run, resets RTT, and compares exact terminal history
   await expect(dialog.locator('.archive-facts .badge').first()).toHaveText('Отменено');
   await expect(dialog.getByText('Результаты измерений',{exact:true})).toBeVisible();
   await dialog.getByText('Результаты измерений',{exact:true}).click();
-  const href=await dialog.getByRole('link',{name:'Скачать JSON прогона'}).getAttribute('href');
-  expect(JSON.parse(decodeURIComponent(href!.slice(href!.indexOf(',')+1)))).toEqual(cancelled);
+  const raw=await downloadRawRecord(page,dialog);
+  expect(JSON.parse(raw)).toEqual(cancelled);
   await page.keyboard.press('Escape');
   await expect(dialog).not.toBeVisible();
   await expect(trigger).toBeFocused();

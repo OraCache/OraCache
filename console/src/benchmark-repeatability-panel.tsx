@@ -1,3 +1,4 @@
+import { RecordSetDownloads } from './benchmark-report';
 import { ChartNoAxesCombined, RotateCcw } from 'lucide-react';
 import type { Run } from './benchmark';
 import { axisLimit } from './benchmark-chart-utils';
@@ -34,6 +35,7 @@ export function RepeatabilityPanel({selected,history,select,prepare,canPrepare}:
       <Table heads={[t('Run','Прогон'),...metrics.map(m=>m.label+' · p95 '+ms)]}>
         {cohort.map(run=><tr key={run.id}><th scope="row"><button className="repeatability-link" type="button" aria-current={run.id===selected.id?'true':undefined} onClick={()=>{if(run.id)select(run.id);}}>#{run.id?.slice(0,8)}</button></th>{metrics.map(m=><td key={m.key}>{format(m.samples.find(s=>s.id===run.id)!.value)}</td>)}</tr>)}
       </Table>
+      <RecordSetDownloads kind="repeatability" runs={cohort}/>
     </>}
   </section>;
 }

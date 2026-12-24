@@ -1,3 +1,4 @@
+import {downloadRawRecord} from './download-record';
 import { expect, test } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -92,8 +93,8 @@ test('configures a WAN experiment from Russian UI and displays real results', as
   await graph.getByRole('button',{name:'Задержка',exact:true}).click();
   const record=page.locator('.bench-record summary');
   await record.focus(); await page.keyboard.press('Enter');
-  const json=await page.getByRole('link',{name:'Скачать JSON прогона'}).getAttribute('href');
-  expect(JSON.parse(decodeURIComponent(json!.slice(json!.indexOf(',')+1)))).toEqual(run);
+  const raw=await downloadRawRecord(page);
+  expect(JSON.parse(raw)).toEqual(run);
   for (const label of ['HTTP p50 (мс)','HTTP p95 (мс)','HTTP p99 (мс)','SELECT приложения','SELECT в PostgreSQL/с','Ошибки / расхождения']) await expect(page.getByRole('rowheader',{name:label,exact:true})).toBeVisible();
   await record.click();
   await page.getByText('Методика прогона',{exact:true}).click();

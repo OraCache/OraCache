@@ -1,3 +1,4 @@
+import {downloadRawRecord} from './download-record';
 import { expect, test } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -64,8 +65,8 @@ test('switches fixed and unlimited dispatch while retaining the same workload an
     if(capture) await page.screenshot({path:join(capture,`rate-${rate}.png`),fullPage:true});
     const record=page.locator('.bench-record summary');
     await record.click();
-    const json=await page.getByRole('link',{name:'Скачать JSON прогона'}).getAttribute('href');
-    expect(JSON.parse(decodeURIComponent(json!.slice(json!.indexOf(',')+1)))).toEqual(run);
+    const raw=await downloadRawRecord(page);
+    expect(JSON.parse(raw)).toEqual(run);
     await record.click();
   }
   expect(results[0]!.settings.requests).toBe(results[1]!.settings.requests);

@@ -53,14 +53,17 @@ export function completeEvidence(run:Run):boolean {
 
 /** Normalize only ordering; preserve actual topology revisions, roles, IDs,
  * leaders, membership and readiness. Does not assert stability during a run. */
+export function safeRevision(value:number|string|undefined):string|undefined {
+  return typeof value==='string'&&/^\d+$/.test(value)?value:typeof value==='number'&&Number.isSafeInteger(value)&&value>=0?String(value):undefined;
+}
 export function recordedTopologyKey(topology:BenchmarkTopology|undefined):string|undefined {
-  if(!topology?.ready||!topology.routing_mode||!topology.regions.length||!topology.partition_count||topology.revision===undefined)return undefined;
+  if(!topology?.ready||!topology.routing_mode||!topology.regions.length||!topology.partition_count||safeRevision(topology.revision)===undefined||(topology.routing_revision!==undefined&&safeRevision(topology.routing_revision)===undefined))return undefined;
   const regions=sorted(topology.regions);
   if(regions.filter(r=>r.role==='master').length!==1||regions.some(r=>!r.id||!r.role||!r.gateways.length||!r.partitions.length||
     r.gateways.some(g=>!g.id||typeof g.ready!=='boolean')||r.partitions.some(p=>!p.group_id||!p.leader||!p.replicas.length||
       p.replicas.some(n=>!n.id||!n.role||typeof n.ready!=='boolean'))))return undefined;
   return JSON.stringify({
-    revision:String(topology.revision),routing:topology.routing_mode,routingRevision:topology.routing_revision===undefined?null:String(topology.routing_revision),
+    revision:safeRevision(topology.revision),routing:topology.routing_mode,routingRevision:safeRevision(topology.routing_revision)??null,
     partitions:topology.partition_count,targets:[...(topology.replication_targets??[])].sort(),
     regions:regions.map(r=>({id:r.id,role:r.role,gateways:sorted(r.gateways).map(g=>[g.id,g.ready]),
       partitions:[...r.partitions].sort((a,b)=>a.id-b.id).map(p=>[p.id,p.group_id,p.leader,sorted(p.replicas).map(n=>[n.id,n.role,n.ready])])}))

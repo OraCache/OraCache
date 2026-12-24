@@ -1,3 +1,4 @@
+import { RawRunDownload } from './benchmark-export-controls';
 import { useId, useRef, useState } from 'react';
 import { ArrowDown, Check, ChevronDown, ChevronRight, Copy, GitBranch, Layers3, Server, ShieldCheck, X } from 'lucide-react';
 import { useI18n } from './i18n';
@@ -208,7 +209,7 @@ export function ReplicationMonitor({run,network,starting=false}:{run?:Run;networ
       <Table heads={[t('Region','Регион'),t('Attempted','Записей'),t('Delivered','Доставлено'),t('Mismatches','Расхождения'),t('Timeouts','Таймауты'),t('Cancelled','Прервано'),'p50 '+t('ms','мс'),'p95 '+t('ms','мс'),'p99 '+t('ms','мс')]}>
         {results.map(r=><tr key={r.region}><th scope="row">{r.region}</th><td>{r.attempted}</td><td>{r.delivered}</td><td>{r.mismatches}</td><td>{r.timeouts}</td><td>{r.cancelled??0}</td><td>{measured(r.delivered,r.p50_ms)}</td><td>{measured(r.delivered,r.p95_ms)}</td><td>{measured(r.delivered,r.p99_ms)}</td></tr>)}
       </Table>
-      {used&&<div className="bench-export"><a className="button" download="oracache-replication.json" href={'data:application/json;charset=utf-8,'+encodeURIComponent(JSON.stringify(run,null,2))}>{t('Download run JSON','Скачать JSON прогона')}</a></div>}
+      {used&&<div className="bench-export"><RawRunDownload run={run}/></div>}
     </details>
   </section>;
 }

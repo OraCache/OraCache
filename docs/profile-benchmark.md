@@ -415,3 +415,26 @@ The ordinary `POST /profiles/1` demo update remains compatible and additionally
 accepts optional `expected_city`. This is not a production cache/membership
 mutation or a change to OraCache core. The report is exportable independently
 from benchmark latency/SQL counters.
+
+### Exact A/B and repeatability exports
+
+The journal offers offline A/B and matching-cohort HTML reports plus JSON
+record-set bundles (schema `oracache-record-set-v1`). Export freezes the chosen
+distinct IDs (maximum eight), then requests every full immutable original record.
+The list endpoint deliberately omits large interval/write detail; it is not
+used as a source record. A missing, evicted, invalid or changed record stops the
+export with its ID, rather than recalculating statistics over a surviving
+subset. Only a rate-limited idempotent GET is retried up to twice, respecting the bounded Retry-After; no experiment is restarted. Individual terminal JSON and HTML export use the same original full
+record; an active JSON download captures the current run at the moment of
+request and checks its ID. Raw JSON text is retained without browser
+reserialization, including large integer tokens. Numeric topology revisions
+that exceed JavaScript safe integer range cannot be used to establish a strict
+matching cohort (their original exact values remain in the file).
+
+A/B displays each actual metric, matching plan/condition status, and a
+descriptive A relative to B difference only for complete same-plan evidence and
+a positive B denominator. The repeatability report shows median and observed
+range of separate run p95 values (not a pooled percentile or confidence interval).
+Both reports contain precise configuration contexts and the original full JSON
+of every member; offline print hides raw details, not the measurement summary.
+No network resources, scripts or external renderer are required.

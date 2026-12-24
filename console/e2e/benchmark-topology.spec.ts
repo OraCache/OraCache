@@ -1,3 +1,4 @@
+import {downloadRawRecord} from './download-record';
 import { expect,test } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -158,8 +159,8 @@ test('renders actual topology and measures real replication with independent RTT
     await expect(page.locator('.replication-chart-row')).toHaveCount(2);
     await expect(page.locator('.replication-chart-row').first()).toContainText('8/8');
     await page.getByText('Точные измерения репликации',{exact:true}).click();
-    const href=await page.getByRole('link',{name:'Скачать JSON прогона'}).getAttribute('href');
-    expect(JSON.parse(decodeURIComponent(href!.slice(href!.indexOf(',')+1)))).toEqual(run);
+    const raw=await downloadRawRecord(page);
+    expect(JSON.parse(raw)).toEqual(run);
     if(capture)await page.screenshot({path:join(capture,`regional-replication-${profile.c}.png`),fullPage:true});
     await page.getByText('Точные измерения репликации',{exact:true}).click();
     recorded.push(run);
