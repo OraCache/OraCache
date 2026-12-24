@@ -269,3 +269,38 @@ it('renders a bounded draft separately from the deployed topology and calculates
   expect(liveShape({...topo,regions:[...topo.regions,{...topo.regions[1]!,id:'region-c',gateways:[]}]})).toBeUndefined();
   expect(liveShape({...topo,regions:topo.regions.map(r=>({...r,partitions:r.partitions.map(p=>({...p,replicas:p.replicas.map(rep=>({...rep,role:'learner'}))}))}))})).toBeUndefined();
 });
+
+it('keeps planned shard coverage separate from actual verified storage routes',async()=>{
+  const {shardCoverage,ReplicationTrace,traceCell}=await import('./benchmark-replication-trace');
+  const topology={ready:true,revision:1,partition_count:2,routing_mode:'fixed' as const,regions:[
+    {id:'region-a',role:'master',gateways:[],partitions:[]},
+    {id:'region-b',role:'slave',gateways:[],partitions:[]},
+    {id:'region-c',role:'slave',gateways:[],partitions:[]},
+  ]};
+  const run={state:'running' as const,phase:'replication',completed:2,total:5,settings:{...settings,scenario:'replication' as const,requests:5},results:[],topology,
+    replication_plan:{protocol:'route-observation-v2',shard_strategy:'fixed_round_robin',connect_ms:1.5,poll_interval_ms:20,slave_deadline_ms:5000},
+    write_observations:[
+      {number:1,partition_id:0,ack_ok:true,ack_ms:.7,ack_instance:'region-a-s0-n1',ack_revision:'1',deliveries:[
+        {region:'region-b',state:'delivered' as const,observed_ms:25,instance:'region-b-s0-n1',revision:'1',probe_attempts:2},
+        {region:'region-c',state:'delivered' as const,observed_ms:35,instance:'region-c-s0-n1',revision:'1',probe_attempts:2},
+      ]},
+      {number:2,partition_id:1,ack_ok:true,ack_ms:.8,ack_instance:'region-a-s1-n1',ack_revision:'1',deliveries:[
+        {region:'region-b',state:'delivered' as const,observed_ms:30,instance:'region-b-s1-n1',revision:'1',probe_attempts:2},
+        {region:'region-c',state:'cancelled' as const,probe_attempts:1,reason:'cancelled'},
+      ]},
+    ]};
+  expect(shardCoverage(run)).toEqual([{shard:0,planned:3,attempted:1,confirmed:1,latest:1},{shard:1,planned:2,attempted:1,confirmed:0,latest:2}]);
+  expect(shardCoverage({...run,replication_plan:{...run.replication_plan,shard_strategy:'unconstrained'}})).toEqual([]);
+  expect(traceCell(run.write_observations[1],'region-c').state).toBe('cancelled');
+  const html=renderToStaticMarkup(<I18nProvider initialLang="ru"><ReplicationTrace run={run}/></I18nProvider>);
+  expect(html).toContain('Покрытие шардов');
+  expect(html).toContain('region-a-s1-n1');
+  expect(html).toContain('region-b-s1-n1');
+  expect(html).toContain('data-state="cancelled"');
+  expect(html).toContain('Локальных GET');
+  expect(html).not.toContain('region-c-s1-n1');
+  const {sameRequestPlan}=await import('./benchmark-history');
+  expect(sameRequestPlan(run,{...run,replication_plan:undefined})).toBe(false);
+  expect(sameRequestPlan(run,{...run,topology:{...topology,partition_count:4}})).toBe(false);
+  expect(sameRequestPlan(run,run)).toBe(true);
+});

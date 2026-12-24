@@ -7,6 +7,7 @@ RUN go mod download
 COPY gen ./gen
 COPY sdk ./sdk
 COPY internal/profiledemo ./internal/profiledemo
+COPY internal/partition ./internal/partition
 COPY internal/loadbenchmark ./internal/loadbenchmark
 COPY cmd/oracache-profiles ./cmd/oracache-profiles
 COPY cmd/oracache-load ./cmd/oracache-load

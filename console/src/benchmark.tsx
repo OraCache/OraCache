@@ -10,7 +10,7 @@ import { BenchmarkResults } from './benchmark-results';
 export { BenchmarkResults, resultWarnings } from './benchmark-results';
 import { RunJournal } from './benchmark-history';
 import { CacheTopologyBlock, ReplicationMonitor, type BenchmarkTopology, type ReplicationResult, type WriteAck } from './benchmark-topology';
-import { ReplicationPath, type WriteObservation } from './benchmark-replication-trace';
+import { ReplicationPath, type WriteObservation, type ReplicationPlan } from './benchmark-replication-trace';
 import './benchmark.css';
 
 type Mode = 'direct' | 'cold' | 'warm';
@@ -49,7 +49,7 @@ export interface Run {
   readonly cancel_requested?:boolean;
   state: 'idle' | 'running' | 'done' | 'error' | 'cancelled'; phase: string; completed: number; total: number;
   settings: Settings; results: Result[] | null; error?: string; live?: LiveMeasurement;
-  topology?:BenchmarkTopology; replication_results?:ReplicationResult[]; write_ack?:WriteAck; readonly write_observations?:readonly WriteObservation[];
+  topology?:BenchmarkTopology; readonly replication_plan?:ReplicationPlan; replication_results?:ReplicationResult[]; write_ack?:WriteAck; readonly write_observations?:readonly WriteObservation[];
 }
 const defaultSettings: Settings = { rate_mode:'fixed', requests: 1000, concurrency: 8, rps: 200, seed: 42, view: 'overview', network:localNetwork };
 const controls = [

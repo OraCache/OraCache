@@ -580,3 +580,29 @@
   .topology-command {flex-direction:column;align-items:stretch;}
   .topology-command button {align-self:end;}
 }
+
+.shard-coverage {display:grid;gap:8px;padding:12px;border:1px solid var(--line);border-radius:8px;background:var(--canvas);}
+.shard-coverage>header {display:flex;justify-content:space-between;align-items:center;gap:7px;flex-wrap:wrap;}
+.shard-coverage>header>span {display:flex;align-items:center;gap:5px;font-size:12px;}
+.shard-coverage>header>span svg {color:var(--accent);}
+.shard-coverage>header>small,.shard-coverage>p {font-size:11px;color:var(--muted);}
+.shard-coverage>div {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr));gap:7px;}
+.coverage-shard {display:grid;gap:6px;min-width:0;padding:9px;text-align:left;background:var(--panel);border-color:var(--line);white-space:normal;}
+.coverage-shard[aria-pressed=true] {border-color:var(--accent);background:var(--accent-wash);}
+.coverage-shard>span {display:flex;justify-content:space-between;gap:5px;flex-wrap:wrap;align-items:baseline;}
+.coverage-shard b {font-weight:650;font-size:12px;}
+.coverage-shard small {font-size:10px;color:var(--muted);font-variant-numeric:tabular-nums;}
+.coverage-track {height:7px;border-radius:4px;background:var(--line-soft);overflow:hidden;position:relative;}
+.coverage-track>i,.coverage-track>em {position:absolute;inset:0;background:var(--muted);transform-origin:left;transition:transform 180ms ease-out;}
+.coverage-track>em {background:var(--green);}
+.trace-evidence-head {display:flex;justify-content:space-between;align-items:center;gap:7px;font-size:12px;}
+.trace-evidence-head small {font-size:11px;color:var(--muted);}
+.trace-node-evidence {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px 7px;border-top:1px solid var(--line-soft);padding-top:7px;margin:6px 0 0;font-size:11px;}
+.trace-node-evidence dt {color:var(--muted);}
+.trace-node-evidence dd {margin:0;color:var(--text);overflow-wrap:anywhere;text-align:right;font-size:11px;}
+.trace-node-evidence code {font-size:10px;}
+.trace-cell[data-state=cancelled],.trace-readout>div[data-state=cancelled] {color:var(--amber);}
+.replication-connect-fact {display:grid;gap:4px;border-top:1px solid var(--line);padding-top:9px;font-size:11px;color:var(--muted);}
+.replication-connect-fact strong {font-variant-numeric:tabular-nums;color:var(--text);font-size:17px;}
+.replication-connect-fact small {font-size:10px;}
+@media(prefers-reduced-motion:reduce){.coverage-track>i,.coverage-track>em{transition:none;}}

@@ -44,7 +44,18 @@ type RegionStatus struct {
 	Gateways   []GatewayStatus   `json:"gateways"`
 	Partitions []PartitionStatus `json:"partitions"`
 }
+
+// RoutingMode describes the actual routing catalog returned by Control Plane.
+type RoutingMode string
+
+const (
+	routingFixed   RoutingMode = "fixed"
+	routingBuckets RoutingMode = "virtual_buckets"
+)
+
 type Topology struct {
+	RoutingMode        RoutingMode    `json:"routing_mode,omitempty"`
+	RoutingRevision    uint64         `json:"routing_revision,omitempty"`
 	Ready              bool           `json:"ready"`
 	Revision           uint64         `json:"revision"`
 	PartitionCount     uint32         `json:"partition_count"`
@@ -122,6 +133,11 @@ func (s *Service) topology(ctx context.Context) Topology {
 	}
 	c := res.GetConfig()
 	t.Revision = c.GetRevision()
+	t.RoutingMode = routingFixed
+	if res.GetTopology() != nil {
+		t.RoutingMode = routingBuckets
+		t.RoutingRevision = res.GetTopology().GetRevision()
+	}
 	t.PartitionCount = c.GetPartitionCount()
 	t.Ready = t.PartitionCount > 0 && len(c.GetRegions()) == len(s.gateways)
 	for _, region := range c.GetRegions() {
@@ -215,7 +231,7 @@ func (s *Service) gatewayReady(ctx context.Context, g regionalGateway, id string
 }
 
 func sameTopology(a, b *Topology) bool {
-	if a == nil || b == nil || a.Revision != b.Revision || a.PartitionCount != b.PartitionCount || len(a.Regions) != len(b.Regions) || !reflect.DeepEqual(a.ReplicationTargets, b.ReplicationTargets) {
+	if a == nil || b == nil || a.Revision != b.Revision || a.RoutingMode != b.RoutingMode || a.RoutingRevision != b.RoutingRevision || a.PartitionCount != b.PartitionCount || len(a.Regions) != len(b.Regions) || !reflect.DeepEqual(a.ReplicationTargets, b.ReplicationTargets) {
 		return false
 	}
 	for i, ar := range a.Regions {

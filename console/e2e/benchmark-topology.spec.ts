@@ -18,6 +18,7 @@ test('renders actual topology and measures real replication with independent RTT
   expect(topology.ready).toBe(true);
   expect(topology.regions.length).toBe(3);
   expect(topology.partition_count).toBe(2);
+  expect(topology.routing_mode).toBe('fixed');
   expect(topology.replication_targets).toEqual(['region-b','region-c']);
   for(const region of topology.regions){
     expect(region.gateways.length).toBe(2);
@@ -129,10 +130,29 @@ test('renders actual topology and measures real replication with independent RTT
       expect(result.p99_ms).toBeGreaterThanOrEqual(result.p50_ms);
     }
     expect(run.write_observations).toHaveLength(8);
+    expect(run.replication_plan).toMatchObject({protocol:'route-observation-v2',shard_strategy:'fixed_round_robin',poll_interval_ms:20,slave_deadline_ms:5000});
+    expect(run.replication_plan?.connect_ms).toBeGreaterThan(0);
+    for(const write of run.write_observations??[]){
+      const shard=(write.number-1)%2;
+      expect(write.partition_id).toBe(shard);
+      expect(write.ack_instance).toBe(`region-a-s${shard}-n1`);
+      expect(write.ack_revision).toBeTruthy();
+      for(const d of write.deliveries){
+        expect(d.instance).toBe(`${d.region}-s${shard}-n1`);
+        expect(d.revision).toBe(write.ack_revision);
+        expect(d.probe_attempts).toBeGreaterThan(0);
+      }
+    }
     expect(run.write_observations?.every(w=>w.ack_ok&&w.ack_ms!==undefined&&w.deliveries.length===2&&w.deliveries.every(d=>d.state==='delivered'&&d.observed_ms!==undefined))).toBe(true);
     await expect(page.getByRole('status').filter({hasText:'Сравнение завершено'})).toBeVisible();
     const trace=page.locator('.replication-trace');
     await expect(trace.locator('.trace-cell[data-state="delivered"]')).toHaveCount(24);
+    await expect(trace.locator('.coverage-shard')).toHaveCount(2);
+    await expect(trace.locator('.coverage-shard').first()).toContainText('4/4');
+    await trace.getByRole('button',{name:/Шард 0: 4\/4/}).click();
+    await expect(trace.getByRole('slider')).toHaveValue('7');
+    await expect(trace.locator('.trace-readout')).toContainText('region-a-s0-n1');
+    await expect(trace.locator('.trace-readout')).toContainText('region-c-s0-n1');
     await trace.getByRole('button',{name:'Просмотреть запись 1',exact:true}).click();
     await expect(trace.getByRole('slider')).toHaveValue('1');
     await expect(page.locator('.replication-chart-row')).toHaveCount(2);

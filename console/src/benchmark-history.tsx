@@ -24,7 +24,8 @@ const statusTone=(r:Run)=>r.state==='done'?'good':r.state==='error'?'bad':'warn'
 
 export function sameRequestPlan(a:Run,b:Run):boolean {
   if(scenario(a)!==scenario(b)||a.settings.requests!==b.settings.requests)return false;
-  if(scenario(a)==='replication')return true;
+  if(scenario(a)==='replication')return a.replication_plan?.protocol===b.replication_plan?.protocol&&a.replication_plan?.shard_strategy===b.replication_plan?.shard_strategy&&
+    (a.replication_plan?.shard_strategy!=='fixed_round_robin'||a.topology?.partition_count===b.topology?.partition_count);
   return a.settings.view===b.settings.view&&a.settings.seed===b.settings.seed&&a.settings.concurrency===b.settings.concurrency&&
     (a.settings.rate_mode??'fixed')===(b.settings.rate_mode??'fixed')&&a.settings.rps===b.settings.rps;
 }
@@ -42,9 +43,10 @@ function RunFacts({run}:{run:Run}) {
     <dl><div><dt>{t('Completed','Завершено')}</dt><dd>{run.completed} / {run.total}</dd></div><div><dt>{t('Finished at','Время окончания')}</dt><dd>{finished}</dd></div>
       <div><dt>{scenario(run)==='read'?t('Requests / phase','Запросов за этап'):t('Writes','Записей')}</dt><dd>{settings.requests}</dd></div>
       {scenario(run)==='read'&&<><div><dt>{t('Rate','Нагрузка')}</dt><dd>{settings.rate_mode==='unlimited'?t('Unlimited','Без лимита'):`${settings.rps} RPS`}</dd></div><div><dt>{t('Concurrent','Параллельных')}</dt><dd>{settings.concurrency}</dd></div><div><dt>Seed</dt><dd>{settings.seed}</dd></div></>}
+      {run.replication_plan&&<><div><dt>{t('Probe protocol','Протокол измерения')}</dt><dd>{run.replication_plan.protocol}</dd></div><div><dt>{t('Connection outside timing','Подключение вне замера')}</dt><dd>{run.replication_plan.connect_ms===undefined?'—':num(locale,run.replication_plan.connect_ms)+' '+t('ms','мс')}</dd></div></>}
       <div><dt>{t('Topology','Топология')}</dt><dd>{topology?`${regional.length} × ${topology.partition_count}`:'—'}</dd></div>
       <div><dt>{t('Gateway count','Шлюзов')}</dt><dd>{topology?regional.reduce((sum,r)=>sum+r.gateways.length,0):'—'}</dd></div>
-      <div><dt>{t('HTTP link RTT','RTT клиент / кэш / БД')}</dt><dd>{network?`${network.client_rtt_ms} / ${network.cache_rtt_ms} / ${network.db_rtt_ms} ${t('ms','мс')}`:'—'}</dd></div>
+      <div><dt>{scenario(run)==='read'?t('HTTP link RTT','RTT клиент / кэш / БД'):t('HTTP RTT (not used)','RTT HTTP (не используется)')}</dt><dd>{network?`${network.client_rtt_ms} / ${network.cache_rtt_ms} / ${network.db_rtt_ms} ${t('ms','мс')}`:'—'}</dd></div>
     </dl>
     {Object.keys(network?.replication_rtt_ms??{}).length>0&&<div className="archive-replication-context">{Object.entries(network?.replication_rtt_ms??{}).map(([id,ms])=><span key={id}>{id} <b>+{ms} {t('ms','мс')}</b></span>)}</div>}
     {regional.length>0&&<details className="archive-topology"><summary><Layers3 size={14} aria-hidden="true"/>{t('Recorded topology','Топология на момент замера')} · rev {topology?.revision}</summary>
@@ -113,8 +115,8 @@ function ArchivedDetail({run}:{run:Run}) {
     {run.error&&<Problem>{problemText(run.error,lang)}</Problem>}
     {ack&&<div className="archive-repl-ack"><span>{t('Master ACK','ACK master')} <strong>{ack.success} / {ack.attempted}</strong></span><span>p50 <strong>{value(ack.success?ack.p50_ms:undefined)}</strong></span><span>p95 <strong>{value(ack.success?ack.p95_ms:undefined)}</strong></span><span>p99 <strong>{value(ack.success?ack.p99_ms:undefined)}</strong></span></div>}
     {!!run.write_observations?.length&&<div className="archive-chart"><ReplicationTrace run={run}/></div>}
-    {!!run.replication_results?.length&&<Table heads={[t('Region','Регион'),t('Attempted','Записей'),t('Delivered','Доставлено'),t('Mismatches','Расхождения'),t('Timeouts','Таймауты'),'p50','p95','p99']}>
-      {run.replication_results.map(r=><tr key={r.region}><th scope="row">{r.region}</th><td>{r.attempted}</td><td>{r.delivered}</td><td>{r.mismatches}</td><td>{r.timeouts}</td><td>{value(r.delivered?r.p50_ms:undefined)}</td><td>{value(r.delivered?r.p95_ms:undefined)}</td><td>{value(r.delivered?r.p99_ms:undefined)}</td></tr>)}
+    {!!run.replication_results?.length&&<Table heads={[t('Region','Регион'),t('Attempted','Записей'),t('Delivered','Доставлено'),t('Mismatches','Расхождения'),t('Timeouts','Таймауты'),t('Cancelled','Прервано'),'p50','p95','p99']}>
+      {run.replication_results.map(r=><tr key={r.region}><th scope="row">{r.region}</th><td>{r.attempted}</td><td>{r.delivered}</td><td>{r.mismatches}</td><td>{r.timeouts}</td><td>{r.cancelled??0}</td><td>{value(r.delivered?r.p50_ms:undefined)}</td><td>{value(r.delivered?r.p95_ms:undefined)}</td><td>{value(r.delivered?r.p99_ms:undefined)}</td></tr>)}
     </Table>}
     <a className="button" download={`oracache-replication-${shortID(run)}.json`} href={'data:application/json;charset=utf-8,'+encodeURIComponent(JSON.stringify(run,null,2))}>{t('Download run JSON','Скачать JSON прогона')}</a>
   </>;

@@ -12,17 +12,17 @@ export interface RegionTopology {
   replication_proxy_count?:number;
 }
 export interface BenchmarkTopology {
-  ready:boolean; revision:number|string; partition_count:number;
+  ready:boolean; revision:number|string; partition_count:number; routing_mode?:'fixed'|'virtual_buckets'; routing_revision?:number|string;
   regions:RegionTopology[]; replication_targets?:string[]; error?:string;
 }
 export interface Distribution {
   attempted:number; p50_ms:number; p95_ms:number; p99_ms:number;
 }
 export interface ReplicationResult extends Distribution {
-  region:string; delivered:number; mismatches:number; timeouts:number;
+  region:string; delivered:number; mismatches:number; timeouts:number; cancelled?:number;
 }
 export interface WriteAck extends Distribution {
-  success:number; errors:number;
+  success:number; errors:number; cancelled?:number;
 }
 export type Shape={regions:number;partitions:number;replicas:number;gateways:number};
 const defaultShape:Shape={regions:2,partitions:2,replicas:1,gateways:1};
@@ -44,7 +44,7 @@ export function liveShape(topology?:BenchmarkTopology):Shape|undefined {
   const regions=topology?.regions??[];
   const first=regions[0];
   const shard=first?.partitions[0];
-  if(!first||!shard||topology?.partition_count!==first.partitions.length)return undefined;
+  if(!first||!shard||topology?.routing_mode==='virtual_buckets'||topology?.partition_count!==first.partitions.length)return undefined;
   const shape={regions:regions.length,partitions:first.partitions.length,replicas:shard.replicas.length,gateways:first.gateways.length};
   if(!validShape(shape)||regions.filter(r=>r.role==='master').length!==1)return undefined;
   if(!regions.every(r=>(r.role==='master'||r.role==='slave')&&
@@ -131,7 +131,7 @@ export function ClusterDiagram({topology,delays,change,disabled=false,frozen=fal
     <footer>{r.partitions.length} {t('shards','шард.')} · {countNodes(r)} {t('nodes','узлов')} · RF{replicationFactor(r)}</footer></>}
   </article>;
   return <section className="bench-topology" aria-label={t('Actual cluster topology','Фактическая топология кластера')}>
-    <div className="topology-title"><span><ShieldCheck size={15} aria-hidden="true"/>{frozen?t('Topology at run start','Топология на старте прогона'):t('Control Plane topology','Топология Control Plane')}</span><small>{topology.ready?(frozen?t('Ready at start','Готова на старте'):t('Ready','Готова')):t('Not ready','Не готова')} · rev {topology.revision} · {topology.partition_count} {t('shards','шард.')}</small></div>
+    <div className="topology-title"><span><ShieldCheck size={15} aria-hidden="true"/>{frozen?t('Topology at run start','Топология на старте прогона'):t('Control Plane topology','Топология Control Plane')}</span><small>{topology.ready?(frozen?t('Ready at start','Готова на старте'):t('Ready','Готова')):t('Not ready','Не готова')} · rev {topology.revision}{topology.routing_mode&&` · ${topology.routing_mode==='fixed'?t('Fixed','Fixed'):t('Virtual buckets','Virtual buckets')}`}{topology.routing_revision!==undefined&&` rev ${topology.routing_revision}`} · {topology.partition_count} {t('shards','шард.')}</small></div>
     {topology.error&&<p role="alert">{topology.error}</p>}
     {master?regionCard(master):null}
     {followers.length>0&&<div className="topology-slaves" style={{gridTemplateColumns:`repeat(${followers.length}, minmax(0,1fr))`}}>{followers.map(r=>{
@@ -187,25 +187,26 @@ export function ReplicationMonitor({run,network,starting=false}:{run?:Run;networ
   const [percentile,setPercentile]=useState<'p50_ms'|'p95_ms'|'p99_ms'>('p50_ms');
   const results=run?.replication_results??[];
   const ack=run?.write_ack;
+  const plan=run?.replication_plan;
   const used=run?.settings.scenario==='replication';
   const progress=used&&run.total?Math.min(100,run.completed*100/run.total):0;
-  const status=starting?t('Starting…','Запуск…'):run?.state==='running'&&run.cancel_requested?t('Stopping…','Остановка…'):run?.state==='cancelled'?t('Run stopped','Прогон остановлен'):run?.state==='running'?t('Measuring','Идёт измерение'):run?.state==='done'?t('Comparison complete','Сравнение завершено'):run?.state==='error'?t('Comparison failed','Ошибка сравнения'):t('Ready','Готово');
+  const status=starting?t('Starting…','Запуск…'):run?.state==='running'&&run.cancel_requested?t('Stopping…','Остановка…'):run?.state==='cancelled'?t('Run stopped','Прогон остановлен'):run?.state==='running'&&run.phase==='preparing_replication'?t('Preparing topology','Подготовка топологии'):run?.state==='running'&&run.phase==='connecting_gateways'?t('Connecting gateways','Подключение к Gateway'):run?.state==='running'?t('Measuring','Идёт измерение'):run?.state==='done'?t('Comparison complete','Сравнение завершено'):run?.state==='error'?t('Comparison failed','Ошибка сравнения'):t('Ready','Готово');
   const max=Math.max(1,...results.filter(r=>r.delivered>0).map(r=>r[percentile]));
   const measured=(n:number,v:number)=>n>0?fmt(locale,v,2):'—';
   return <section className="bench-instrument" aria-label={t('Regional replication telemetry','Телеметрия репликации')}>
     <header className="instrument-header"><div><h2>{t('Replication telemetry','Телеметрия репликации')}</h2><span role="status" className="instrument-status">{status}</span></div><div className="instrument-progress"><strong>{fmt(locale,progress)}%</strong><progress value={progress} max="100" aria-label={t('Experiment progress','Прогресс эксперимента')}/></div></header>
     <div className="instrument-live-row">{network}<aside className="replication-ack">
       <small>{t('Master write ACK','Подтверждение записи master')}</small><strong>{ack?measured(ack.success,ack.p95_ms):'—'} <span>{t('ms','мс')} p95</span></strong>
-      <dl><dt>{t('Confirmed','Подтверждено')}</dt><dd>{ack?`${fmt(locale,ack.success)} / ${fmt(locale,ack.attempted)}`:'—'}</dd><dt>{t('Errors','Ошибки')}</dt><dd>{ack?fmt(locale,ack.errors):'—'}</dd><dt>p50</dt><dd>{ack?measured(ack.success,ack.p50_ms):'—'} {t('ms','мс')}</dd><dt>p99</dt><dd>{ack?measured(ack.success,ack.p99_ms):'—'} {t('ms','мс')}</dd></dl>
+      <dl><dt>{t('Confirmed','Подтверждено')}</dt><dd>{ack?`${fmt(locale,ack.success)} / ${fmt(locale,ack.attempted)}`:'—'}</dd><dt>{t('Errors','Ошибки')}</dt><dd>{ack?fmt(locale,ack.errors):'—'}</dd>{!!ack?.cancelled&&<><dt>{t('Cancelled','Прервано')}</dt><dd>{ack.cancelled}</dd></>}<dt>p50</dt><dd>{ack?measured(ack.success,ack.p50_ms):'—'} {t('ms','мс')}</dd><dt>p99</dt><dd>{ack?measured(ack.success,ack.p99_ms):'—'} {t('ms','мс')}</dd></dl>{plan&&<div className="replication-connect-fact"><span>{t('gRPC connection setup','Подключение gRPC')}</span><strong>{plan.connect_ms===undefined?'—':fmt(locale,plan.connect_ms,2)+' '+t('ms','мс')}</strong><small>{t('Before the timed writes','До измеряемых записей')}</small></div>}
     </aside></div>
     <div className="replication-measurements">{run?.topology&&<small className="replication-topology-snapshot">{t('Measured topology','Топология замера')}: {run.topology.regions.length} {t('regions','регионов')} · {run.topology.partition_count} {t('shards per region','шардов/регион')} · rev {run.topology.revision}</small>}<div className="replication-chart-heading"><h3>{t('Observed delivery after master ACK','Наблюдаемая доставка после ACK master')}</h3><div className="instrument-options" role="group" aria-label={t('Lag percentile','Перцентиль задержки доставки')}>{(['p50_ms','p95_ms','p99_ms'] as const).map(p=><button key={p} type="button" aria-pressed={p===percentile} onClick={()=>setPercentile(p)}>{p.slice(0,3)}</button>)}</div></div>
       {!results.length?<p className="plot-caption">{t('No completed replication observations yet.','Пока нет завершённых измерений репликации.')}</p>:results.map(r=><div className="replication-chart-row" key={r.region}><b>{r.region}<small className="replication-measured-rtt">{t('Run RTT','RTT прогона')} +{fmt(locale,run?.settings.network?.replication_rtt_ms?.[r.region]??0)} {t('ms','мс')}</small></b><div className="replication-chart-track" aria-hidden="true">{r.delivered>0&&<div style={{transform:`scaleX(${Math.min(1,r[percentile]/max)})`}}/>}</div><strong>{measured(r.delivered,r[percentile])} {t('ms','мс')}</strong><small>{fmt(locale,r.delivered)}/{fmt(locale,r.attempted)} {t('delivered','доставлено')}</small></div>)}
-      <p className="plot-caption">{results.some(r=>r.delivered>0)&&<>{percentile.slice(0,3)+t('. Scale: 0–','. Шкала: 0–')}{fmt(locale,max,1)} {t('ms.','мс.')} </>}{t('A strictly local slave read observes the value; this is not network RTT.','Значение проверяется локальным чтением slave; это не сетевая RTT.')}</p>
+      <p className="plot-caption">{results.some(r=>r.delivered>0)&&<>{percentile.slice(0,3)+t('. Scale: 0–','. Шкала: 0–')}{fmt(locale,max,1)} {t('ms.','мс.')} </>}{t('A strictly local slave read observes the value; this is not network RTT.','Значение проверяется локальным чтением slave; это не сетевая RTT.')}{plan&&' '+t(`Poll interval ${plan.poll_interval_ms} ms; deadline ${plan.slave_deadline_ms} ms per slave.`,`Интервал опроса ${plan.poll_interval_ms} мс; таймаут ${plan.slave_deadline_ms} мс на slave.`)}{results.some(r=>r.delivered>0&&r.delivered<20)&&' '+t('Small sample: p95 and p99 describe near-maximum observed values.','Малая выборка: p95 и p99 характеризуют почти максимальные наблюдения.')}</p>
     </div>
     {!!run?.write_observations?.length&&<ReplicationTrace run={run}/>}
     <details className="bench-disclosure replication-detail"><summary><span>{t('Exact replication measurements','Точные измерения репликации')}</span></summary>
-      <Table heads={[t('Region','Регион'),t('Attempted','Записей'),t('Delivered','Доставлено'),t('Mismatches','Расхождения'),t('Timeouts','Таймауты'),'p50 '+t('ms','мс'),'p95 '+t('ms','мс'),'p99 '+t('ms','мс')]}>
-        {results.map(r=><tr key={r.region}><th scope="row">{r.region}</th><td>{r.attempted}</td><td>{r.delivered}</td><td>{r.mismatches}</td><td>{r.timeouts}</td><td>{measured(r.delivered,r.p50_ms)}</td><td>{measured(r.delivered,r.p95_ms)}</td><td>{measured(r.delivered,r.p99_ms)}</td></tr>)}
+      <Table heads={[t('Region','Регион'),t('Attempted','Записей'),t('Delivered','Доставлено'),t('Mismatches','Расхождения'),t('Timeouts','Таймауты'),t('Cancelled','Прервано'),'p50 '+t('ms','мс'),'p95 '+t('ms','мс'),'p99 '+t('ms','мс')]}>
+        {results.map(r=><tr key={r.region}><th scope="row">{r.region}</th><td>{r.attempted}</td><td>{r.delivered}</td><td>{r.mismatches}</td><td>{r.timeouts}</td><td>{r.cancelled??0}</td><td>{measured(r.delivered,r.p50_ms)}</td><td>{measured(r.delivered,r.p95_ms)}</td><td>{measured(r.delivered,r.p99_ms)}</td></tr>)}
       </Table>
       {used&&<div className="bench-export"><a className="button" download="oracache-replication.json" href={'data:application/json;charset=utf-8,'+encodeURIComponent(JSON.stringify(run,null,2))}>{t('Download run JSON','Скачать JSON прогона')}</a></div>}
     </details>

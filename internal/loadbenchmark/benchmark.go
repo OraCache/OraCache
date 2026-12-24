@@ -174,6 +174,7 @@ type Run struct {
 	FinishedAt         string             `json:"finished_at,omitempty"`
 	Series             []PhaseSeries      `json:"series,omitempty"`
 	Topology           *Topology          `json:"topology,omitempty"`
+	ReplicationPlan    *ReplicationPlan   `json:"replication_plan,omitempty"`
 	WriteAck           *AckStats          `json:"write_ack,omitempty"`
 	ReplicationResults []ReplicationStats `json:"replication_results,omitempty"`
 	WriteObservations  []WriteObservation `json:"write_observations,omitempty"`
@@ -369,7 +370,7 @@ func (s *Service) start(ctx context.Context, settings Settings) (Run, bool) {
 	s.live = nil
 	s.run = Run{ID: runID, StartedAt: time.Now().UTC().Format(time.RFC3339Nano), State: "running", Phase: "warming_db", Total: len(warmIDs) + 3*len(ids), Settings: settings, Results: []Result{}}
 	if settings.Scenario == "replication" {
-		s.run.Phase = "replication"
+		s.run.Phase = "preparing_replication"
 		s.run.Total = settings.Requests
 	}
 	s.done = make(chan struct{})
