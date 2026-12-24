@@ -1,0 +1,43 @@
+# syntax=docker/dockerfile:1
+FROM --platform=$BUILDPLATFORM golang:1.27.3-alpine AS build
+WORKDIR /src
+ENV GOWORK=off CGO_ENABLED=0
+COPY go.mod go.sum ./
+RUN go mod download
+COPY gen ./gen
+COPY internal ./internal
+COPY shardraft ./shardraft
+ARG TARGETOS
+ARG TARGETARCH
+ENV GOOS=$TARGETOS GOARCH=$TARGETARCH
+
+FROM build AS build-oracache
+COPY cmd/cp-api ./cmd/cp-api
+COPY cmd/storage-node ./cmd/storage-node
+COPY cmd/api-gateway ./cmd/api-gateway
+RUN go build -trimpath -o /out/ ./cmd/cp-api ./cmd/storage-node ./cmd/api-gateway && mkdir /state
+
+FROM build AS build-oractl
+COPY sdk ./sdk
+COPY cmd/oracache ./cmd/oracache
+WORKDIR /src/cmd/oracache
+RUN go build -trimpath -o /out/oractl . && ln -s oractl /out/oracache
+
+FROM build AS build-loadgen
+COPY cmd/storage-load ./cmd/storage-load
+RUN go build -trimpath -o /storage-load ./cmd/storage-load
+
+FROM scratch AS oracache
+COPY --from=build-oracache /out/ /
+COPY --chown=65532:65532 --from=build-oracache /state/ /state/
+USER 65532:65532
+
+FROM alpine:3.23 AS oractl
+RUN apk add --no-cache jq wget
+COPY --from=build-oractl /out/ /usr/local/bin/
+CMD ["sleep", "infinity"]
+
+FROM scratch AS loadgen
+COPY --from=build-loadgen /storage-load /storage-load
+USER 65532:65532
+ENTRYPOINT ["/storage-load"]
