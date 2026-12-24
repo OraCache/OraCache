@@ -1,9 +1,9 @@
-import { useI18n } from './i18n';
+import { profileNameText, useI18n } from './i18n';
 import { Link } from 'react-router';
 import { ArrowRight, ChartNoAxesCombined, CodeXml, Database, ExternalLink, Settings } from 'lucide-react';
 import type { ClusterProps } from './cluster';
 import { metric } from './api';
-import { Badge, clock, Details, Empty, GrafanaLink, Heading, Panel, Problem, Table } from './ui';
+import { Badge, clock, Details, Empty, GrafanaLink, Heading, Panel, SourceNotice, Table } from './ui';
 
 export function ReplicationPage({ snapshot, config }: ClusterProps) {
   const { t, locale } = useI18n();
@@ -11,15 +11,18 @@ export function ReplicationPage({ snapshot, config }: ClusterProps) {
   const links = Array.from(new Map(discovered.map(item => [`${item.metric.region}:${item.metric.target_region}:${item.metric.partition}`, item])).values());
   return <>
     <Heading title={t("Cross-region Replication", "Межрегиональная репликация")} caption={t("Asynchronous delivery and confirmed outbox samples", "Асинхронная доставка и измерения очереди отправки")} action={<Link className="button subtle" to="/data">{t("Compare a key", "Сравнить ключ")}<ArrowRight size={15} /></Link>} />
-    {snapshot?.monitoring !== 'connected' && <Problem>{t('Prometheus', 'Соединение с Prometheus:')} <Badge label={snapshot?.monitoring ?? 'connecting'} /></Problem>}
+    <SourceNotice source="Prometheus" state={snapshot?.monitoring}>{t("This profile does not collect continuous outbox metrics. Benchmark replication can still measure real regional delivery.", "Этот профиль не собирает постоянные метрики outbox. В тесте репликации можно измерить реальную межрегиональную доставку.")}</SourceNotice>
+    {config?.benchmark_enabled && <div className="quiet-banner"><Link to="/benchmark?scenario=replication">{t("Open the regional delivery benchmark", "Открыть тест межрегиональной доставки")} <ArrowRight size={14} aria-hidden="true"/></Link></div>}
     {!links.length && <Empty>{t("No replication series available.", "Пока нет метрик репликации.")}</Empty>}
     {links.map(item => {
       const { region, target_region: target, partition } = item.metric;
+      if (!region || !target || partition === undefined) return null;
       const group = snapshot?.config?.partitions?.find(entry => entry.region === region && (entry.partition_id ?? 0) === Number(partition));
       const destination = snapshot?.config?.partitions?.find(entry => entry.region === target && (entry.partition_id ?? 0) === Number(partition));
       const leader = snapshot?.control === 'connected' && group?.readable ? group.leader_node_id : undefined;
-      const pending = leader ? metric(snapshot, 'oracache_replication_outbox_pending', leader, region)?.value[1] : undefined;
-      const limit = leader ? metric(snapshot, 'oracache_replication_outbox_limit', leader, region)?.value[1] : undefined;
+      const labels = { target_region: target, partition };
+      const pending = leader ? metric(snapshot, 'oracache_replication_outbox_pending', leader, region, labels)?.value[1] : undefined;
+      const limit = leader ? metric(snapshot, 'oracache_replication_outbox_limit', leader, region, labels)?.value[1] : undefined;
       return <Panel className="spaced" key={`${region}:${target}:${partition}`} title={`${region} → ${target} · P${partition}`} icon={<ArrowRight size={17} />}
         action={<GrafanaLink config={config} region={region} partition={Number(partition)} label={t("Open metrics", "Открыть метрики")} />}>
         <div className="panel-body"><Details rows={[
@@ -37,6 +40,7 @@ export function ReplicationPage({ snapshot, config }: ClusterProps) {
 export function GrafanaPage({ snapshot, config }: ClusterProps) {
   const { t } = useI18n();
   return <><Heading title="Grafana" caption={t("Operational dashboards and historical metrics", "Панели мониторинга и история метрик")} icon={<ChartNoAxesCombined size={26} />} action={<GrafanaLink config={config} />} />
+    <SourceNotice source="Grafana" state={snapshot?.grafana}>{t("This connection profile does not include a monitoring dashboard.", "В этом профиле не подключена панель мониторинга.")}</SourceNotice>
     <Panel title={t("Monitoring connections", "Подключения мониторинга")}><div className="panel-body">
       <Details rows={[
         ['Prometheus', <Badge label={snapshot?.monitoring ?? 'Connecting'} />],
@@ -80,7 +84,7 @@ export function SettingsPage({ config, theme, changeTheme, profiles = false }: C
     {!profiles && <Panel title={t('Language', 'Язык')} className="spaced"><div className="panel-body"><div className="segments" role="group" aria-label={t('Interface language', 'Язык интерфейса')}>
       {([ ['en', 'English'], ['ru', 'Русский'] ] as const).map(([code, label]) => <button type="button" key={code} lang={code} aria-pressed={lang === code} onClick={() => setLang(code)}>{label}</button>)}
     </div></div></Panel>}
-    <Panel title={config?.profile === "Profile benchmark" ? t("Profile benchmark", "Тест профилей") : config?.profile === "Local Docker" ? t("Local Docker", "Локальный Docker") : config?.profile ?? t("Connection", "Подключение")} icon={<Database size={17} />}><div className="panel-body">
+    <Panel title={config ? profileNameText(config.profile, t) : t("Connection", "Подключение")} icon={<Database size={17} />}><div className="panel-body">
       <Details rows={[
         [t("Console version", "Версия консоли"), config?.version], [t("Cache and membership mutations", "Изменение кэша и состава реплик"), config ? config.write_enabled ? t("Enabled", "Разрешено") : t("Read only", "Только чтение") : undefined],
         [t("Docker mutations", "Изменения в Docker"), config ? config.docker_writes ? t("Enabled", "Разрешено") : t("Disabled", "Запрещено") : undefined],

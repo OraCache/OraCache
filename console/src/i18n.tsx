@@ -67,3 +67,12 @@ export function problemText(value: string, lang: Language): string {
     default: return value; // preserve server diagnostics verbatim
   }
 }
+
+export function profileNameText(name: string, t: Translate): string {
+  switch (name) {
+    case 'Profile benchmark': return t(name, 'Тест профилей');
+    case 'Profile topology benchmark': return t(name, 'Тест топологии');
+    case 'Local Docker': return t(name, 'Локальный Docker');
+    default: return name;
+  }
+}

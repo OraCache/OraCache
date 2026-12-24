@@ -1,12 +1,12 @@
 import type { Language } from './i18n';
-import { statusText, useI18n } from './i18n';
+import { useI18n } from './i18n';
 import { useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import { Box, Cable, Clipboard, Layers3, Network, Pause, Play, RefreshCw, Terminal } from 'lucide-react';
 import { useQuery } from './api';
 import type { Container } from './api';
 import type { ClusterProps } from './cluster';
-import { Badge, bytes, clock, Details, Empty, Heading, Panel, Problem, Table } from './ui';
+import { Badge, bytes, clock, Details, Empty, Heading, Panel, Problem, SourceNotice, Table } from './ui';
 
 interface Inspection {
   readonly state: { readonly StartedAt: string; readonly ExitCode: number; readonly OOMKilled: boolean };
@@ -86,22 +86,22 @@ export function InfrastructurePage({ snapshot }: ClusterProps) {
   const containers = snapshot?.containers ?? [];
   const matching = containers.filter(item => [item.name, item.service, category(item), localized(category(item), lang)].join(' ').toLowerCase().includes(filter.trim().toLowerCase()));
   const selected = containers.find(container => container.id === id);
-  const networks = useQuery<readonly NetworkResource[]>(tab === 'networks' ? '/infrastructure/networks' : undefined, 8000);
-  const volumes = useQuery<readonly VolumeResource[] | null>(tab === 'volumes' ? '/infrastructure/volumes' : undefined, 8000);
+  const networks = useQuery<readonly NetworkResource[]>(tab === 'networks' && snapshot?.docker === 'connected' ? '/infrastructure/networks' : undefined, 8000);
+  const volumes = useQuery<readonly VolumeResource[] | null>(tab === 'volumes' && snapshot?.docker === 'connected' ? '/infrastructure/volumes' : undefined, 8000);
   return <>
     <Heading title={t("Infrastructure Explorer", "Инфраструктура")} caption={t("Project-scoped inventory from Docker Engine", "Контейнеры, сети и тома проекта по данным Docker Engine")} icon={<Box size={26} />} />
     <div className="segments section-tabs" role="group" aria-label={t("Infrastructure views", "Разделы инфраструктуры")}>{(['containers', 'networks', 'volumes'] as const).map(item =>
       <button aria-pressed={item === tab} key={item} onClick={() => setParams(item === 'containers' ? {} : { tab: item })}>{views[item]}</button>)}</div>
-    {snapshot?.docker !== 'connected' && <Problem>Docker: {statusText(snapshot?.docker ?? 'connecting', lang)}.</Problem>}
+    <SourceNotice source="Docker" state={snapshot?.docker}>{t("Container, network and volume inventory is deliberately unavailable in this read-only connection.", "Просмотр контейнеров, сетей и томов недоступен в этом профиле без доступа к Docker.")}</SourceNotice>
     {tab === 'networks' ? <Panel title={t("Networks", "Сети")}><Table heads={[t("Name", "Название"), t("Driver", "Драйвер"), t("Scope", "Область действия"), t("Subnets", "Подсети"), t("Internet access", "Доступ в интернет")]}>
       {networks.data?.map(item => <tr key={item.Id}><td>{item.Name}</td><td>{item.Driver}</td><td>{item.Scope}</td><td>{item.IPAM.Config?.map(entry => entry.Subnet).join(', ')}</td><td>{item.Internal ? t("Internal", "Только внутри сети") : t("External routing enabled", "Внешняя маршрутизация включена")}</td></tr>)}
-    </Table>{!networks.error && networks.data?.length === 0 && <Empty>{t('No project networks reported.', 'У проекта нет сетей.')}</Empty>}{networks.error && <Problem>{t('Network list unavailable:', 'Не удалось получить список сетей:')} {networks.error}</Problem>}</Panel> : tab === 'volumes' ? <Panel title={t("Volumes", "Тома")}>
+    </Table>{snapshot?.docker === 'disabled' && <Empty>{t("Network inventory is not enabled.", "Инвентаризация сетей не настроена.")}</Empty>}{!networks.error && networks.data?.length === 0 && <Empty>{t('No project networks reported.', 'У проекта нет сетей.')}</Empty>}{networks.error && <Problem>{t('Network list unavailable:', 'Не удалось получить список сетей:')} {networks.error}</Problem>}</Panel> : tab === 'volumes' ? <Panel title={t("Volumes", "Тома")}>
       <Table heads={[t("Name", "Название"), t("Driver", "Драйвер"), t("Scope", "Область действия"), t("Created", "Создан")]}>{volumes.data?.map(item => <tr key={item.Name}><td>{item.Name}</td><td>{item.Driver}</td><td>{item.Scope}</td><td>{item.CreatedAt}</td></tr>)}</Table>
       {volumes.error && <Problem>{t('Volume list unavailable:', 'Не удалось получить список томов:')} {volumes.error}</Problem>}
-      {!volumes.error && volumes.data?.length === 0 && <Empty>{t("No project volumes reported.", "У проекта нет томов.")}</Empty>}
+      {snapshot?.docker === 'disabled' && <Empty>{t("Volume inventory is not enabled.", "Инвентаризация томов не настроена.")}</Empty>}{!volumes.error && volumes.data?.length === 0 && <Empty>{t("No project volumes reported.", "У проекта нет томов.")}</Empty>}
     </Panel> : <div className={selected ? 'inventory-layout' : ''}>
       <Panel title={`${t('Containers', 'Контейнеры')} (${containers.length})`} icon={<Box size={17} />} action={<input aria-label={t("Filter containers", "Поиск контейнеров")} placeholder={t("Filter containers", "Найти контейнер")} value={filter} onChange={e => setFilter(e.target.value)} />}>
-        {containers.length === 0 ? <Empty>{t("No containers reported.", "Контейнеры проекта не обнаружены.")}</Empty> : matching.length === 0 ? <Empty>{t('No matching containers.', 'Контейнеры не найдены по этому запросу.')}</Empty> : <Table heads={[t("Name / Service", "Имя / сервис"), t("State", "Состояние"), t("Ports", "Порты"), t("Networks", "Сети")]}>
+        {containers.length === 0 ? <Empty>{snapshot?.docker === 'disabled' ? t("Docker inventory is not configured.", "Инвентаризация Docker не настроена.") : t("No containers reported.", "Контейнеры проекта не обнаружены.")}</Empty> : matching.length === 0 ? <Empty>{t('No matching containers.', 'Контейнеры не найдены по этому запросу.')}</Empty> : <Table heads={[t("Name / Service", "Имя / сервис"), t("State", "Состояние"), t("Ports", "Порты"), t("Networks", "Сети")]}>
           {matching.map(item =>
             <tr key={item.id} className={item.id === id ? 'selected-row' : ''}><td><button className="link-button" onClick={() => setParams({ id: item.id })}>{item.name}</button>
               <small>{localized(category(item), lang)}{item.managed && t(" · managed", " · управляемый")}</small></td><td><Badge label={item.state} /><small>{item.status}</small></td>
@@ -145,7 +145,7 @@ export function LogsPage({ snapshot }: ClusterProps) {
   const [clipboard, setClipboard] = useState('');
   const containers = snapshot?.containers ?? [];
   const id = params.get('id') ?? containers[0]?.id ?? '';
-  const logs = useQuery<readonly LogLine[]>(id ? `/infrastructure/containers/${id}/logs?tail=${tail}&stream=${stream}` : undefined, live ? 3000 : 0);
+  const logs = useQuery<readonly LogLine[]>(id && snapshot?.docker === 'connected' ? `/infrastructure/containers/${id}/logs?tail=${tail}&stream=${stream}` : undefined, live ? 3000 : 0);
   const filtered = (logs.data ?? []).filter(line => line.text.toLowerCase().includes(query.toLowerCase()) &&
     (!level || line.text.includes(`"level":"${level}"`)));
   const display = (line: string): string => {
@@ -156,8 +156,9 @@ export function LogsPage({ snapshot }: ClusterProps) {
   };
   return <>
     <Heading title={t("Container Logs", "Журналы контейнеров")} caption={t("Bounded stdout and stderr from Docker Engine", "Последние строки stdout и stderr по данным Docker Engine")} icon={<Terminal size={24} />} />
-    <Panel title={t("Log viewer", "Просмотр журналов")} action={<div className="row"><button onClick={() => setLive(!live)}>{live ? <Pause size={15} /> : <Play size={15} />}{live ? t("Pause", "Приостановить") : t("Live tail", "Следить за журналом")}</button>
-      <button aria-label={t("Reload logs", "Обновить журнал")} onClick={logs.refresh}><RefreshCw size={15} /></button>
+    <SourceNotice source="Docker" state={snapshot?.docker}>{t("Container logs require the scoped Docker provider. Application and benchmark metrics remain available independently.", "Журналы контейнеров требуют подключения провайдера Docker. Метрики приложения и бенчмарка доступны независимо.")}</SourceNotice>
+    <Panel title={t("Log viewer", "Просмотр журналов")} action={<div className="row"><button disabled={!id} onClick={() => setLive(!live)}>{live ? <Pause size={15} /> : <Play size={15} />}{live ? t("Pause", "Приостановить") : t("Live tail", "Следить за журналом")}</button>
+      <button aria-label={t("Reload logs", "Обновить журнал")} disabled={!id} onClick={logs.refresh}><RefreshCw size={15} /></button>
       <button onClick={() => { void navigator.clipboard.writeText(filtered.map(line => line.text).join('')).then(() => setClipboard('Copied'), () => setClipboard('Copy failed')); }} disabled={filtered.length === 0}><Clipboard size={15} />{t("Copy", "Скопировать")}</button>
       <span className="muted" role="status">{clipboard === 'Copied' ? t('Copied', 'Скопировано') : clipboard ? t('Copy failed', 'Не удалось скопировать') : ''}</span></div>}>
       <div className="log-toolbar">
@@ -170,7 +171,7 @@ export function LogsPage({ snapshot }: ClusterProps) {
         <label className="checkbox"><input type="checkbox" checked={format} onChange={e => setFormat(e.target.checked)} />{t("Format JSON", "Форматировать JSON")}</label>
       </div>
       {logs.error ? <Problem>{t('Could not load logs:', 'Не удалось загрузить журнал:')} {logs.error}</Problem> : <pre className="logs" aria-label={t("Container log output", "Журнал контейнера")}>
-        {filtered.length === 0 ? t("No matching log lines.", "Подходящих строк не найдено.") : filtered.map((line, index) => <span key={index} className={`log-line ${line.stream}`}><small>{line.stream}</small>{display(line.text)}</span>)}
+        {filtered.length === 0 ? snapshot?.docker === 'disabled' ? t("Docker log access is not configured.", "Доступ к журналам Docker не настроен.") : t("No matching log lines.", "Подходящих строк не найдено.") : filtered.map((line, index) => <span key={index} className={`log-line ${line.stream}`}><small>{line.stream}</small>{display(line.text)}</span>)}
       </pre>}
     </Panel>
   </>;
@@ -185,13 +186,14 @@ export function ServicesPage({ snapshot }: ClusterProps) {
       <Link to="/regions"><Cable size={20} />{t("Regional Gateways", "Региональные шлюзы")}</Link><span>gRPC</span><Link to="/nodes"><Layers3 size={20} />{t("Storage Nodes", "Узлы хранения")}</Link>
       <span>{t("regional Raft", "Raft внутри региона")}</span><Link to="/replication"><Network size={20} />{t("Async replication", "Асинхронная репликация")}</Link>
     </div>
+    <SourceNotice source="Docker" state={snapshot?.docker}>{t("Architecture descriptions are available; process observations require Docker inventory.", "Описание архитектуры доступно; для наблюдения процессов требуется инвентаризация Docker.")}</SourceNotice>
     <div className="service-grid">
       {Object.entries(modules).map(([name, parts]) => <Panel key={name} title={localized(name, lang)} icon={<Box size={17} />}>
         <div className="panel-body">
           <ul className="module-list">{parts.map(part => <li key={part}>{localized(part, lang)}</li>)}</ul>
           <div className="muted">{t("Observed containers", "Найденные контейнеры")}</div>
           <div className="row">{observed.filter(item => category(item) === name).map(item => <Link className="button" key={item.id} to={`/containers?id=${item.id}`}>{item.service} <Badge label={item.state} /></Link>)}</div>
-          {observed.every(item => category(item) !== name) && <small className="muted">{t("No matching process observed.", "Соответствующих процессов не обнаружено.")}</small>}
+          {observed.every(item => category(item) !== name) && <small className="muted">{snapshot?.docker === 'disabled' ? t("Inventory not configured.", "Инвентаризация не настроена.") : t("No matching process observed.", "Соответствующих процессов не обнаружено.")}</small>}
         </div>
       </Panel>)}
     </div>

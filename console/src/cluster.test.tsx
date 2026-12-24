@@ -81,3 +81,25 @@ describe('Russian cluster pages', () => {
     expect(ops).toContain('Журнал операций');
   });
 });
+
+describe('cluster health', () => {
+  it('does not report healthy when any master partition cannot accept writes', async () => {
+    const { health } = await import('./ui');
+    const masterRegion = { region_id: 'a', role: 'REGION_ROLE_MASTER' };
+    const slaveRegion = { region_id: 'b', role: 'REGION_ROLE_SLAVE' };
+    const healthy: Snapshot = {...snapshot, config: {
+      regions: [masterRegion, slaveRegion], partition_count:2,
+      partitions: [
+        { region:'a', partition_id:0, readable:true, writable:true },
+        { region:'a', partition_id:1, readable:true, writable:true },
+        { region:'b', partition_id:0, readable:true, writable:false },
+        { region:'b', partition_id:1, readable:true, writable:false }
+      ]
+    }};
+    expect(health(healthy)).toBe('Healthy');
+    const partitions = healthy.config?.partitions ?? [];
+    expect(health({...healthy,config:{...healthy.config,partitions:partitions.map(group=>group.region==='a'&&group.partition_id===1?{...group,writable:false}:group)}})).toBe('Degraded');
+    expect(health({...healthy,config:{...healthy.config,partitions:partitions.slice(0,3)}})).toBe('Degraded');
+    expect(health({...healthy,control:'unavailable'})).toBe('Stale');
+  });
+});

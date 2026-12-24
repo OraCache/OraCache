@@ -1,3 +1,4 @@
+import { MemoryRouter } from 'react-router';
 import { plottedValue, axisLimit, gaugeReading } from './benchmark-plot';
 import { I18nProvider } from './i18n';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -28,7 +29,7 @@ describe('cache benchmark', () => {
 });
 
 it('offers the two real workload views, including basic profile for single index reads', () => {
-  const html = renderToStaticMarkup(<BenchmarkPage config={{ benchmark_enabled: true, profile: 'demo', regions: [], grafana: '', version: 'test', write_enabled: false, docker_writes: false, image: '', network: '' }} />);
+  const html = renderToStaticMarkup(<MemoryRouter><BenchmarkPage config={{ benchmark_enabled: true, profile: 'demo', regions: [], grafana: '', version: 'test', write_enabled: false, docker_writes: false, image: '', network: '' }} /></MemoryRouter>);
   expect(html).toContain('Profile overview');
   expect(html).toContain('Basic profile');
   expect(html).toContain('without artificial delays');

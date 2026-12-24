@@ -1,5 +1,5 @@
-import type { ReactNode } from 'react';
-import { CircleAlert, CircleCheck, CircleDot, Clock3, ExternalLink, MinusCircle } from 'lucide-react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { ArrowRight, CircleAlert, CircleCheck, CircleDot, Clock3, ExternalLink, Info, MinusCircle } from 'lucide-react';
 import type { Config, ObservedEvent, Snapshot } from './api';
 import { Link } from 'react-router';
 import { problemText, statusText, useI18n } from './i18n';
@@ -28,13 +28,42 @@ export function Empty({ children }: { children: ReactNode }) {
 }
 export function Problem({ children }: { children: ReactNode }) {
   const {lang} = useI18n();
-  return <div className="problem" role="alert"><CircleAlert size={16} /><span>{typeof children === 'string' ? problemText(children, lang) : children}</span></div>;
+  return <div className="problem" role="alert"><CircleAlert size={16} aria-hidden="true" /><span>{typeof children === 'string' ? problemText(children, lang) : children}</span></div>;
+}
+/** Disabled integration is intentional configuration, not a failed service. */
+export function SourceNotice({ source, state, children }: { source: string; state: string | undefined; children?: ReactNode }) {
+  const { t } = useI18n();
+  if (state === 'connected') return null;
+  if (state === 'disabled' || state === 'unmonitored') return <div className="source-notice">
+    <Info size={19} aria-hidden="true"/><div><strong>{source} · {t("Not configured", "Не настроено")}</strong><p>{children ?? t("This connection profile does not include that integration.", "Этот источник не входит в текущий профиль подключения.")}</p></div>
+    <Link to="/profiles">{t("Profile settings", "Профиль подключения")}<ArrowRight size={14} aria-hidden="true"/></Link>
+  </div>;
+  if (state === undefined || state === 'connecting') return <div className="quiet-banner" role="status">{t("Connecting to", "Подключение к")} {source}…</div>;
+  return <Problem>{source}: <Badge label={state}/>. {t("Check the configured connection and service.", "Проверьте подключение и состояние сервиса.")}</Problem>;
 }
 export function Details({ rows }: { rows: readonly (readonly [string, ReactNode])[] }) {
   return <dl className="details">{rows.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value ?? '—'}</dd></div>)}</dl>;
 }
 export function Table({ heads, children }: { heads: readonly string[]; children: ReactNode }) {
-  return <div className="table-wrap"><table><thead><tr>{heads.map(item => <th key={item} scope="col">{item}</th>)}</tr></thead><tbody>{children}</tbody></table></div>;
+  const { t } = useI18n();
+  const container = useRef<HTMLDivElement>(null);
+  const [overflow, setOverflow] = useState(false);
+  useEffect(() => {
+    const element = container.current;
+    const table = element?.querySelector('table');
+    if (!element || !table) return;
+    const measure = () => setOverflow(element.scrollWidth > element.clientWidth + 2);
+    const resize = new ResizeObserver(measure);
+    resize.observe(element);
+    resize.observe(table);
+    measure();
+    return () => resize.disconnect();
+  }, []);
+  return <>{overflow && <div className="table-scroll-hint"><ArrowRight size={13} aria-hidden="true"/>{t("Scroll for more columns", "Прокрутите для остальных столбцов")}</div>}
+    <div className="table-wrap" ref={container} data-columns={heads.length} tabIndex={overflow ? 0 : undefined}
+      role={overflow ? "region" : undefined} aria-label={overflow ? t("Scrollable data table", "Прокручиваемая таблица данных") : undefined}>
+      <table><thead><tr>{heads.map(item => <th key={item} scope="col">{item}</th>)}</tr></thead><tbody>{children}</tbody></table>
+    </div></>;
 }
 export function Activity({ events, compact = false }: { events: readonly ObservedEvent[]; compact?: boolean }) {
   const {t, lang, locale} = useI18n();
@@ -78,7 +107,14 @@ export function health(snapshot: Snapshot | undefined): string {
   if (snapshot === undefined || snapshot.control === 'connecting') return 'Connecting';
   if (snapshot.control !== 'connected') return snapshot.config === null ? 'Unavailable' : 'Stale';
   const groups = snapshot.config?.partitions ?? [];
-  if (groups.length === 0 || groups.some(group => !group.readable) || !groups.some(group => group.writable)) return 'Degraded';
+  const regions = snapshot.config?.regions ?? [];
+  const masters = regions.filter(region => region.role === 'REGION_ROLE_MASTER');
+  const expected = snapshot.config?.partition_count;
+  if (groups.length === 0 || groups.some(group => !group.readable) || masters.length !== 1) return 'Degraded';
+  if (expected !== undefined && expected > 0 && regions.some(region =>
+    new Set(groups.filter(group => group.region === region.region_id).map(group => group.partition_id ?? 0)).size !== expected)) return 'Degraded';
+  const masterGroups = groups.filter(group => group.region === masters[0]?.region_id);
+  if (!masterGroups.length || masterGroups.some(group => !group.writable)) return 'Degraded';
   return 'Healthy';
 }
 export function GrafanaLink({ config, region, partition, node, label = 'Open Grafana' }: {

@@ -45,3 +45,24 @@ describe('localized console tools', () => {
     expect(view(<SettingsPage {...empty} theme="dark" changeTheme={() => undefined} profiles />)).not.toContain('aria-label="Язык интерфейса"');
   });
 });
+
+it('matches outbox measurements to the exact source leader, destination and partition', async () => {
+  const { metric } = await import('./api');
+  const makeMetric = (target: string, partition: string, value: string) => ({
+    metric: { console_metric: 'oracache_replication_outbox_pending', region: 'a', node_id:'a-1', target_region:target, partition },
+    value: [0,value] as const
+  });
+  const snapshot = { at:'2026-12-24T00:00:00Z',topology_at:'2026-12-24T00:00:00Z',control:'connected',docker:'disabled',monitoring:'connected',grafana:'unmonitored',
+    config:null,routes:null,containers:null,events:[],metrics:[makeMetric('b','0','7'),makeMetric('c','0','13'),makeMetric('c','1','23')] };
+  expect(metric(snapshot,'oracache_replication_outbox_pending','a-1','a',{target_region:'c',partition:'0'})?.value[1]).toBe('13');
+  expect(metric(snapshot,'oracache_replication_outbox_pending','a-1','a',{target_region:'c',partition:'1'})?.value[1]).toBe('23');
+  expect(metric(snapshot,'oracache_replication_outbox_pending','a-1','a',{target_region:'d',partition:'0'})).toBeUndefined();
+});
+
+it('distinguishes disabled observational integrations from failed connections', async () => {
+  const { SourceNotice } = await import('./ui');
+  const disabled = view(<SourceNotice source="Docker" state="disabled" />,'en');
+  expect(disabled).toContain('Not configured');
+  expect(disabled).not.toContain('role="alert"');
+  expect(view(<SourceNotice source="Docker" state="unavailable" />,'en')).toContain('role="alert"');
+});

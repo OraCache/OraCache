@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router';
 import { ArrowRight, BarChart3, Database, Play, Search, Server, Network, Monitor } from 'lucide-react';
 import { api, message, send } from './api';
 import type { Config } from './api';
@@ -156,7 +157,11 @@ export function AppliedNetwork({run}:{run:Run}) {
 export function BenchmarkPage({ config }: { config?: Config }) {
   const { t, lang } = useI18n();
   const [settings, setSettings] = useState<Settings>(defaultSettings);
-  const [scenario,setScenario]=useState<Scenario>('read');
+  const [params, setParams] = useSearchParams();
+  const choice = params.get('scenario');
+  const requestedScenario: Scenario | undefined = choice === 'replication' ? 'replication' : choice === 'read' ? 'read' : undefined;
+  const hydrated = useRef(false);
+  const [runs, setRuns] = useState<Partial<Record<Scenario,Run>>>({});
   const [writes,setWrites]=useState(10);
   const [topology,setTopology]=useState<BenchmarkTopology>();
   const [topologyError,setTopologyError]=useState('');
@@ -172,6 +177,10 @@ export function BenchmarkPage({ config }: { config?: Config }) {
   const [profile, setProfile] = useState<{ value: unknown; source: string; selects: string; view: View }>();
   const [profileError, setProfileError] = useState('');
   const active = starting || run?.state === 'running';
+  const scenario: Scenario = run?.state === 'running' ? run.settings.scenario ?? 'read' : requestedScenario ?? run?.settings.scenario ?? 'read';
+  const setScenario = (value: Scenario) => setParams(previous => {
+    const next = new URLSearchParams(previous); next.set('scenario',value); return next;
+  });
   const enabled = config?.benchmark_enabled === true;
   useEffect(() => {
     if (!enabled) return;
@@ -182,7 +191,21 @@ export function BenchmarkPage({ config }: { config?: Config }) {
       const epoch = requestEpoch.current;
       try {
         const data = await api<Run>('/benchmark/runs/current', { signal: controller.signal });
-        if (!disposed && epoch === requestEpoch.current) { setRun(data); setError(''); }
+        if (!disposed && epoch === requestEpoch.current) {
+          setRun(data); setError('');
+          if (data.state !== 'idle') {
+            const measuredScenario = data.settings.scenario ?? 'read';
+            setRuns(previous=>({...previous,[measuredScenario]:data}));
+            if (!hydrated.current) {
+              if (measuredScenario==='read') setSettings({...defaultSettings,...data.settings});
+              else {
+                setWrites(data.settings.requests);
+                setSettings(previous=>({...previous,network:{...localNetwork,replication_rtt_ms:data.settings.network?.replication_rtt_ms??{}}}));
+              }
+            }
+          }
+          hydrated.current = true;
+        }
       } catch (e) {
         if (!disposed && epoch === requestEpoch.current) setError(message(e));
       } finally {
@@ -217,6 +240,8 @@ export function BenchmarkPage({ config }: { config?: Config }) {
 
       requestEpoch.current++;
       setRun(data);
+      hydrated.current = true;
+      setRuns(previous=>({...previous,[scenario]:data}));
     } catch (e) { setStartError(message(e)); }
     finally { setStarting(false); }
   }
@@ -238,9 +263,9 @@ export function BenchmarkPage({ config }: { config?: Config }) {
     controls.every(c => (c.key==='rps' && unlimited) || Number.isInteger(settings[c.key]) && settings[c.key] >= c.min && settings[c.key] <= c.max)) && validNetwork(settings.network ?? localNetwork);
   const available=!topology||topology.ready||(!topology.regions.length&&topology.error?.includes('not configured'));
   const currentTopology=run?.state==='running'?(run.topology??topology):topology;
-  const observedRun=run?.state!=='idle'?run:undefined;
-  const displayedScenario=observedRun?.settings.scenario??scenario;
-  const diagram=<NetworkDiagram network={settings.network??localNetwork} run={run} topology={currentTopology} scenario={active?displayedScenario:scenario} change={network=>setSettings(s=>({...s,network}))} disabled={active}/>;
+  const observedRun = starting ? undefined : run?.state==='running' ? run : runs[scenario];
+  const draft: Run = {state:'idle',phase:'idle',completed:0,total:0,results:[],settings:{...settings,scenario}};
+  const diagram=<NetworkDiagram network={settings.network??localNetwork} run={observedRun} topology={currentTopology} scenario={scenario} change={network=>setSettings(s=>({...s,network}))} disabled={active}/>;
   return <div className="stack benchmark-page">
     <Heading title={t("Cache Benchmark", "Тестирование кэша")} caption={t('PostgreSQL and OraCache on the same HTTP workload','PostgreSQL и OraCache под одинаковой HTTP-нагрузкой')} icon={<BarChart3 size={24} />} />
     {!enabled ? <Panel title={t("Profile demo environment", "Демонстрационный стенд профилей")}><Empty>{config ? t('Benchmark services are not configured. Launch the profile demo stack to enable this page.', 'Сервисы тестирования не настроены. Запустите демонстрационный стенд профилей.') : t('Waiting for console configuration…', 'Ожидание конфигурации консоли…')}</Empty></Panel> : <>
@@ -265,19 +290,19 @@ export function BenchmarkPage({ config }: { config?: Config }) {
         {topologyError&&<Problem>{problemText(topologyError,lang)}</Problem>}
         {error && <Problem>{problemText(error, lang)}</Problem>}
         {startError && <Problem>{problemText(startError, lang)}</Problem>}
-        {run?.error && <Problem>{problemText(run.error, lang)}</Problem>}
+        {observedRun?.error && <Problem>{problemText(observedRun.error, lang)}</Problem>}
       </div>
-      {displayedScenario==='replication'?<ReplicationMonitor run={observedRun} starting={starting} network={diagram}/>:<>
-        <BenchmarkMonitor run={run} starting={starting} network={diagram}/>
-        <BenchmarkResults results={run?.results??[]} run={run}/>
+      {scenario==='replication'?<ReplicationMonitor run={observedRun} starting={starting} network={diagram}/>:<>
+        <BenchmarkMonitor run={observedRun??draft} starting={starting} network={diagram}/>
+        <BenchmarkResults results={observedRun?.results??[]} run={observedRun}/>
       </>}
       <details className="bench-disclosure"><summary><span>{t('Run methodology','Методика прогона')}</span></summary>
       <div className="bench-method">
         <p>{t('Added RTT is split across both directions by a network proxy. The values are configured, not measured ping.','Добавленная задержка RTT разделяется сетевым прокси между направлениями. Это заданные значения, а не измеренный ping.')}</p>
         <p>{t('The generator replays the same profile IDs, seed and HTTP endpoint: first PostgreSQL, then an empty cache namespace, then the same warmed keys.','Генератор повторяет те же ID, seed и HTTP-метод: сначала PostgreSQL, затем пустой кэш, затем те же прогретые ключи.')}</p>
         <p className="benchmark-note">{t("Basic profile: one indexed lookup. Profile overview: profile plus related indexed social connections and activity data. Both use real SQL without artificial delays.", "Базовый профиль: один индексный поиск. Расширенный: профиль, связи и активность по индексам. Оба используют реальные SQL-запросы без искусственной задержки.")}</p>
-        {run?.topology&&<p>{t('Measured topology','Топология замера')}: {run.topology.regions.length} {t('regions','регионов')} · {run.topology.partition_count} {t('shards per region','шардов на регион')} · rev {run.topology.revision}</p>}
-        {!!run && run.state !== 'idle' && <><p>{run.settings.scenario==='replication'?t('Sequential write replication probe','Проверка репликации последовательных записей'):viewName(run.settings.view,t)} · {run.settings.requests} {t('requests per phase','запросов за этап')} · {run.settings.concurrency} {t('concurrent requests','параллельных запросов')} · {run.settings.rate_mode==='unlimited'?t('Unlimited RPS','Без ограничения RPS'):`${t('target','цель')} ${run.settings.rps} RPS`} · seed {run.settings.seed}</p><AppliedNetwork run={run}/></>}
+        {observedRun?.topology&&<p>{t('Measured topology','Топология замера')}: {observedRun.topology.regions.length} {t('regions','регионов')} · {observedRun.topology.partition_count} {t('shards per region','шардов на регион')} · rev {observedRun.topology.revision}</p>}
+        {observedRun && <><p>{observedRun.settings.scenario==='replication'?t('Sequential write replication probe','Проверка репликации последовательных записей'):viewName(observedRun.settings.view,t)} · {observedRun.settings.requests} {observedRun.settings.scenario==='replication'?t('writes','записей'):t('requests per phase','запросов за этап')} · {observedRun.settings.concurrency} {t('concurrent requests','параллельных запросов')} · {observedRun.settings.rate_mode==='unlimited'?t('Unlimited RPS','Без ограничения RPS'):`${t('target','цель')} ${observedRun.settings.rps} RPS`} · seed {observedRun.settings.seed}</p><AppliedNetwork run={observedRun}/></>}
         <p>{t('Progress includes database preparation. The chart shows cumulative phase aggregates, not individual requests or a time series. Only successful full HTTP responses enter latency percentiles.','Общий прогресс включает подготовку БД. График сравнивает накопленные показатели этапов, а не отдельные запросы или временные ряды. В перцентили входят только полные успешные HTTP-ответы.')}</p>
       </div></details>
       <details className="bench-disclosure"><summary><span>{t('Inspect a profile','Просмотр профиля')}</span><small>{t('Manual HTTP request','Ручной HTTP-запрос')}</small></summary>

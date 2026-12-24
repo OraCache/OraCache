@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import type { PointerEvent } from 'react';
 import { Link, useSearchParams } from 'react-router';
-import { ArrowLeftRight, Box, CircleCheck, Gauge, Globe2, Layers3, MapPin, Maximize, Minus, Network, Plus, RotateCcw, Server, Timer, X } from 'lucide-react';
+import { ArrowLeftRight, BarChart3, Box, CircleCheck, Gauge, Globe2, Layers3, MapPin, Maximize, Minus, Network, Plus, RotateCcw, Server, Timer, X } from 'lucide-react';
 import { useI18n } from './i18n';
 import './cluster-localization.css';
 import { metric } from './api';
@@ -53,11 +53,14 @@ function RouteCoverage({ routes, total }: { routes?: Readonly<Record<string, unk
   if (total === 0) return <Badge label={t("No routing map", "Нет карты маршрутов")} tone="warn" />;
   if (!routes || total === undefined) return <Badge label="Unobserved" />;
   const count = Object.keys(routes).length;
-  return <Badge label={`${count} / ${total}`} tone={count === total ? 'good' : count === 0 ? 'bad' : 'warn'} />;
+  const tone = count === total ? 'good' : count === 0 ? 'bad' : 'warn';
+  return <span className="route-coverage" data-tone={tone}><Badge label={`${count} / ${total}`} tone={tone} />
+    <span className="route-track" aria-hidden="true"><i style={{transform: `scaleX(${Math.min(1, count / total)})`}}/></span>
+  </span>;
 }
 
 export function OverviewPage({ snapshot, config }: ClusterProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const topology = snapshot?.config;
   const regions = topology?.regions ?? [];
   const nodes = topology?.nodes;
@@ -66,19 +69,25 @@ export function OverviewPage({ snapshot, config }: ClusterProps) {
   const p95 = Number(metric(snapshot, 'console_rpc_p95')?.value[1] ?? Number.NaN);
   const leaders = topology?.partitions?.filter(group => group.writable && group.leader_node_id) ?? [];
   const store = leaders.map(group => Number(metric(snapshot, 'oracache_storage_accounted_bytes', group.leader_node_id, group.region)?.value[1] ?? Number.NaN));
+  const metricUnavailable = snapshot?.monitoring === 'disabled' ? t("Not configured", "Не настроено") : t("No sample", "Нет замера");
   const cards = [
-    { label: t("Cluster Health", "Состояние кластера"), value: healthText(clusterHealth, t), icon: CircleCheck, tone: clusterHealth === 'Healthy' ? 'green' : 'amber' },
-    { label: t("Ready Storage Nodes", "Готовые узлы хранения"), value: nodes ? `${nodes.filter(node => node.state === 'ready').length} / ${nodes.length}` : '—', icon: Server, tone: '' },
-    { label: t("Gateway RPC rate", "Частота RPC шлюза"), value: Number.isFinite(rate) ? `${rate.toFixed(2)} ${t("req/s", "запр/с")}` : '—', icon: Gauge, tone: '' },
-    { label: t("Gateway p95", "p95 шлюза"), value: Number.isFinite(p95) ? `${(p95 * 1000).toFixed(2)} ${t("ms", "мс")}` : '—', icon: Timer, tone: '' },
+    { label: t("Cluster Health", "Состояние кластера"), value: healthText(clusterHealth, t), icon: CircleCheck, tone: clusterHealth === 'Healthy' ? 'green' : 'amber', detail: topology?.revision ? `CP rev ${topology.revision}` : undefined },
+    { label: t("Ready Storage Nodes", "Готовые узлы хранения"), value: nodes ? `${nodes.filter(node => node.state === 'ready').length} / ${nodes.length}` : '—', icon: Server, tone: '', detail: topology ? `${regions.length} ${t("regions", "рег.")} · ${topology.partitions?.length ?? '—'} ${t("Raft groups", "Raft-групп")}` : undefined },
+    { label: t("Gateway RPC rate", "Частота RPC шлюза"), value: Number.isFinite(rate) ? `${rate.toLocaleString(locale, {maximumFractionDigits:2})} ${t("req/s", "запр/с")}` : '—', icon: Gauge, tone: '', detail: Number.isFinite(rate) ? 'Prometheus' : metricUnavailable },
+    { label: t("Gateway p95", "p95 шлюза"), value: Number.isFinite(p95) ? `${(p95 * 1000).toLocaleString(locale,{maximumFractionDigits:2})} ${t("ms", "мс")}` : '—', icon: Timer, tone: '', detail: Number.isFinite(p95) ? 'Prometheus' : metricUnavailable },
   ];
   return <>
     <Heading title={t("Cluster Overview", "Обзор кластера")} caption={t("Cluster health, regional availability, and recent activity", "Состояние кластера, доступность регионов и последние события")}
       action={<><Link className="button" to="/data">{t("Data Explorer", "Просмотр данных")}</Link><Link className="button primary" to="/topology">{t("Open Topology", "Открыть топологию")}</Link></>} />
     <ClusterObservation snapshot={snapshot} />
-    <div className="summary">{cards.map(({ label, value, icon: Icon, tone }) => <div className="summary-card" key={label}>
-      <Icon className={tone} size={27} /><div><span>{label}</span><strong className={tone === 'green' ? tone : ''}>{value}</strong></div>
+    <div className="summary overview-summary">{cards.map(({ label, value, icon: Icon, tone, detail }) => <div className="summary-card" key={label}>
+      <Icon className={tone} size={27} aria-hidden="true"/><div><span>{label}</span><strong className={tone === 'green' ? tone : ''}>{value}</strong>{detail && <small>{detail}</small>}</div>
     </div>)}</div>
+    {config?.benchmark_enabled && <section className="overview-lab">
+      <div className="overview-lab-icon"><BarChart3 size={25} aria-hidden="true"/></div>
+      <div><h2>{t("Cache performance lab", "Лаборатория производительности")}</h2><p>{t("Compare PostgreSQL and cache reads, or verify cross-region delivery on this live stand.", "Сравните PostgreSQL и чтение из кэша или проверьте межрегиональную доставку на этом стенде.")}</p></div>
+      <Link to="/benchmark" className="button primary">{t("Open benchmark", "Открыть тест кэша")}</Link>
+    </section>}
     <div className="overview-grid">
       <div className="stack">
         <Panel title={t("Regional availability", "Доступность регионов")} icon={<Globe2 size={17} />} action={<Link to="/regions">{t("All regions", "Все регионы")}</Link>}>
@@ -214,7 +223,7 @@ function Geographic({ config, snapshot, filter, selected, select }: ClusterProps
   });
   const positions = [...raw].sort((a, b) => a.point[0] - b.point[0]);
   const showAllCards = positions.length <= 2 && positions.every(item => groupsFor(snapshot, item.region.region_id).length < 3);
-  const expanded = activeRegion || positions.find(item => nodesFor(snapshot, item.region.region_id).some(node => node.node_id === selected))?.region.region_id
+  const expanded = (positions.some(item => item.region.region_id === activeRegion) ? activeRegion : '') || positions.find(item => nodesFor(snapshot, item.region.region_id).some(node => node.node_id === selected))?.region.region_id
     || positions[0]?.region.region_id;
   const master = positions.find(item => regionRole(item.region) === 'Master');
   const replicationLinks = new Set(snapshot?.metrics?.filter(item => item.metric.console_metric === 'oracache_replication_outbox_limit')
@@ -230,11 +239,21 @@ function Geographic({ config, snapshot, filter, selected, select }: ClusterProps
     const initial = drag.current;
     if (initial) setCamera(prev => ({ ...prev, x: e.clientX - initial.x + initial.panX, y: e.clientY - initial.y + initial.panY }));
   };
+  const selectRegion = (id: string) => {
+    setActiveRegion(id);
+    const node = groupsFor(snapshot, id).find(group => group.leader_node_id)?.leader_node_id;
+    if (node) select(node);
+  };
   const fullscreen = () => {
     if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
     else void viewport.current?.requestFullscreen().catch(() => undefined);
   };
   return <>
+    {positions.length > 0 && <div className="map-region-selector" aria-label={t("Inspect a mapped region", "Выбрать регион на карте")}>
+      {positions.map(({region}) => <button key={region.region_id} type="button" aria-pressed={region.region_id===expanded} onClick={()=>selectRegion(region.region_id)}>
+        <span className={`dot ${groupReady(groupsFor(snapshot,region.region_id))?'green':'offline'}`} aria-hidden="true"/>{region.region_id}<small>{roleText(regionRole(region),t)}</small>
+      </button>)}
+    </div>}
     <div className="map-viewport" ref={viewport} onPointerDown={startDrag} onPointerMove={moveDrag} tabIndex={0}
       aria-label={t("Geographic topology. Use arrow keys to pan.", "Географическая топология. Перемещайтесь клавишами со стрелками.")}
       onKeyDown={e => {
@@ -263,13 +282,11 @@ function Geographic({ config, snapshot, filter, selected, select }: ClusterProps
           const top = upper ? 13 : Math.min(56, Math.max(44, point[1] + 8));
           return <div key={region.region_id}>
             <button className="map-pin" aria-label={`${t("Inspect region", "Открыть регион")} ${region.region_id}`} title={region.region_id}
-              onClick={() => {
-                setActiveRegion(region.region_id);
-                const node = groupsFor(snapshot, region.region_id).find(group => group.leader_node_id)?.leader_node_id;
-                if (node) select(node);
-              }} style={{ left: `${point[0]}%`, top: `${point[1]}%` }} />
-            {(showAllCards || region.region_id === expanded) &&
-              <RegionCard region={region} snapshot={snapshot} selected={selected} select={select} style={{ left: `${left}%`, top: `${top}%` }} />}
+              aria-pressed={region.region_id===expanded} onClick={()=>selectRegion(region.region_id)} style={{ left: `${point[0]}%`, top: `${point[1]}%` }}>
+              <span className="map-pin-dot" aria-hidden="true"/><span className="map-pin-label">{region.region_id}</span>
+            </button>
+            {(showAllCards || region.region_id === expanded) && <div className="map-card-wrap" data-expanded={region.region_id===expanded}>
+              <RegionCard region={region} snapshot={snapshot} selected={selected} select={select} style={{ left: `${left}%`, top: `${top}%` }} /></div>}
           </div>;
         })}
       </div>
@@ -340,17 +357,29 @@ function Inspector({ snapshot, config, id, close }: ClusterProps & { id: string 
 
 export function RegionsPage({ snapshot, config, shards = false }: ClusterProps & { shards?: boolean }) {
   const { t } = useI18n();
-  const [params] = useSearchParams();
+  const [params, setParams] = useSearchParams();
   const selected = params.get('region');
-  const regions = (snapshot?.config?.regions ?? []).filter(region => !selected || selected === region.region_id);
-  return <><Heading title={shards ? t("Raft Groups", "Raft-группы") : t("Regions", "Регионы")} caption={shards ? t("Applied membership and routes per regional partition", "Применённый состав и маршруты региональных партиций") : t("Regional Gateway endpoints and availability", "Адреса и доступность региональных шлюзов")} />
+  const allRegions = snapshot?.config?.regions ?? [];
+  const regions = allRegions.filter(region => !selected || selected === region.region_id);
+  return <><Heading title={shards ? t("Raft Groups", "Raft-группы") : t("Regions", "Регионы")} caption={shards ? t("Applied membership and routes per regional partition", "Применённый состав и маршруты региональных партиций") : t("Regional Gateway endpoints and availability", "Адреса и доступность региональных шлюзов")}
+    action={<label><span className="sr-only">{t("Filter by region", "Фильтр по региону")}</span><select value={selected ?? ''} onChange={event => setParams(event.target.value ? {region:event.target.value} : {})}>
+      <option value="">{t("All regions", "Все регионы")}</option>{allRegions.map(region=><option key={region.region_id}>{region.region_id}</option>)}
+    </select></label>}/>
+    <ClusterObservation snapshot={snapshot}/>
+    {allRegions.length > 0 && <div className="region-switcher" aria-label={t("Regional readiness", "Готовность регионов")}>{allRegions.map(region => {
+      const groups = groupsFor(snapshot,region.region_id);
+      const ready = groups.filter(group=>group.readable).length;
+      return <Link key={region.region_id} to={`?region=${encodeURIComponent(region.region_id)}`} aria-current={selected===region.region_id?"true":undefined}>
+        <strong>{region.region_id}</strong><Badge label={regionRole(region)}/><span className="region-switcher-count">{ready}/{groups.length} {t("readable groups","групп для чтения")}</span>
+      </Link>;
+    })}</div>}
     {regions.length === 0 && <Empty>{t("No observed regions.", "Нет данных о регионах.")}</Empty>}
     {regions.map(region => {
       const groups = groupsFor(snapshot, region.region_id);
       const route = snapshot?.routes?.[region.region_id];
       return <Panel className="spaced" key={region.region_id} title={region.region_id} icon={<Globe2 size={17} />}
         action={<div className="row"><Badge label={regionRole(region)} /><GrafanaLink config={config} region={region.region_id} label={t("Metrics", "Метрики")} /></div>}>
-        {!shards && <div className="panel-body"><Details rows={[
+        {!shards && <div className="panel-body regional-details"><Details rows={[
           [t("Gateway", "Шлюз"), config?.regions.find(item => item.id === region.region_id)?.gateway ?? region.gateway_endpoints?.join(', ')],
           [t("Readable groups", "Группы для чтения"), groups.filter(group => group.readable).length],
           [t("Writable groups", "Группы для записи"), groups.filter(group => group.writable).length],

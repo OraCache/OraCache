@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, Navigate, NavLink, Route, Routes, useLocation } from 'react-router';
 import {
   ArrowLeftRight, Box, ChartNoAxesCombined, ChevronRight, CircleHelp, CodeXml, Database, Globe2,
-  House, Languages, Layers3, ListChecks, Monitor, Moon, Network, PanelLeftClose, PanelLeftOpen, Server, Settings, Sun, Terminal,
+  House, Languages, Layers3, ListChecks, Menu, Monitor, Moon, Network, PanelLeftClose, PanelLeftOpen, Server, Settings, Sun, Terminal, X,
 } from 'lucide-react';
 import { useQuery } from './api';
 import type { Config, Snapshot } from './api';
@@ -14,7 +14,7 @@ import { NodesPage, OperationsPage } from './nodes';
 import { GrafanaPage, GRPCPage, ReplicationPage, SettingsPage } from './system';
 import type { Theme } from './system';
 import { Badge, clock, GrafanaLink, health, Problem } from './ui';
-import { statusText, useI18n } from './i18n';
+import { profileNameText, statusText, useI18n } from './i18n';
 
 const sections = [
   { title: 'Cluster', ru: 'Кластер', items: [
@@ -37,6 +37,18 @@ const sections = [
   { title: 'System', ru: 'Система', items: [{ to: '/settings', title: 'Settings', ru: 'Настройки', icon: Settings }] },
 ] as const;
 
+function Navigation({ onSelect }: { onSelect?: () => void }) {
+  const { t } = useI18n();
+  return <nav aria-label={t("Primary navigation", "Главное меню")}>{sections.map(section => <div className="nav-group" key={section.title}>
+    <h2>{t(section.title, section.ru)}</h2>
+    {section.items.map(({ to, title, ru, icon: Icon }) => <NavLink key={to} to={to} title={t(title, ru)} aria-label={t(title, ru)}
+      onClick={event => {
+        if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) onSelect?.();
+      }}>
+      <Icon aria-hidden="true" size={17} strokeWidth={1.8} /><span>{t(title, ru)}</span></NavLink>)}
+  </div>)}</nav>;
+}
+
 function initialTheme(): Theme {
   const saved = localStorage.getItem('oracache-theme');
   return saved === 'light' || saved === 'system' ? saved : 'dark';
@@ -46,14 +58,16 @@ export function App() {
   const connection = useQuery<Config>('/config');
   const observed = useQuery<Snapshot>('/snapshot', 4000);
   const [theme, setTheme] = useState<Theme>(initialTheme);
+  const mobileDialog = useRef<HTMLDialogElement>(null);
+  const [mobileOpen, setMobileOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem('oracache-sidebar') === 'collapsed');
   const location = useLocation();
   const nav = sections.flatMap(section => [...section.items]).find(item => item.to === location.pathname);
   const navTitle = nav ? t(nav.title, nav.ru) : t("Console", "Консоль");
   const profileName = connection.data?.profile ?? "Local Docker";
-  const shownProfile = profileName === "Profile benchmark" ? t(profileName, "Тест профилей") : profileName === "Local Docker" ? t(profileName, "Локальный Docker") : profileName;
+  const shownProfile = profileNameText(profileName, t);
   const props = { config: connection.data, snapshot: observed.data };
-  const status = health(observed.data);
+  const status = observed.error ? observed.data ? "Stale" : "Unavailable" : health(observed.data);
   const ThemeIcon = theme === 'dark' ? Moon : theme === 'light' ? Sun : Monitor;
   useEffect(() => {
     const query = window.matchMedia('(prefers-color-scheme: dark)');
@@ -64,6 +78,12 @@ export function App() {
     return () => query.removeEventListener('change', apply);
   }, [theme]);
   useEffect(() => {
+    const media = window.matchMedia('(min-width: 981px)');
+    const hide = () => { if (media.matches) mobileDialog.current?.close(); };
+    media.addEventListener('change', hide);
+    return () => media.removeEventListener('change', hide);
+  }, []);
+  useEffect(() => {
     document.title = `${navTitle} · OraCache`;
   }, [navTitle]);
   return <div className={`shell ${collapsed ? 'collapsed' : ''}`}>
@@ -72,24 +92,33 @@ export function App() {
       <Link to="/overview" className="brand" aria-label={t("OraCache overview", "Обзор OraCache")}>
         <img src="/logo.svg" alt="" width="34" height="34" /><span><strong>Ora<span>Cache</span></strong><small>{t("Management Console", "Панель управления")}</small></span>
       </Link>
-      <nav aria-label={t("Primary navigation", "Главное меню")}>{sections.map(section => <div className="nav-group" key={section.title}>
-        <h2>{t(section.title, section.ru)}</h2>
-        {section.items.map(({ to, title, ru, icon: Icon }) => <NavLink key={to} to={to} title={t(title, ru)} aria-label={t(title, ru)}>
-          <Icon size={17} strokeWidth={1.8} /><span>{t(title, ru)}</span></NavLink>)}
-      </div>)}</nav>
+      <Navigation />
       <div className="sidebar-foot"><span>{t("Console", "Консоль")} {connection.data?.version ?? '—'}</span><Badge label={status} /></div>
     </aside>
+    <dialog className="mobile-nav-dialog" id="mobile-navigation" ref={mobileDialog} aria-labelledby="mobile-navigation-title" onClose={() => setMobileOpen(false)}
+      onClick={event => { if (event.target === event.currentTarget) mobileDialog.current?.close(); }}>
+      <div className="mobile-nav-inner">
+        <header><img src="/logo.svg" alt="" width="34" height="34"/><div><h2 id="mobile-navigation-title">OraCache</h2><small>{t("Management Console", "Панель управления")}</small></div>
+          <button type="button" className="icon-button bare" aria-label={t("Close navigation", "Закрыть меню")} onClick={() => mobileDialog.current?.close()}><X size={21}/></button>
+        </header>
+        <Link to="/profiles" className="mobile-profile" onClick={() => mobileDialog.current?.close()}><span className="dot orange"/>{shownProfile}<Badge label={status}/></Link>
+        <Navigation onSelect={() => mobileDialog.current?.close()}/>
+      </div>
+    </dialog>
     <div className="shell-body">
       <header className="topbar">
-        <button className="icon-button bare" aria-label={collapsed ? t("Expand sidebar", "Развернуть меню") : t("Collapse sidebar", "Свернуть меню")} onClick={() => {
+        <button className="icon-button bare desktop-nav-toggle" aria-label={collapsed ? t("Expand sidebar", "Развернуть меню") : t("Collapse sidebar", "Свернуть меню")} onClick={() => {
           localStorage.setItem('oracache-sidebar', collapsed ? 'expanded' : 'collapsed'); setCollapsed(!collapsed);
         }}>{collapsed ? <PanelLeftOpen size={19} /> : <PanelLeftClose size={19} />}</button>
+        <button type="button" className="icon-button bare mobile-nav-toggle" aria-label={t("Open navigation", "Открыть меню")} aria-controls="mobile-navigation" aria-expanded={mobileOpen}
+          onClick={() => { mobileDialog.current?.showModal(); setMobileOpen(true); }}><Menu size={23}/></button>
+        <div className="mobile-title"><img src="/logo.svg" alt="" width="23" height="23"/><strong>OraCache</strong></div>
         <div className="crumb"><House size={15} /><ChevronRight size={13} /><span>{nav ? navTitle : location.pathname === '/profiles' ? t('Connection Profiles','Профили подключения') : t('Overview','Обзор')}</span></div>
         <div className="top-actions">
           <Link to="/profiles" className="profile-button"><span className="dot orange" />{shownProfile}</Link>
           <span className="top-status"><Badge label={status} /></span>
           <GrafanaLink config={connection.data} />
-          <Link to="/grpc" className="button"><CodeXml size={16} /><span>gRPC UI</span></Link>
+          <Link to="/grpc" className="button" aria-label="gRPC UI"><CodeXml size={16} aria-hidden="true" /><span>gRPC UI</span></Link>
           <button className="language-switch" title={t("Switch to Russian", "Переключить на английский")} aria-label={t("Switch to Russian", "Переключить на английский")} onClick={() => setLang(lang === "en" ? "ru" : "en")}><Languages size={16}/><span>{lang.toUpperCase()}</span></button>
           <button className="icon-button" title={t(`Theme: ${theme}`, `Тема: ${theme === "dark" ? "тёмная" : theme === "light" ? "светлая" : "системная"}`)} aria-label={t("Cycle theme", "Сменить тему")}
             onClick={() => setTheme(theme === 'dark' ? 'light' : theme === 'light' ? 'system' : 'dark')}><ThemeIcon size={17} /></button>

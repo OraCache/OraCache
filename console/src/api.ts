@@ -196,7 +196,9 @@ export function useQuery<T>(path: string | undefined, interval = 0): {
   return { data: record?.path === path ? record?.data : undefined, error: record?.path === path ? record?.error ?? '' : '', refresh };
 }
 
-export function metric(snapshot: Snapshot | undefined, name: string, id?: string, region?: string): Metric | undefined {
+export function metric(snapshot: Snapshot | undefined, name: string, id?: string, region?: string,
+  labels: Readonly<Record<string, string>> = {}): Metric | undefined {
   return snapshot?.metrics?.find(item => item.metric.console_metric === name &&
-    (id === undefined || item.metric.node_id === id) && (region === undefined || item.metric.region === region));
+    (id === undefined || item.metric.node_id === id) && (region === undefined || item.metric.region === region) &&
+    Object.entries(labels).every(([key, value]) => item.metric[key] === value));
 }

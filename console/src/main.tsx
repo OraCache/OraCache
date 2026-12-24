@@ -4,6 +4,7 @@ import { BrowserRouter } from 'react-router';
 import { App } from './app';
 import { I18nProvider } from './i18n';
 import './style.css';
+import './console-shell.css';
 
 const root = document.getElementById('root');
 if (root === null) throw new Error('Console root is missing');
