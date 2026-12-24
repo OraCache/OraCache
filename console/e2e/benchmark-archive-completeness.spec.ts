@@ -28,7 +28,7 @@ test('every retained record is independently available as exact JSON and offline
       const response=await page.request.get(`/api/v1/benchmark/runs/${id}`);
       expect(response.ok()).toBe(true);
       const original=await response.text();
-      const scenario=entry.settings.scenario==='replication'?'replication':'read';
+      const scenario=entry.settings.scenario==='replication'||entry.settings.scenario==='stress'?entry.settings.scenario:'read';
       await page.goto(`/benchmark?scenario=${scenario}&archive=${id}`);
       const journal=page.getByRole('dialog',{name:'Журнал прогонов'});
       await expect(journal).toBeVisible();

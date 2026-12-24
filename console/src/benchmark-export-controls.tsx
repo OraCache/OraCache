@@ -48,6 +48,6 @@ export function RawRunDownload({run}:{run?:Run}) {
   if(!run?.id||run.state==='idle')return null;
   return <RecordedDownload key={run.id} runs={[run]} allowCurrent label={t('Download run JSON','Скачать JSON прогона')} build={records=>{
     const record=records[0]!;
-    return {filename:`oracache-${record.run.settings.scenario==='replication'?'replication':'benchmark'}-${record.run.id!.slice(0,8)}.json`,mime:'application/json;charset=utf-8',content:record.raw};
+    return {filename:`oracache-${record.run.settings.scenario==='stress'?'stress':record.run.settings.scenario==='replication'?'replication':'benchmark'}-${record.run.id!.slice(0,8)}.json`,mime:'application/json;charset=utf-8',content:record.raw};
   }}/>;
 }

@@ -76,3 +76,14 @@ describe('repeatability uses demonstrated records',()=>{
     expect(sameRequestPlan(replication,{...second,replication_plan:{...second.replication_plan!,poll_interval_ms:40}})).toBe(false);
   });
 });
+
+it('classifies native stress separately and excludes it from relative comparison and cohorts',async()=>{
+  const {experimentScenario}=await import('./benchmark-repeatability');
+  const native:Run={...base,settings:{...base.settings,scenario:'stress'}};
+  expect(experimentScenario(native)).toBe('stress');
+  expect(sameRequestPlan(native,base)).toBe(false);
+  expect(sameRequestPlan(native,native)).toBe(false);
+  expect(completeEvidence(native)).toBe(false);
+  expect(repetitionCohort(native,[base,native])).toEqual([]);
+  expect(repeatedMetrics([native,native],english)).toEqual([]);
+});

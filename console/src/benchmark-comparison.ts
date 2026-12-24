@@ -9,6 +9,7 @@ const latency=(r:Run,m:Result['mode'])=>{const p=findPhase(r,m);return p?.succes
 export type CompareRow={label:string;unit:string;a:number|undefined;b:number|undefined;lower?:boolean};
 export function comparisonRows(a:Run,b:Run,t:Translate):CompareRow[] {
   const ms=t('ms','мс');
+  if(experimentScenario(a)==='stress'||experimentScenario(b)==='stress')return [];
   if(experimentScenario(a)==='replication') {
     const targets=[...new Set([...(a.replication_results??[]).map(r=>r.region),...(b.replication_results??[]).map(r=>r.region)])];
     const get=(r:Run,id:string)=>r.replication_results?.find(x=>x.region===id);
@@ -51,6 +52,7 @@ const observed=(value:number|undefined):number|undefined=>value!==undefined&&Num
  * metric and controls whether a relative delta is meaningful. */
 export function comparisonSeries(a:Run,b:Run,metric:ComparisonMetric,t:Translate):ComparisonSeries {
   const ms=t('ms','мс');
+  if(experimentScenario(a)==='stress'||experimentScenario(b)==='stress')return {label:t('Native stress runs are not directly comparable','Нагрузочные прогоны не сравниваются напрямую'),unit:'',rows:[]};
   if(experimentScenario(a)==='replication'){
     const targets=[...new Set([...(a.replication_results??[]).map(r=>r.region),...(b.replication_results??[]).map(r=>r.region)])].sort();
     const delivered=(run:Run,id:string)=>{const r=run.replication_results?.find(x=>x.region===id);return r?.delivered?observed(r.p95_ms):undefined;};

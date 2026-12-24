@@ -39,7 +39,7 @@ func TestTraceReproducible(t *testing.T) {
 }
 
 func TestSettingsBounds(t *testing.T) {
-	for _, settings := range []Settings{{Requests: 99}, {Requests: 5001}, {Concurrency: 33}, {Concurrency: -1}, {RPS: 19}, {RPS: 501}, {View: "invalid"}, {AccessPattern: "unknown"}, {RateMode: "turbo"}, {RateMode: rateUnlimited, RPS: 200}, {RateMode: rateUnlimited, RPS: -1}, {RateMode: rateUnlimited, Concurrency: 33}} {
+	for _, settings := range []Settings{{Requests: 99}, {Requests: 5001}, {Concurrency: 33}, {Concurrency: -1}, {RPS: 19}, {RPS: 10001}, {View: "invalid"}, {AccessPattern: "unknown"}, {RateMode: "turbo"}, {RateMode: rateUnlimited, RPS: 200}, {RateMode: rateUnlimited, RPS: -1}, {RateMode: rateUnlimited, Concurrency: 33}} {
 		if _, err := settings.defaults(); err == nil {
 			t.Errorf("accepted %+v", settings)
 		}
@@ -495,5 +495,12 @@ func TestKnownPostgreSQLStatsResetInvalidatesOtherwiseMatchingCounts(t *testing.
 	warm := run.Results[2]
 	if warm.Success != 100 || warm.DBSelects != 0 || warm.PGSelects != 0 || warm.PGWork != nil || warm.PGWorkIssue != "reset_or_eviction" {
 		t.Fatalf("absolute measurements not preserved: %+v", warm)
+	}
+}
+
+func TestFixedMaxRPS(t *testing.T) {
+	s, err := (Settings{RPS: 10000}).defaults()
+	if err != nil || s.RPS != 10000 || s.RateMode != rateFixed {
+		t.Fatalf("fixed max: %+v %v", s, err)
 	}
 }

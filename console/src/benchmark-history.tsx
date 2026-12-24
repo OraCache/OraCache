@@ -1,14 +1,15 @@
+import {StressResults} from './benchmark-stress';
 import {NetworkObservations} from './benchmark-network-observations';
 import {ComparisonChart,ComparisonConditions} from './benchmark-comparison-chart';
 import { TopologyObservation } from './benchmark-topology-observation';
 import { RawRunDownload } from './benchmark-export-controls';
-import { completeEvidence, sameRequestPlan, safeRevision } from './benchmark-repeatability';
+import { completeEvidence, experimentScenario, sameRequestPlan, safeRevision } from './benchmark-repeatability';
 import { comparableRuns, comparisonDelta, comparisonRows } from './benchmark-comparison';
 import { RepeatabilityPanel } from './benchmark-repeatability-panel';
 export { sameRequestPlan } from './benchmark-repeatability';
 import { LatencyDistributionPanel } from './benchmark-distribution';
 import { useEffect, useId, useRef, useState } from 'react';
-import { CalendarClock, ChevronRight, History, Layers3, X } from 'lucide-react';
+import { CalendarClock, ChevronRight, History, Layers3, RotateCcw, X } from 'lucide-react';
 import { useSearchParams } from 'react-router';
 import { useQuery } from './api';
 import type { Result, Run } from './benchmark';
@@ -22,8 +23,8 @@ import { PGWorkPanel } from './benchmark-pgwork';
 import { problemText, useI18n, type Translate } from './i18n';
 import { Badge, Empty, Problem, Table } from './ui';
 
-const scenario=(r:Run)=>r.settings.scenario==='replication'?'replication':'read';
-const experimentName=(r:Run,t:Translate)=>scenario(r)==='replication'?t('Write & replicate','Записи и репликация'):r.settings.view==='basic'?t('Basic profile','Базовый профиль'):t('Profile overview','Расширенный профиль');
+const scenario=experimentScenario;
+const experimentName=(r:Run,t:Translate)=>scenario(r)==='stress'?t('Native gRPC stress','Нагрузка gRPC'):scenario(r)==='replication'?t('Write & replicate','Записи и репликация'):r.settings.view==='basic'?t('Basic profile','Базовый профиль'):t('Profile overview','Расширенный профиль');
 const num=(locale:string,n:number,digits=2)=>n.toLocaleString(locale,{maximumFractionDigits:digits,minimumFractionDigits:0});
 function dateLabel(run:Run,locale:string):string {
   const date=new Date(run.started_at??'');
@@ -32,8 +33,9 @@ function dateLabel(run:Run,locale:string):string {
 const shortID=(r:Run)=>r.id?.slice(0,8)??'—';
 const findPhase=(r:Run,m:Result['mode'])=>r.results?.find(item=>item.mode===m);
 const latency=(r:Run,m:Result['mode'])=>{const p=findPhase(r,m);return p?.success?p.p95_ms:undefined;};
-const statusTone=(r:Run)=>r.state==='done'&&completeEvidence(r)?'good':r.state==='error'?'bad':'warn';
+const statusTone=(r:Run)=>r.state==='error'?'bad':r.state==='done'&&scenario(r)==='stress'?'neutral':r.state==='done'&&completeEvidence(r)?'good':'warn';
 function networkCaption(run:Run,t:Translate):string {
+  if(scenario(run)==='stress')return t('Direct regional gRPC','Прямой региональный gRPC');
   const net=run.settings.network;
   if(!net)return 'RTT —';
   const unit=t('ms','мс');
@@ -45,6 +47,8 @@ function networkCaption(run:Run,t:Translate):string {
 function RunFacts({run,slot}:{run:Run;slot:"A"|"B"}) {
   const {t,locale}=useI18n();
   const settings=run.settings;
+  const native=scenario(run)==='stress';
+  const stress=settings.stress;
   const network=settings.network;
   const topology=run.topology;
   const regional=topology?.regions??[];
@@ -53,27 +57,27 @@ function RunFacts({run,slot}:{run:Run;slot:"A"|"B"}) {
   return <section className="archive-facts" data-slot={slot} data-run-id={run.id} aria-label={t('Recorded run settings','Зафиксированные настройки прогона')}>
     <header><div><h3><span className="archive-slot" data-slot={slot}>{slot}</span>{experimentName(run,t)}</h3><span><CalendarClock size={13} aria-hidden="true"/>{dateLabel(run,locale)} · #{shortID(run)}</span></div><Badge label={run.state} tone={statusTone(run)}/></header>
     <div className="archive-facts-strip">
-      <span><small>{scenario(run)==='read'?t('Requests / phase','Запросов за этап'):t('Writes','Записей')}</small><b>{settings.requests}{scenario(run)==='read'?' × 3':''}</b></span>
-      <span><small>{t('Rate','Нагрузка')}</small><b>{scenario(run)==='replication'?t('Sequential','Последовательно'):settings.rate_mode==='unlimited'?t('Unlimited','Без лимита'):`${settings.rps} RPS`}</b></span>
+      <span><small>{native?t('Duration','Длительность'):scenario(run)==='read'?t('Requests / phase','Запросов за этап'):t('Writes','Записей')}</small><b>{native?stress?stress.duration_sec+' '+t('s','с'):'—':settings.requests}{scenario(run)==='read'?' × 3':''}</b></span>
+      <span><small>{t('Rate','Нагрузка')}</small><b>{native?stress?`GET ${stress.read_rps} / PUT ${stress.write_rps} RPS`:'—':scenario(run)==='replication'?t('Sequential','Последовательно'):settings.rate_mode==='unlimited'?t('Unlimited','Без лимита'):`${settings.rps} RPS`}</b></span>
       <span><small>{t('Topology','Топология')}</small><b>{topology?`${regional.length} × ${topology.partition_count}`:'—'}</b></span>
-      <span className="archive-facts-network"><small>{scenario(run)==='read'?t('RTT client/cache/DB','RTT клиент/кэш/БД'):t('Replication RTT','RTT репликации')}</small><b>{networkCaption(run,t)}</b></span>
+      <span className="archive-facts-network"><small>{native?t('Transport','Транспорт'):scenario(run)==='read'?t('RTT client/cache/DB','RTT клиент/кэш/БД'):t('Replication RTT','RTT репликации')}</small><b>{networkCaption(run,t)}</b></span>
     </div>
     <details className="archive-full-config"><summary><ChevronRight size={14} aria-hidden="true"/>{t('Full recorded configuration','Полная зафиксированная конфигурация')}</summary>
-    <dl><div><dt>{t('Completed','Завершено')}</dt><dd>{run.completed} / {run.total}</dd></div><div><dt>{t('Finished at','Время окончания')}</dt><dd>{finished}</dd></div>
-      <div><dt>{scenario(run)==='read'?t('Requests / phase','Запросов за этап'):t('Writes','Записей')}</dt><dd>{settings.requests}</dd></div>
+    <dl><div><dt>{native?t('Scheduled / planned','Наступило по плану / всего'):t('Completed','Завершено')}</dt><dd>{run.completed} / {run.total}</dd></div><div><dt>{t('Finished at','Время окончания')}</dt><dd>{finished}</dd></div>
+      {native?<><div><dt>{t('Duration (s)','Длительность (с)')}</dt><dd>{stress?.duration_sec??'—'}</dd></div><div><dt>{t('GET target RPS','Целевой GET RPS')}</dt><dd>{stress?.read_rps??'—'}</dd></div><div><dt>{t('PUT target RPS','Целевой PUT RPS')}</dt><dd>{stress?.write_rps??'—'}</dd></div><div><dt>{t('GET / PUT concurrency','Параллельность GET / PUT')}</dt><dd>{stress?stress.read_concurrency+' / '+stress.write_concurrency:'—'}</dd></div><div><dt>{t('Read regions requested','Регионы чтения в настройках')}</dt><dd>{stress?.read_regions?.join(', ')||'—'}</dd></div><div><dt>{t('Payload bytes','Размер значения (байт)')}</dt><dd>{stress?.payload_bytes??'—'}</dd></div><div><dt>{t('Write target region','Целевой регион записи')}</dt><dd>{run.stress?.write_region??'—'}</dd></div><div><dt>{t('Read targets in result','Регионы чтения в результате')}</dt><dd>{run.stress?.read_regions?.join(', ')||'—'}</dd></div></>:<div><dt>{scenario(run)==='read'?t('Requests / phase','Запросов за этап'):t('Writes','Записей')}</dt><dd>{settings.requests}</dd></div>}
       {scenario(run)==='read'&&<><div><dt>{t('Rate','Нагрузка')}</dt><dd>{settings.rate_mode==='unlimited'?t('Unlimited','Без лимита'):`${settings.rps} RPS`}</dd></div><div><dt>{t('Concurrent','Параллельных')}</dt><dd>{settings.concurrency}</dd></div><div><dt>Seed</dt><dd>{settings.seed}</dd></div><div><dt>{t('Key access','Доступ к ключам')}</dt><dd>{patternName(settings.access_pattern,t)}</dd></div></>}
       {run.workload_plan&&<><div><dt>{t('Unique / repeated IDs','Уникальные / повторные ID')}</dt><dd>{run.workload_plan.unique_profiles} / {run.workload_plan.repeat_requests}</dd></div><div><dt>{t('Trace fingerprint','Отпечаток последовательности')}</dt><dd><code title={run.workload_plan.trace_sha256}>#{run.workload_plan.trace_sha256.slice(0,10)}</code></dd></div></>}
       {run.replication_plan&&<><div><dt>{t('Probe protocol','Протокол измерения')}</dt><dd>{run.replication_plan.protocol}</dd></div><div><dt>{t('Connection outside timing','Подключение вне замера')}</dt><dd>{run.replication_plan.connect_ms===undefined?'—':num(locale,run.replication_plan.connect_ms)+' '+t('ms','мс')}</dd></div></>}
       <div><dt>{t('Topology','Топология')}</dt><dd>{topology?`${regional.length} × ${topology.partition_count}`:'—'}</dd></div>
       <div><dt>{t('Gateway count','Шлюзов')}</dt><dd>{topology?regional.reduce((sum,r)=>sum+r.gateways.length,0):'—'}</dd></div>
-      <div><dt>{scenario(run)==='read'?t('HTTP link RTT','RTT клиент / кэш / БД'):t('HTTP RTT (not used)','RTT HTTP (не используется)')}</dt><dd>{network?`${network.client_rtt_ms} / ${network.cache_rtt_ms} / ${network.db_rtt_ms} ${t('ms','мс')}`:'—'}</dd></div>
+      {!native&&<div><dt>{scenario(run)==='read'?t('HTTP link RTT','RTT клиент / кэш / БД'):t('HTTP RTT (not used)','RTT HTTP (не используется)')}</dt><dd>{network?`${network.client_rtt_ms} / ${network.cache_rtt_ms} / ${network.db_rtt_ms} ${t('ms','мс')}`:'—'}</dd></div>}
     </dl>
-    {Object.keys(network?.replication_rtt_ms??{}).length>0&&<div className="archive-replication-context">{Object.entries(network?.replication_rtt_ms??{}).map(([id,ms])=><span key={id}>{id} <b>+{ms} {t('ms','мс')}</b></span>)}</div>}
+    {!native&&Object.keys(network?.replication_rtt_ms??{}).length>0&&<div className="archive-replication-context">{Object.entries(network?.replication_rtt_ms??{}).map(([id,ms])=><span key={id}>{id} <b>+{ms} {t('ms','мс')}</b></span>)}</div>}
     {regional.length>0&&<details className="archive-topology"><summary><Layers3 size={14} aria-hidden="true"/>{t('Recorded topology','Топология на момент замера')} · rev {safeRevision(topology?.revision)??t('see source','см. JSON')}</summary>
       {regional.map(r=><div key={r.id}><strong>{r.id}</strong><small>{r.role} · {r.gateways.length} GW · {r.partitions.length} {t('shards','шард.')}</small><span>{r.partitions.map(p=>`P${p.id}: ${p.replicas.length} ${t('replicas','репл.')}`).join(' · ')}</span></div>)}
     </details>}
     <TopologyObservation run={run}/>
-    <NetworkObservations run={run}/>
+    {(!native||!!run.network_checks?.length)&&<NetworkObservations run={run}/>}
     </details>
   </section>;
 }
@@ -109,6 +113,7 @@ function ArchivedDetail({run}:{run:Run}) {
   const [metric,setMetric]=useState<Metric>('latency');
   const ms=t('ms','мс');
   const value=(n:number|undefined)=>n===undefined?'—':num(locale,n)+` ${ms}`;
+  if(scenario(run)==='stress')return <><div className="row"><ReportButton run={run}/></div>{run.error&&<Problem>{problemText(run.error,lang)}</Problem>}<StressResults run={run} compact/><RawRunDownload run={run}/></>;
   if(scenario(run)==='read')return <>
     <div className="row"><ReportButton run={run}/></div>
     {run.error&&<Problem>{problemText(run.error,lang)}</Problem>}
@@ -155,7 +160,7 @@ export function RunJournal({current,prepare,canPrepare=false}:{current?:Run;prep
   const entries=history.data??[];
   const selected=entries.find(r=>r.id===(archiveRequested??picked))??(archiveRequested?undefined:entries[0]);
   const selectedID=selected?.id;
-  const compared=entries.find(r=>r.id===compareID&&r.id!==selectedID&&selected&&scenario(r)===scenario(selected));
+  const compared=entries.find(r=>scenario(r)!=='stress'&&r.id===compareID&&r.id!==selectedID&&selected&&scenario(r)===scenario(selected));
   const detail=useQuery<Run>((open||!!archiveRequested)&&selectedID?`/benchmark/runs/${encodeURIComponent(selectedID)}`:undefined);
   // Never attach a stale or mismatched JSON response to another selected
   // record, even while the exact details request is changing.
@@ -175,14 +180,15 @@ export function RunJournal({current,prepare,canPrepare=false}:{current?:Run;prep
               <span><strong>{experimentName(run,t)}</strong><Badge label={run.state} tone={statusTone(run)}/></span><small>{dateLabel(run,locale)} · #{shortID(run)}</small>
               <span className="history-item-result">{scenario(run)==='read'?<>
                 {t('Warm p95','Прогретый p95')} <b>{latency(run,'warm')===undefined?'—':num(locale,latency(run,'warm')??0)+` ${t('ms','мс')}`}</b>
-              </>:<>{t('Confirmed','Подтверждено')} <b>{run.write_ack?`${run.write_ack.success}/${run.write_ack.attempted}`:'—'}</b></>}{run.topology&&<small>{run.topology.regions.length} × {run.topology.partition_count}</small>}</span><small className="history-item-network">{networkCaption(run,t)}</small>
+              </>:scenario(run)==='stress'?<><span>{t('Target GET / PUT','Цель GET / PUT')}: <b>{run.settings.stress?`${run.settings.stress.read_rps} / ${run.settings.stress.write_rps}`:'—'}</b> RPS</span><span>{t('Successful GET / PUT','Успешные GET / PUT')}: <b>{run.stress?`${num(locale,run.stress.read.success_rps)} / ${num(locale,run.stress.write.success_rps)}`:'—'}</b> RPS</span></>:<>{t('Confirmed','Подтверждено')} <b>{run.write_ack?`${run.write_ack.success}/${run.write_ack.attempted}`:'—'}</b></>}{run.topology&&<small>{run.topology.regions.length} × {run.topology.partition_count}</small>}</span><small className="history-item-network">{networkCaption(run,t)}</small>
             </button>)}</aside>
             <div className="history-detail">{archiveRequested&&!selection&&<Empty>{t('This recorded run is no longer available in the retained journal. Select another archived run.','Этот сохранённый прогон больше недоступен в текущем журнале. Выберите другой прогон.')}</Empty>}{selection&&<><RunFacts key={`facts-${selection.id}`} run={selection} slot="A"/>
+              {scenario(selection)==='stress'?<section className="repeatability-panel"><header className="repeatability-head"><div><h3>{t('Reuse native stress settings','Повтор настроек нагрузки gRPC')}</h3></div>{prepare&&<button type="button" className="button" disabled={!canPrepare||!selection.settings.stress} onClick={()=>{closingForDraft.current=true;prepare(selection);setParams(previous=>{const next=new URLSearchParams(previous);next.set('scenario','stress');next.delete('archive');return next;},{replace:true});dialog.current?.close();}}><RotateCcw size={15} aria-hidden="true"/>{t('Reuse settings','Повторить настройки')}</button>}</header><p className="repeatability-note">{t('Prepares a draft only; no automatic start. Relative comparisons are not enabled for independent native stress runs.','Подготавливает только черновик, без автоматического запуска. Относительные сравнения независимых нагрузочных прогонов gRPC отключены.')}</p></section>:<>
               <label className="history-compare-select">{t('Compare A with another recorded run (B)','Сравнить A с другим прогоном (B)')}<select value={compared?.id??''} onChange={event=>setCompareID(event.target.value)}>
                 <option value="">{t('Select a run…','Выберите прогон…')}</option>{entries.filter(r=>r.id!==selectedID&&scenario(r)===scenario(selection)).map(r=><option key={r.id} value={r.id}>{dateLabel(r,locale)} · #{shortID(r)} · {experimentName(r,t)} · {networkCaption(r,t)}</option>)}
               </select></label>
               {compared&&<RunComparison selected={selection} comparison={compared}/>}
-              <RepeatabilityPanel selected={selection} history={entries} select={selectRun} canPrepare={canPrepare} prepare={prepare?()=>{closingForDraft.current=true;prepare(selection);setParams(previous=>{const next=new URLSearchParams(previous);next.set('scenario',scenario(selection));next.delete('archive');return next;},{replace:true});dialog.current?.close();}:undefined}/>
+              <RepeatabilityPanel selected={selection} history={entries} select={selectRun} canPrepare={canPrepare} prepare={prepare?()=>{closingForDraft.current=true;prepare(selection);setParams(previous=>{const next=new URLSearchParams(previous);next.set('scenario',scenario(selection));next.delete('archive');return next;},{replace:true});dialog.current?.close();}:undefined}/></>}
 
               {detail.error?<Problem>{detail.error}</Problem>:selectedDetail?<ArchivedDetail key={`detail-${selectedDetail.id}`} run={selectedDetail}/>:detail.data?<Problem>{t('The returned record differs from the selected ID.','Возвращённая запись не соответствует выбранному ID.')}</Problem>:<Empty>{t('Loading recorded measurements…','Загрузка сохранённых измерений…')}</Empty>}
             </>}</div>

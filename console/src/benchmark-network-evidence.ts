@@ -12,7 +12,7 @@ export function networkEvidence(run:Run):'legacy'|'verified'|'failed'|'partial' 
   const checks=run.network_checks;
   if(!checks?.length)return 'legacy';
   if(checks.some(check=>check.status==='failed'))return 'failed';
-  const expected=run.settings.scenario==='replication'?['applied','before_cleanup','cleared']:['applied','prepared','after_direct','after_cold','before_cleanup','cleared'];
+  const expected=run.settings.scenario==='replication'||run.settings.scenario==='stress'?['applied','before_cleanup','cleared']:['applied','prepared','after_direct','after_cold','before_cleanup','cleared'];
   const count=checks[0]?.verified_proxies;
   return count!==undefined&&Number.isSafeInteger(count)&&count>=3&&checks.length===expected.length&&checks.every((check,i)=>
     check.stage===expected[i]&&check.status==='matched'&&Number.isFinite(Date.parse(check.observed_at))&&check.verified_proxies===count)?'verified':'partial';

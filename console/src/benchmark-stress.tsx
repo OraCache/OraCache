@@ -1,0 +1,165 @@
+import { useId, useState } from 'react';
+import { ArrowDown, ArrowRight, Activity, Gauge, Play, Square, Server, Zap, MapPin, Layers3 } from 'lucide-react';
+import { useI18n, type Translate } from './i18n';
+import type { Run } from './benchmark';
+import { CacheTopologyBlock, type BenchmarkTopology } from './benchmark-topology';
+import { RawRunDownload } from './benchmark-export-controls';
+import { TopologyObservationBadge } from './benchmark-topology-observation';
+import { NetworkObservationBadge } from './benchmark-network-observations';
+import { maxStressRequests, stressPlanned, stressPreset, type StressSettings, type StressStats, type StressWindow, type StressPreset } from './benchmark-stress-types';
+import './benchmark-stress.css';
+
+type Operation='read'|'write';
+const ops=['read','write'] as const;
+const integer=(locale:string,n:number)=>n.toLocaleString(locale,{maximumFractionDigits:0});
+const dec=(locale:string,n:number|undefined,precision=2)=>n===undefined||!Number.isFinite(n)?'—':n.toLocaleString(locale,{maximumFractionDigits:precision});
+const opName=(op:Operation,t:Translate)=>op==='read'?t('GET · Read','GET · Чтение'):t('PUT · Write','PUT · Запись');
+const noChange=()=>undefined;
+
+/** A bounded native load is configured, not promised. Region choices are from live CP. */
+export function StressControls({settings,onChange,topology,locked,valid,active,stopping,start,stop}:{settings:StressSettings;onChange:(s:StressSettings)=>void;topology?:BenchmarkTopology;locked:boolean;valid:boolean;active:boolean;stopping:boolean;start:()=>void;stop:()=>void}) {
+  const {t,locale}=useI18n();
+  const regions=topology?.regions??[];
+  const master=regions.find(r=>r.role==='master')?.id;
+  const total=stressPlanned(settings);
+  const choose=(preset:StressPreset)=>onChange(stressPreset(preset,master));
+  const update=(key:Exclude<keyof StressSettings,'read_regions'>,value:number)=>{
+    const next={...settings,[key]:value};
+    if(key==='read_rps'){
+      if(value===0){next.read_regions=[];next.read_concurrency=0;}
+      else if(value>0&&settings.read_rps===0){next.read_regions=master?[master]:[];next.read_concurrency=128;}
+    }else if(key==='write_rps'){
+      if(value===0)next.write_concurrency=0;
+      else if(value>0&&settings.write_rps===0)next.write_concurrency=16;
+    }
+    onChange(next);
+  };
+  const field=(key:Exclude<keyof StressSettings,'read_regions'>,name:string,min:number,max:number,disabled=false)=><label>{name}<input name={`stress_${key}`} type="number" min={min} max={max} step={1} required={!disabled} value={Number.isNaN(settings[key])?'':settings[key]} disabled={locked||disabled} onChange={e=>update(key,e.target.valueAsNumber)}/></label>;
+  return <form className="stress-launch-form" onSubmit={e=>{e.preventDefault();start();}}>
+    <div className="stress-intro"><div><strong>{t('Native Gateway stress test','Нативный стресс-тест Gateway')}</strong><small>{t('Two independent gRPC streams. No PostgreSQL or HTTP profile service.','Два независимых потока gRPC. Без PostgreSQL и HTTP-сервиса профилей.')}</small></div><div className="stress-presets" role="group" aria-label={t('Stress presets','Пресеты стресс-теста')}>
+      <button type="button" className="button" disabled={locked} onClick={()=>choose('mixed')}><Activity size={14} aria-hidden="true"/>10 000 / 500</button>
+      <button type="button" className="button" disabled={locked} onClick={()=>choose('read')}>{t('Read only','Только чтение')}</button>
+      <button type="button" className="button" disabled={locked} onClick={()=>choose('write')}>{t('Write only','Только запись')}</button>
+      <button type="button" className="button" disabled={locked} onClick={()=>choose('smoke')}>{t('Short smoke test','Короткая проверка')}</button>
+    </div></div>
+    <div className="stress-setup-streams">
+      <section className="stress-setup-lane read" aria-label={opName('read',t)}><header><span className="stress-glyph"><ArrowDown size={18} aria-hidden="true"/></span><div><h3>{opName('read',t)}</h3><small>{t('Local-only in selected regions','Local-only в выбранных регионах')}</small></div></header><div className="stress-field-grid">{field('read_rps',t('Target GET RPS','Целевой GET RPS'),0,20_000)}{field('read_concurrency',t('Max in flight','Макс. одновременно'),settings.read_rps?1:0,256,settings.read_rps===0)}</div>
+        <fieldset className="stress-region-picker" disabled={locked||settings.read_rps===0}><legend>{t('Read regions','Регионы чтения')}</legend>{regions.length?regions.map(region=><label key={region.id} className="stress-region-choice"><input type="checkbox" checked={settings.read_regions.includes(region.id)} onChange={e=>onChange({...settings,read_regions:e.target.checked?[...settings.read_regions,region.id]:settings.read_regions.filter(id=>id!==region.id)})}/><span><b>{region.id}</b><small>{region.role==='master'?'Master':'Slave'} · {region.gateways.length} GW</small></span></label>):<small>{t('Waiting for topology','Ожидаем топологию')}</small>}</fieldset>
+      </section>
+      <section className="stress-setup-lane write" aria-label={opName('write',t)}><header><span className="stress-glyph"><Zap size={18} aria-hidden="true"/></span><div><h3>{opName('write',t)}</h3><small>{t('Confirmed master writes','Подтверждённые записи master')}</small></div></header><div className="stress-field-grid">{field('write_rps',t('Target PUT RPS','Целевой PUT RPS'),0,2_000)}{field('write_concurrency',t('Max in flight','Макс. одновременно'),settings.write_rps?1:0,64,settings.write_rps===0)}</div><div className="stress-master"><MapPin size={16} aria-hidden="true"/><span>{t('Write region','Регион записи')}<b>{master??'—'}</b></span><small>{t('Master only','Только master')}</small></div></section>
+    </div>
+    <div className="stress-run-settings">{field('duration_sec',t('Offer duration, s','Длительность подачи, с'),1,30)}{field('payload_bytes',t('Value bytes','Байт в значении'),64,4096)}<div className="stress-planned"><small>{t('Planned RPC attempts','Запланировано RPC')}</small><strong>{Number.isFinite(total)&&total>=0?integer(locale,total):'—'}</strong><span>{t('Limit','Лимит')} {integer(locale,maxStressRequests)}</span></div>{active?<button type="button" className="bench-stop" onClick={stop} disabled={stopping}><Square size={15} aria-hidden="true"/>{stopping?t('Stopping…','Остановка…'):t('Stop run','Остановить прогон')}</button>:<button type="submit" className="primary" disabled={!valid||locked}><Play size={16} aria-hidden="true"/>{t('Start stress test','Запустить стресс-тест')}</button>}</div>
+    {!valid&&!locked&&<small className="stress-form-warning" role="status">{t('Set nonzero GET or PUT, valid read regions, duration and concurrency within the limits.','Укажите GET или PUT больше нуля, доступные регионы чтения, длительность и параллельность в пределах лимитов.')}</small>}
+    <p className="stress-launch-note">{t('0 disables a stream. Rates are total per stream, not per Gateway. Saturated slots or generator scheduling delays drop offers; actual RPS may be lower. 128 synthetic keys per stream.','0 отключает поток. RPS суммарный на поток, не на Gateway. Пропуски: занятые слоты или задержка генератора. Фактический RPS может быть ниже. По 128 синтетических ключей на поток.')}</p>
+  </form>;
+}
+
+function StressPath({run,settings,topology,active}:{run?:Run;settings:StressSettings;topology?:BenchmarkTopology;active:boolean}) {
+  const {t,locale}=useI18n();
+  const [motion,setMotion]=useState(true);
+  const data=run?.stress;
+  const master=topology?.regions.find(r=>r.role==='master')?.id;
+  const actual=run?.state==='running'&&data;
+  const readRegions=active?run?.settings.stress?.read_regions??settings.read_regions:settings.read_regions;
+  const activeSettings=active?run?.settings.stress??settings:settings;
+  return <section className="stress-network" aria-label={t('Native stress request paths','Пути нативной нагрузки')}>
+    <header><div><h3>{t('Request paths','Пути запросов')}</h3><small>{active?t('Actual Gateway topology; no added RTT','Фактическая топология Gateway; без добавленной RTT'):t('Next-run paths · no added RTT','Пути следующего прогона · без добавленной RTT')}</small></div><button type="button" className="button subtle" aria-pressed={!motion} onClick={()=>setMotion(v=>!v)}>{motion?t('Pause motion','Пауза анимации'):t('Resume motion','Возобновить анимацию')}</button></header>
+    <div className="stress-path-grid"><div className="stress-generator"><Server size={25} aria-hidden="true"/><b>Go load generator</b><small>{t('Independent paced RPC','Независимые RPC-потоки')}</small></div><div className="stress-links">{ops.map(op=>{
+      const target=op==='read'?activeSettings.read_rps:activeSettings.write_rps;
+      const count=actual?data[op].started:undefined;
+      return <div key={op} className={`stress-link ${op}`} data-used={!!actual&&!!count&&target>0}><div><b>{op.toUpperCase()==='READ'?'GET':'PUT'}</b><span>{Number.isFinite(target)?integer(locale,target):'—'} RPS</span></div><div className="stress-link-rail" aria-hidden="true"><i/><ArrowRight size={17}/>{!target?null:actual&&count&&motion?<span className="stress-flow-marker"/>:null}</div><small>{op==='read'?(target===0?t('Disabled','Отключено'):readRegions.join(', ')||'—'):(target===0?t('Disabled','Отключено'):master??'—')}{count!==undefined&&` · ${integer(locale,count)} RPC`}</small></div>;
+    })}</div><div className="stress-cache"><CacheTopologyBlock topology={topology} delays={{}} change={noChange} disabled={active} frozen={active&&!!run?.topology} motion={false} nativeStress/></div></div>
+    <div className="stress-network-foot"><Layers3 size={15} aria-hidden="true"/>{t('GET uses local-only reads, PUT goes to master. Replication delivery, PostgreSQL and profile HTTP are not measured here.','GET читает локально, PUT идёт в master. Доставка репликации, PostgreSQL и HTTP-профили здесь не измеряются.')}</div>
+  </section>;
+}
+
+function GaugeLane({op,target,stats,dropCauses=true}:{op:Operation;target:number;stats?:StressStats;dropCauses?:boolean}) {
+  const {t,locale}=useI18n();
+  const observed=target>0?stats?.success_rps:undefined;
+  const enabled=target>0;
+  const max=Math.max(1,target,observed??0);
+  const fraction=observed===undefined?0:Math.min(1,observed/max);
+  const angle=fraction*180-90;
+  const targetAngle=(target/max)*180-90;
+  const completion=stats&&stats.success+stats.errors+stats.cancelled>0;
+  return <article className={`stress-gauge ${op}`}>
+    <div className="stress-gauge-heading"><h3>{opName(op,t)}</h3><small>{enabled?t('Target','Цель')+' '+integer(locale,target)+' RPS':t('Disabled','Отключено')}</small></div>
+    <div className="stress-gauge-face"><svg viewBox="0 0 180 104" aria-hidden="true"><path className="stress-gauge-track" d="M 17 89 A 73 73 0 0 1 163 89"/><path className="stress-gauge-arc" d="M 17 89 A 73 73 0 0 1 163 89" pathLength="100" strokeDasharray={`${fraction*100} 100`}/>{[0,1,2,3,4,5,6].map(i=><line key={i} className="stress-gauge-tick" x1="90" y1="19" x2="90" y2="27" transform={`rotate(${i*30-90} 90 89)`}/>)}{enabled&&<line className="stress-gauge-target" x1="90" y1="8" x2="90" y2="17" transform={`rotate(${targetAngle} 90 89)`}/>}<g className="stress-gauge-needle" style={{transform:`rotate(${angle}deg)`}}><path d="M 86 87 L 90 31 L 94 87 Z"/><circle cx="90" cy="89" r="5"/></g></svg><div className="stress-gauge-reading"><strong>{observed===undefined?'—':dec(locale,observed,1)}</strong><small>{t('successful RPS','успешных RPS')}</small></div></div>
+    <div className="stress-gauge-scale"><span>0</span><span>{integer(locale,max)}</span></div>
+    <div className="stress-gauge-footer"><span>{t('Completed RPS','Завершённых RPS')}<b>{dec(locale,stats?.completed_rps,1)}</b></span><span>p95 {t('ms','мс')}<b>{stats?.success?dec(locale,stats.p95_ms):'—'}</b></span><span>{t('Success','Успешно')}<b>{stats?integer(locale,stats.success):'—'}</b></span></div>
+    {stats&&completion&&<div className="stress-gauge-bottom"><span>{t('Errors','Ошибки')} <b>{stats.errors}</b></span><span>{t('Dropped','Пропущено')} <b>{stats.dropped}</b></span>{dropCauses&&stats.capacity_dropped!==undefined&&<span>{t('No slot','Нет слота')} <b>{stats.capacity_dropped}</b></span>}{dropCauses&&stats.late_dropped!==undefined&&<span>{t('Scheduler','Генератор')} <b>{stats.late_dropped}</b></span>}</div>}
+  </article>;
+}
+
+type Metric='rps'|'latency'|'drops';
+function metricValue(w:StressWindow,op:Operation,metric:Metric):number|undefined {
+  const s=w[op],seconds=(w.end_ms-w.start_ms)/1000;
+  if(metric==='rps')return seconds>0?s.success/seconds:undefined;
+  if(metric==='latency')return s.success>0?s.p95_ms:undefined;
+  return s.dropped;
+}
+function StressTimeline({windows,settings}:{windows:readonly StressWindow[];settings:StressSettings}) {
+  const {t,locale}=useI18n();const [metric,setMetric]=useState<Metric>('rps');const id=useId();
+  const duration=Math.max(1,windows.at(-1)?.end_ms??0);
+  return <section className="stress-timeline"><header><div><h3>{t('Measured intervals','Измеренные интервалы')}</h3><small>{t('Independent vertical scales · same time axis','Независимые шкалы · общее время')}</small></div><label htmlFor={id}>{t('Metric','Показатель')}<select id={id} value={metric} onChange={e=>setMetric(e.target.value as Metric)}><option value="rps">{t('Successful RPS','Успешный RPS')}</option><option value="latency">p95 {t('ms','мс')}</option><option value="drops">{t('Dropped offers','Пропущенные запросы')}</option></select></label></header>
+    {!windows.length?<p className="stress-no-data">{t('No completed measurement windows yet.','Пока нет завершённых интервалов.')}</p>:<div className="stress-timeline-lanes">{ops.map(op=>{
+      const target=op==='read'?settings.read_rps:settings.write_rps;
+      const values=windows.map(w=>metricValue(w,op,metric));
+      const max=Math.max(1,metric==='rps'?target:0,...values.map(v=>v??0));
+      return <article className={`stress-chart ${op}`} key={op}><div className="stress-chart-label"><strong>{opName(op,t)}</strong><small>{metric==='rps'?`${t('Target','Цель')} ${integer(locale,target)} RPS`:metric==='latency'?`p95 ${t('ms','мс')}`:t('Dropped','Пропущено')}</small></div><div className="stress-chart-plot"><div className="stress-chart-axis"><span>{dec(locale,max,1)}</span><span>{dec(locale,max/2,1)}</span><span>0</span></div><svg viewBox="0 0 600 104" preserveAspectRatio="none" role="img" aria-label={`${opName(op,t)} · ${t('actual interval values','фактические значения интервалов')}`}><path d="M0 1H600 M0 52H600 M0 103H600" className="stress-chart-grid"/>{metric==='rps'&&target>0&&<path d={`M0 ${103-102*target/max}H600`} className="stress-chart-target"/>}{windows.map((w,i)=>{const v=values[i];if(v===undefined)return null;const x=600*w.start_ms/duration, width=Math.max(0,600*(w.end_ms-w.start_ms)/duration-1),height=102*v/max;return <rect key={w.start_ms} x={x} y={103-height} width={width} height={height} rx={Math.min(2,width/2)} className="stress-chart-bar"><title>{`${dec(locale,w.start_ms/1000,1)}–${dec(locale,w.end_ms/1000,1)} s: ${dec(locale,v,2)}`}</title></rect>;})}</svg></div><div className="stress-chart-time"><span>0 s</span><span>{dec(locale,duration/1000,1)} s</span></div></article>;
+    })}</div>}
+    {windows.length>0&&<details className="stress-window-details"><summary>{t('Exact interval values','Точные значения интервалов')}</summary><div className="stress-table-wrap" tabIndex={0} role="region" aria-label={t('Interval measurements','Измерения по интервалам')}><table><thead><tr><th scope="col">{t('Time, s','Время, с')}</th><th scope="col">RPC</th><th scope="col">{t('Started','Начато')}</th><th scope="col">{t('Success','Успешно')}</th><th scope="col">{t('Errors','Ошибки')}</th><th scope="col">{t('Cancelled','Отменено')}</th><th scope="col">{t('Dropped','Пропущено')}</th><th scope="col">{t('No slot','Нет слота')}</th><th scope="col">{t('Scheduler','Генератор')}</th><th scope="col">p95 {t('ms','мс')}</th></tr></thead><tbody>{windows.flatMap(w=>ops.map(op=><tr key={`${w.start_ms}-${op}`}><th scope="row">{dec(locale,w.start_ms/1000,2)}–{dec(locale,w.end_ms/1000,2)}</th><td>{op==='read'?'GET':'PUT'}</td><td>{w[op].started}</td><td>{w[op].success}</td><td>{w[op].errors}</td><td>{w[op].cancelled}</td><td>{w[op].dropped}</td><td>{w[op].capacity_dropped??'—'}</td><td>{w[op].late_dropped??'—'}</td><td>{w[op].success?dec(locale,w[op].p95_ms,3):'—'}</td></tr>))}</tbody></table></div></details>}
+  </section>;
+}
+
+/** Used both in live telemetry and immutable archived details. */
+export function StressResults({run,compact=false}:{run:Run;compact?:boolean}) {
+  const {t,locale}=useI18n();const data=run.stress;const settings=run.settings.stress;
+  if(!settings)return null;
+  const metrics:{label:string;value:(s:StressStats)=>string}[]=[
+    {label:t('Target RPS','Целевой RPS'),value:s=>integer(locale,s.target_rps)},
+    {label:t('Completed RPS','Завершённых RPS'),value:s=>dec(locale,s.completed_rps,2)},
+    {label:t('Successful RPS','Успешный RPS'),value:s=>dec(locale,s.success_rps,2)},
+    {label:t('Planned offers','Запланированные предложения'),value:s=>integer(locale,s.target_rps*settings.duration_sec)},
+    {label:t('Scheduled','Наступило по плану'),value:s=>integer(locale,s.scheduled)},
+    {label:t('Started RPC','Начато RPC'),value:s=>integer(locale,s.started)},
+    {label:t('Success','Успешно'),value:s=>integer(locale,s.success)},
+    {label:t('Errors','Ошибки'),value:s=>integer(locale,s.errors)},
+    {label:t('Cancelled in flight','Отменено в полёте'),value:s=>integer(locale,s.cancelled)},
+    {label:t('Dropped before start','Пропущено до старта'),value:s=>integer(locale,s.dropped)},
+    {label:t('No free slot','Из-за занятых слотов'),value:s=>data?.protocol==='native-grpc-open-loop-v1'||s.capacity_dropped===undefined?'—':integer(locale,s.capacity_dropped)},
+    {label:t('Generator scheduling delay','Из-за задержки генератора'),value:s=>data?.protocol==='native-grpc-open-loop-v1'||s.late_dropped===undefined?'—':integer(locale,s.late_dropped)},
+    {label:t('Not scheduled','Не наступило по плану'),value:s=>integer(locale,s.not_scheduled)},
+    {label:t('In flight','В полёте'),value:s=>integer(locale,s.in_flight??0)},
+    {label:t('Misses','Промахи GET'),value:s=>integer(locale,s.misses)},
+    {label:'p50 '+t('ms','мс'),value:s=>s.success?dec(locale,s.p50_ms,3):'—'},
+    {label:'p95 '+t('ms','мс'),value:s=>s.success?dec(locale,s.p95_ms,3):'—'},
+    {label:'p99 '+t('ms','мс'),value:s=>s.success?dec(locale,s.p99_ms,3):'—'},
+  ];
+  return <section className={`stress-results${compact?' compact':''}`} aria-label={t('Native stress results','Результаты нативной нагрузки')}>
+    {run.id&&<small className="stress-record-id">{t('Recorded run','Измеренный прогон')} #{run.id.slice(0,8)}</small>}
+    <div className="stress-gauges"><GaugeLane op="read" target={settings.read_rps} stats={data&&data.elapsed_ms>0?data.read:undefined} dropCauses={data?.protocol!=='native-grpc-open-loop-v1'}/><GaugeLane op="write" target={settings.write_rps} stats={data&&data.elapsed_ms>0?data.write:undefined} dropCauses={data?.protocol!=='native-grpc-open-loop-v1'}/></div>
+    {data&&<div className="stress-observation"><span><b>{t('Offered for','Подача')}</b> {dec(locale,data.offered_ms/1000,2)} s</span><span><b>{t('Total measured','Всего замер')}</b> {dec(locale,data.elapsed_ms/1000,2)} s</span><span><b>{t('Preparation','Подготовка')}</b> {dec(locale,data.prepare_ms/1000,2)} s</span><span><b>{t('Protocol','Протокол')}</b> {data.protocol}</span>{run.topology&&<TopologyObservationBadge run={run}/>}<NetworkObservationBadge run={run}/></div>}
+    <StressTimeline windows={data?.windows??[]} settings={settings}/>
+    <details className="stress-exact"><summary>{t('Exact RPC results','Точные результаты RPC')}</summary>
+      {data?<><div className="stress-table-wrap" role="region" aria-label={t('Exact stress RPC metrics','Точные метрики стресс-теста')} tabIndex={0}><table><thead><tr><th scope="col">{t('Metric','Метрика')}</th><th scope="col">GET</th><th scope="col">PUT</th></tr></thead><tbody>{metrics.map(m=><tr key={m.label}><th scope="row">{m.label}</th><td>{m.value(data.read)}</td><td>{m.value(data.write)}</td></tr>)}</tbody></table></div>
+      {ops.map(op=>{const codes=Object.entries(data[op].error_codes??{});return codes.length>0?<p className="stress-codes" key={op}><b>{opName(op,t)}</b> {codes.map(([code,n])=><span key={code}>{code}: {n}</span>)}</p>:null;})}
+      {!compact&&<RawRunDownload run={run}/>}</>:<p className="stress-no-data">{t('No measured RPC results yet.','Пока нет измеренных результатов RPC.')}</p>}
+    </details>
+    <p className="stress-method-note">{t('Rates use measured wall time including drain; latency percentiles include successful RPCs only. Dropped offers never became RPCs, and are not latency samples.','RPS рассчитан по фактическому времени с завершением активных RPC; перцентили только по успешным RPC. Пропущенные запросы не были отправлены и не входят в задержку.')}</p>
+  </section>;
+}
+
+export function StressMonitor({run,settings,topology,starting}:{run?:Run;settings:StressSettings;topology?:BenchmarkTopology;starting:boolean}) {
+  const {t,locale}=useI18n();
+  const active=starting||run?.state==='running';
+  const recorded=run?.settings.stress??settings;
+  const data=run?.stress;
+  const duration=recorded.duration_sec*1000;
+  const percent=run?.state==='done'?100:data&&duration>0?Math.max(0,Math.min(100,data.offered_ms/duration*100)):0;
+  const status=starting?t('Starting','Запуск'):run?.state==='running'?run.phase==='stress'?t('Measuring','Измерение'):t('Preparing / measuring','Подготовка / измерение'):run?.state==='done'?t('Completed','Завершено'):run?.state==='cancelled'?t('Cancelled','Отменено'):run?.state==='error'?t('Failed','Ошибка'):t('Ready','Готов к запуску');
+  return <section className="bench-instrument stress-instrument"><header className="instrument-header"><div><Gauge size={21} aria-hidden="true"/><h2>{t('Native RPC telemetry','Телеметрия нативных RPC')}</h2><span className="instrument-status"><i/>{status}</span></div><div className="stress-progress"><progress max={100} value={percent} aria-label={t('Offer duration progress','Прогресс длительности подачи')}/><b>{dec(locale,percent,0)}%</b></div></header>
+    <StressPath run={run} settings={settings} topology={topology} active={active}/>
+    <StressResults run={run??{state:'idle',phase:'idle',completed:0,total:0,settings:{scenario:'stress',requests:0,concurrency:1,rps:0,seed:42,view:'basic',stress:settings},results:[]}}/>
+  </section>;
+}

@@ -63,7 +63,11 @@ func validateJournal(doc journalDocument) error {
 				return errors.New("benchmark journal contains too many timeline windows")
 			}
 		}
-		if run.Settings.Scenario != "read" && run.Settings.Scenario != "replication" {
+		if run.Settings.Scenario == "stress" {
+			if err := validateStressRecord(run); err != nil {
+				return err
+			}
+		} else if run.Settings.Scenario != "read" && run.Settings.Scenario != "replication" {
 			return errors.New("benchmark journal contains an unknown experiment scenario")
 		}
 	}

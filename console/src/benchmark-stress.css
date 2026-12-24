@@ -1,0 +1,122 @@
+/* Native load: two independent instrument lanes, one time base. */
+.stress-launch-form,.stress-instrument {--stress-read:#60c5e1;--stress-read-wash:#1c3139;--stress-write:var(--accent);--stress-write-wash:var(--accent-wash);font-variant-numeric:tabular-nums;}
+:root[data-theme="light"] .stress-launch-form,:root[data-theme="light"] .stress-instrument {--stress-read:#176e88;--stress-read-wash:#dceff5;}
+.stress-results {--stress-read:#60c5e1;--stress-read-wash:#1c3139;--stress-write:var(--accent);--stress-write-wash:var(--accent-wash);font-variant-numeric:tabular-nums;min-width:0;}
+:root[data-theme="light"] .stress-results {--stress-read:#176e88;--stress-read-wash:#dceff5;}
+.stress-launch-form,.stress-results {display:grid;gap:12px;padding:14px 16px;min-width:0;}
+.stress-intro {display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;}
+.stress-intro>div:first-child {display:grid;gap:4px;min-width:0;}
+.stress-intro strong {font-size:15px;}
+.stress-intro small,.stress-launch-note,.stress-form-warning,.stress-setup-lane header small,.stress-network header small,.stress-timeline header small,.stress-method-note {font-size:12px;color:var(--muted);line-height:1.55;}
+.stress-presets {display:flex;align-items:center;gap:6px;flex-wrap:wrap;}
+.stress-presets button {font-size:12px;}
+.stress-setup-streams,.stress-gauges,.stress-timeline-lanes {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;min-width:0;}
+.stress-setup-lane,.stress-gauge,.stress-chart {--op-color:var(--stress-read);--op-wash:var(--stress-read-wash);min-width:0;}
+.stress-setup-lane.write,.stress-gauge.write,.stress-chart.write {--op-color:var(--stress-write);--op-wash:var(--stress-write-wash);}
+.stress-setup-lane {border:1px solid var(--line);border-top:2px solid var(--op-color);background:var(--canvas);padding:11px 12px;border-radius:8px;display:grid;gap:10px;align-content:start;}
+.stress-setup-lane>header {display:flex;gap:9px;align-items:center;}
+.stress-setup-lane header h3,.stress-network h3,.stress-timeline h3,.stress-gauge h3 {margin:0;font-size:15px;color:var(--text);font-weight:650;}
+.stress-glyph {display:grid;place-items:center;inline-size:31px;block-size:31px;border-radius:6px;color:var(--op-color);background:var(--op-wash);flex:none;}
+.stress-field-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;}
+.stress-field-grid>label,.stress-run-settings>label,.stress-timeline>header>label {display:grid;gap:4px;font-size:12px;color:var(--muted);min-width:0;}
+.stress-field-grid input,.stress-run-settings input,.stress-timeline select {width:100%;min-width:0;}
+.stress-region-picker {border:0;padding:0;margin:0;min-width:0;display:flex;flex-wrap:wrap;gap:6px;}
+.stress-region-picker legend {font-size:12px;color:var(--muted);padding:0 0 5px;}
+.stress-region-choice {display:flex;align-items:center;gap:6px;padding:6px 8px;min-height:42px;border:1px solid var(--control-line);background:var(--raised);border-radius:6px;cursor:pointer;min-width:0;}
+.stress-region-choice:has(input:checked) {border-color:var(--op-color);background:var(--op-wash);}
+.stress-region-choice:has(input:disabled) {cursor:default;}
+.stress-region-choice input {flex:0 0 16px;width:16px;min-width:16px;max-width:16px;height:16px;min-height:16px;padding:0;margin:0;accent-color:var(--op-color);}
+.stress-region-choice span {display:grid;min-width:0;gap:2px;flex:0 1 auto;}
+.stress-region-choice b {font-size:12px;overflow-wrap:anywhere;white-space:nowrap;}
+.stress-region-choice small,.stress-master small {font-size:10px;color:var(--muted);white-space:nowrap;}
+.stress-master {min-height:45px;padding:7px 9px;border:1px solid var(--line);background:var(--raised);border-radius:6px;display:flex;gap:8px;align-items:center;}
+.stress-master svg {color:var(--op-color);flex:none;}
+.stress-master span {font-size:11px;color:var(--muted);display:grid;gap:2px;min-width:0;flex:1;}
+.stress-master b {font-size:13px;color:var(--text);overflow-wrap:anywhere;}
+.stress-run-settings {display:grid;grid-template-columns:minmax(110px,.65fr) minmax(110px,.65fr) minmax(125px,1fr) auto;gap:10px;align-items:end;}
+.stress-run-settings button {min-height:36px;white-space:normal;}
+.stress-planned {display:grid;gap:1px;min-width:0;}
+.stress-planned strong {font-size:23px;line-height:1.12;letter-spacing:-.03em;color:var(--text);}
+.stress-planned small,.stress-planned span {color:var(--muted);font-size:11px;}
+.stress-form-warning {color:var(--amber);}
+.stress-launch-note {margin:0;}
+.stress-progress {display:flex;gap:9px;align-items:center;color:var(--muted);font-size:12px;}
+.stress-progress progress {appearance:none;height:5px;width:100px;border:0;border-radius:3px;overflow:hidden;background:var(--line);}
+.stress-progress progress::-webkit-progress-bar {background:var(--line);}
+.stress-progress progress::-webkit-progress-value {background:var(--accent);}
+.stress-network {display:grid;gap:13px;margin:12px 16px 0;padding:14px;background:var(--canvas);border:1px solid var(--line);border-radius:8px;min-width:0;}
+.stress-network header,.stress-timeline>header {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;}
+.stress-network header .button {font-size:11px;min-height:31px;}
+.stress-path-grid {display:grid;grid-template-columns:minmax(122px,1fr) minmax(145px,1.3fr) minmax(165px,1.35fr);gap:10px;align-items:center;min-width:0;}
+.stress-generator {display:grid;align-content:center;justify-items:center;gap:6px;padding:16px 8px;text-align:center;border:1px solid var(--line);background:var(--raised);border-radius:8px;min-width:0;}
+.stress-generator svg {color:var(--accent);}
+.stress-generator b {font-size:13px;overflow-wrap:anywhere;}
+.stress-generator small,.stress-network-foot {font-size:11px;color:var(--muted);line-height:1.5;}
+.stress-links {display:grid;gap:12px;min-width:0;}
+.stress-link {color:var(--stress-read);display:grid;gap:4px;min-width:0;}
+.stress-link.write {color:var(--stress-write);}
+.stress-link>div:first-child {display:flex;gap:6px;justify-content:space-between;align-items:center;font-size:12px;}
+.stress-link>div:first-child span,.stress-link>small {color:var(--muted);font-size:11px;overflow-wrap:anywhere;}
+.stress-link-rail {height:17px;display:flex;align-items:center;position:relative;overflow:hidden;}
+.stress-link-rail>i {height:2px;flex:1;background:currentColor;opacity:.65;}
+.stress-link[data-used="false"] .stress-link-rail {color:var(--control-line);}
+.stress-flow-marker {position:absolute;inset:0 16px 0 0;animation:benchmark-flow-transform 1150ms linear infinite;}
+.stress-flow-marker:before {content:"";position:absolute;left:0;top:5px;width:7px;height:7px;background:currentColor;border-radius:100%;}
+.stress-cache {min-width:0;}
+.stress-cache .cache-node-button {width:100%;grid-area:auto;}
+.stress-network-foot {display:flex;gap:7px;align-items:flex-start;}
+.stress-network-foot svg {flex:none;color:var(--faint);}
+.stress-gauge {padding:12px;border:1px solid var(--line);border-radius:8px;background:var(--canvas);display:grid;gap:6px;}
+.stress-gauge-heading {display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;}
+.stress-gauge-heading h3 {color:var(--op-color);}
+.stress-gauge-heading small {color:var(--muted);font-size:12px;}
+.stress-gauge-face {display:grid;align-items:center;grid-template-columns:minmax(100px,160px) minmax(0,1fr);gap:12px;}
+.stress-gauge-face svg {width:100%;max-height:102px;overflow:visible;}
+.stress-gauge-track {stroke:var(--control-line);stroke-width:6;fill:none;stroke-linecap:round;opacity:.6;}
+.stress-gauge-arc {stroke:var(--op-color);stroke-width:6;fill:none;stroke-linecap:round;}
+.stress-gauge-tick {stroke:var(--faint);stroke-width:1.2;}
+.stress-gauge-target {stroke:var(--op-color);stroke-width:3;}
+.stress-gauge-needle {fill:var(--op-color);transform-origin:90px 89px;transition:transform 240ms cubic-bezier(.23,1,.32,1);}
+.stress-gauge-reading {display:grid;gap:5px;min-width:0;}
+.stress-gauge-reading strong {font-size:clamp(23px,3vw,37px);letter-spacing:-.045em;line-height:1;overflow-wrap:anywhere;color:var(--text);}
+.stress-gauge-reading small,.stress-gauge-scale {color:var(--muted);font-size:11px;}
+.stress-gauge-scale {display:flex;justify-content:space-between;width:min(160px,100%);}
+.stress-gauge-footer {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;border-top:1px solid var(--line);padding-top:8px;}
+.stress-gauge-footer span {display:grid;gap:4px;color:var(--muted);font-size:11px;overflow-wrap:anywhere;}
+.stress-gauge-footer b {font-size:15px;color:var(--text);}
+.stress-gauge-bottom {display:flex;gap:14px;flex-wrap:wrap;color:var(--muted);font-size:11px;}
+.stress-gauge-bottom b {color:var(--text);}
+.stress-observation {display:flex;gap:7px;flex-wrap:wrap;font-size:11px;color:var(--muted);}
+.stress-observation>span {padding:4px 7px;background:var(--raised);border-radius:4px;border:1px solid var(--line-soft);overflow-wrap:anywhere;}
+.stress-observation b {color:var(--text);}
+.stress-timeline {padding:13px;border:1px solid var(--line);border-radius:8px;background:var(--canvas);min-width:0;display:grid;gap:12px;}
+.stress-timeline>header>label {min-width:min(164px,100%);}
+.stress-chart {display:grid;gap:6px;min-width:0;}
+.stress-chart-label {display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;}
+.stress-chart-label strong {color:var(--op-color);font-size:13px;}
+.stress-chart-label small,.stress-chart-axis,.stress-chart-time {color:var(--muted);font-size:10px;}
+.stress-chart-plot {display:grid;grid-template-columns:minmax(32px,auto) minmax(0,1fr);gap:6px;align-items:stretch;min-width:0;}
+.stress-chart-axis {display:flex;flex-direction:column;justify-content:space-between;text-align:right;}
+.stress-chart-plot svg {height:105px;width:100%;display:block;overflow:visible;}
+.stress-chart-grid {stroke:var(--control-line);stroke-width:1;opacity:.5;fill:none;vector-effect:non-scaling-stroke;}
+.stress-chart-target {stroke:var(--op-color);stroke-width:1;stroke-dasharray:3 3;fill:none;vector-effect:non-scaling-stroke;}
+.stress-chart-bar {fill:var(--op-color);opacity:.84;}
+.stress-chart-time {display:flex;justify-content:space-between;padding-left:34px;}
+.stress-window-details,.stress-exact {border:1px solid var(--line);border-radius:7px;background:var(--panel);min-width:0;}
+.stress-window-details summary,.stress-exact summary {padding:10px 12px;cursor:pointer;font-size:13px;font-weight:600;}
+.stress-table-wrap {overflow:auto;max-width:100%;min-width:0;border-top:1px solid var(--line);}
+.stress-table-wrap table {min-width:270px;}
+.stress-table-wrap th,.stress-table-wrap td {text-align:right;padding:8px 10px;}
+.stress-table-wrap th:first-child {text-align:left;}
+.stress-codes,.stress-no-data {font-size:12px;color:var(--muted);padding:9px 12px;margin:0;}
+.stress-codes {display:flex;gap:8px;flex-wrap:wrap;}
+.stress-codes span {background:var(--raised);padding:3px 6px;border-radius:4px;}
+.stress-exact .recorded-download {padding:8px 10px;}
+.stress-method-note {margin:0;}
+.stress-results.compact {padding:8px 0;}
+@media (max-width:1000px){.stress-run-settings {grid-template-columns:repeat(2,minmax(0,1fr));}.stress-gauge-face {grid-template-columns:minmax(95px,125px) minmax(0,1fr);}.stress-gauge-scale {width:min(125px,100%);}}
+@media (max-width:700px){.stress-launch-form,.stress-results {padding:12px;}.stress-setup-streams,.stress-gauges,.stress-timeline-lanes {grid-template-columns:1fr;}.stress-network {margin:10px 12px 0;padding:11px;}.stress-path-grid {grid-template-columns:minmax(0,1fr) minmax(0,1fr);}.stress-cache {grid-column:1/-1;}.stress-generator {height:100%;}.stress-gauge-face {grid-template-columns:minmax(100px,150px) minmax(0,1fr);}.stress-gauge-scale {width:min(150px,100%);}}
+@media (max-width:420px){.stress-path-grid {grid-template-columns:1fr;}.stress-cache {grid-column:auto;}.stress-links {padding:0 4px;}.stress-generator {padding:10px;}.stress-run-settings {grid-template-columns:1fr 1fr;}.stress-run-settings .primary,.stress-run-settings .bench-stop {grid-column:1/-1;}.stress-gauge-face {gap:7px;grid-template-columns:minmax(88px,118px) minmax(0,1fr);}.stress-gauge-scale {width:min(118px,100%);}.stress-gauge-reading strong {font-size:24px;}.stress-gauge-footer b {font-size:13px;}}
+@media(prefers-reduced-motion:reduce){.stress-flow-marker{animation:none;transform:translateX(45%);}.stress-gauge-needle{transition:none;}}
+
+.stress-record-id{font-size:11px;color:var(--muted);}

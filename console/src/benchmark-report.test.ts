@@ -44,3 +44,34 @@ describe('offline benchmark reports',()=>{
     expect(reportFilename(run)).toBe('oracache-replication-cccccccc.html');
   });
 });
+
+describe('native gRPC stress reporting',()=>{
+  const native:Run={
+    ...read,id:'d'.repeat(32),settings:{...read.settings,scenario:'stress',stress:{read_rps:200,write_rps:20,duration_sec:1,read_concurrency:16,write_concurrency:4,read_regions:['a','b'],payload_bytes:128}},
+    results:null,workload_plan:undefined,completed:220,total:220,
+    stress:{protocol:'native-v1',write_region:'a',read_regions:['a','b'],prepare_ms:81.25,elapsed_ms:1020,offered_ms:1000,
+      read:{target_rps:200,scheduled:200,started:195,success:192,errors:3,cancelled:0,dropped:5,not_scheduled:0,completed_rps:191.176,success_rps:188.235,p50_ms:1.12345,p95_ms:3.765432,p99_ms:8.21,misses:2,error_codes:{MISS:2,UNAVAILABLE:1}},
+      write:{target_rps:20,scheduled:20,started:20,success:20,errors:0,cancelled:0,dropped:0,not_scheduled:0,completed_rps:19.61,success_rps:19.61,p50_ms:1,p95_ms:2,p99_ms:3,misses:0},
+      windows:[{start_ms:0,end_ms:1000,read:{started:195,success:192,errors:3,cancelled:0,dropped:5,p95_ms:3.765432},write:{started:20,success:20,errors:0,cancelled:0,dropped:0,p95_ms:2}}]}};
+  it('renders independent measured pools, real counts, elapsed timing and exact source without HTTP comparison',()=>{
+    const en=benchmarkReport(native,'en'),ru=benchmarkReport(native,'ru');
+    expect(en).toContain('Native gRPC stress report');
+    expect(ru).toContain('Отчёт о нагрузке gRPC');
+    expect(en).toContain('Successful measured RPS');
+    expect(en).toContain('3.765432');
+    expect(en).toContain('Not scheduled');
+    expect(en).toContain('MISS');
+    expect(en).toContain('Recorded measurement windows');
+    expect(en).toContain('GET concurrency');
+    expect(en).toContain('Read regions used');
+    expect(en).not.toContain('Configured additional RTT');
+    expect(en).not.toContain('Warm cache was not faster');
+    expect(en).not.toContain('Post-ACK delivery p95');
+    expect(en).toContain('&quot;stress&quot;');
+    expect(reportFilename(native)).toBe('oracache-stress-dddddddd.html');
+  });
+  it('does not present zero latency for a stream without successful observations',()=>{
+    const run:Run={...native,stress:{...native.stress!,write:{...native.stress!.write,success:0,p50_ms:0,p95_ms:0,p99_ms:0}}};
+    expect(benchmarkReport(run,'en')).toContain('<th scope="row">p95 ms</th><td>3.765432</td><td>—</td>');
+  });
+});

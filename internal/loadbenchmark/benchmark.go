@@ -42,23 +42,30 @@ const (
 
 // Settings specifies a bounded, reproducible workload.
 type Settings struct {
-	Scenario      string        `json:"scenario"`
-	Requests      int           `json:"requests"`
-	Concurrency   int           `json:"concurrency"`
-	RPS           int           `json:"rps"`
-	RateMode      string        `json:"rate_mode"`
-	Seed          int64         `json:"seed"`
-	View          string        `json:"view"`
-	AccessPattern AccessPattern `json:"access_pattern"`
-	Network       Network       `json:"network"`
+	Scenario      string          `json:"scenario"`
+	Requests      int             `json:"requests"`
+	Concurrency   int             `json:"concurrency"`
+	RPS           int             `json:"rps"`
+	RateMode      string          `json:"rate_mode"`
+	Seed          int64           `json:"seed"`
+	View          string          `json:"view"`
+	AccessPattern AccessPattern   `json:"access_pattern"`
+	Network       Network         `json:"network"`
+	Stress        *StressSettings `json:"stress,omitempty"`
 }
 
 func (s Settings) defaults() (Settings, error) {
 	if s.Scenario == "" {
 		s.Scenario = "read"
 	}
+	if s.Scenario == "stress" {
+		return normalizeStress(s)
+	}
 	if s.Scenario != "read" && s.Scenario != "replication" {
-		return Settings{}, errors.New("scenario must be read or replication")
+		return Settings{}, errors.New("scenario must be read, replication or stress")
+	}
+	if s.Stress != nil {
+		return Settings{}, errors.New("stress settings require stress scenario")
 	}
 	if s.Requests == 0 {
 		if s.Scenario == "replication" {
@@ -80,8 +87,8 @@ func (s Settings) defaults() (Settings, error) {
 		if s.RPS == 0 {
 			s.RPS = 200
 		}
-		if s.RPS < 20 || s.RPS > 500 {
-			return Settings{}, errors.New("fixed rps must be 20–500")
+		if s.RPS < 20 || s.RPS > 10000 {
+			return Settings{}, errors.New("fixed rps must be 20–10000")
 		}
 	case rateUnlimited:
 		if s.RPS != 0 {
@@ -247,6 +254,7 @@ type Run struct {
 	TopologyEndAt   string         `json:"topology_end_at,omitempty"`
 	TopologyStatus  string         `json:"topology_status,omitempty"`
 	NetworkChecks   []NetworkCheck `json:"network_checks,omitempty"`
+	Stress          *StressSummary `json:"stress,omitempty"`
 
 	WorkloadPlan       *WorkloadPlan      `json:"workload_plan,omitempty"`
 	ReplicationPlan    *ReplicationPlan   `json:"replication_plan,omitempty"`
@@ -442,7 +450,7 @@ func (s *Service) start(ctx context.Context, settings Settings) (Run, bool) {
 	}
 	var ids, warmIDs []int
 	var plan *WorkloadPlan
-	if settings.Scenario != "replication" {
+	if settings.Scenario == "read" {
 		ids = trace(settings)
 		warmIDs = unique(ids)
 		summary := workloadPlan(settings.AccessPattern, ids, warmIDs)
@@ -457,6 +465,11 @@ func (s *Service) start(ctx context.Context, settings Settings) (Run, bool) {
 	if settings.Scenario == "replication" {
 		s.run.Phase = "preparing_replication"
 		s.run.Total = settings.Requests
+	}
+	if settings.Scenario == "stress" {
+		s.run.Phase = "preparing_stress"
+		s.run.Total = settings.Stress.planned()
+		s.run.Stress = emptyStress(*settings.Stress)
 	}
 	s.done = make(chan struct{})
 	runCtx, cancel := context.WithTimeout(ctx, 18*time.Minute)
@@ -805,6 +818,18 @@ func (s *Service) Handler(root context.Context) http.Handler {
 		if err != nil {
 			reply(w, 400, map[string]string{"error": err.Error()})
 			return
+		}
+		if settings.Scenario == "stress" {
+			if s.cp == nil || len(s.gateways) == 0 {
+				reply(w, 400, map[string]string{"error": "stress requires configured regional gateways and control plane"})
+				return
+			}
+			for _, region := range settings.Stress.ReadRegions {
+				if len(s.gateways[region]) == 0 {
+					reply(w, 400, map[string]string{"error": "unknown stress read region"})
+					return
+				}
+			}
 		}
 		if settings.Scenario == "replication" && len(s.gateways) < 2 {
 			reply(w, 400, map[string]string{"error": "replication requires configured regional gateways"})

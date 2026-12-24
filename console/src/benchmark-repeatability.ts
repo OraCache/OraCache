@@ -4,7 +4,7 @@ import type { BenchmarkTopology } from './benchmark-topology';
 import { modes, phaseLabel, type Phase } from './benchmark-chart-utils';
 import type { Translate } from './i18n';
 
-export const experimentScenario=(run:Run)=>run.settings.scenario==='replication'?'replication':'read';
+export const experimentScenario=(run:Run)=>run.settings.scenario==='stress'?'stress':run.settings.scenario==='replication'?'replication':'read';
 const sorted=<T extends {id:string}>(values:readonly T[])=>[...values].sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
 const regionTargets=(run:Run)=>[...(run.topology?.regions.filter(r=>r.role==='slave').map(r=>r.id)??[])].sort();
 const validCount=(n:number)=>Number.isSafeInteger(n)&&n>=0;
@@ -22,7 +22,7 @@ function readPlanProven(run:Run):boolean {
  * Legacy runs with no observed fingerprint/probe protocol remain absolute-only.
  */
 export function sameRequestPlan(a:Run,b:Run):boolean {
-  if(experimentScenario(a)!==experimentScenario(b)||a.settings.requests!==b.settings.requests)return false;
+  if(experimentScenario(a)==='stress'||experimentScenario(b)==='stress'||experimentScenario(a)!==experimentScenario(b)||a.settings.requests!==b.settings.requests)return false;
   if(experimentScenario(a)==='replication'){
     const p=a.replication_plan,q=b.replication_plan;
     return !!p&&!!q&&!!p.protocol&&!!p.shard_strategy&&p.protocol===q.protocol&&p.shard_strategy===q.shard_strategy&&
@@ -43,6 +43,8 @@ export function completeReadPhase(r:Result|undefined,n:number):boolean {
     validCount(r.db_selects)&&r.db_selects===r.pg_selects&&!['reset_or_eviction','counter_decreased','counter_inconsistent'].includes(r.pg_work_issue??'');
 }
 export function completeEvidence(run:Run):boolean {
+  // Native stress has separate operation pools, not the fixed read/probe plan.
+  if(experimentScenario(run)==='stress')return false;
   const network=networkEvidence(run);
   if((network!=='legacy'&&network!=='verified')||(run.topology_status!==undefined&&run.topology_status!=='matched')||run.state!=='done'||run.completed!==run.total||!validCount(run.settings.requests)||run.settings.requests===0)return false;
   const n=run.settings.requests;
@@ -117,7 +119,7 @@ export interface RepeatedMetric {
 }
 export function repeatedMetrics(cohort:readonly Run[],t:Translate):RepeatedMetric[] {
   const first=cohort[0];
-  if(!first||cohort.length<2)return [];
+  if(!first||experimentScenario(first)==='stress'||cohort.length<2)return [];
   const definitions:{key:string;label:string;value:(r:Run)=>number|undefined}[]=experimentScenario(first)==='read'?
     modes.map((mode:Phase)=>({key:mode,label:phaseLabel(mode,t),value:r=>r.results?.find(x=>x.mode===mode)?.p95_ms})):
     [{key:'ack',label:t('Master ACK','ACK master'),value:r=>r.write_ack?.p95_ms},
