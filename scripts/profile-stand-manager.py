@@ -391,14 +391,17 @@ class Manager:
 
 FALLBACK=b"""<!doctype html><meta charset=utf-8><title>OraCache demo stand</title>
 <meta name=viewport content="width=device-width, initial-scale=1"><style>
-body{font:16px system-ui;max-width:860px;margin:6vh auto;padding:24px;background:#111b2c;color:#f1f5ff}
-main{border:1px solid #49566a;padding:24px;border-radius:20px;background:#1a293e}
-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:18px}
-select,button{display:block;width:100%;margin-top:8px;padding:10px;border-radius:8px;border:1px solid #7487a2;background:#22344b;color:#fff}
-pre{white-space:pre-wrap;color:#98dbe8}button{cursor:pointer}button:disabled{opacity:.5}</style><main>
+ :root{color-scheme:dark;--bg:#151211;--panel:#1d1917;--raised:#24201e;--line:#38312c;--control:#83786f;--text:#f4f0ec;--muted:#b2a7a0;--accent:#f88433;--red:#f28e87}
+:root[data-theme=light]{color-scheme:light;--bg:#f5f2ee;--panel:#fffdf9;--raised:#f2ede7;--line:#dcd3ca;--control:#8b7b6e;--text:#25201c;--muted:#655a52;--accent:#a74100;--red:#a42722}
+*{box-sizing:border-box}body{font:16px/1.45 system-ui;max-width:860px;margin:6vh auto;padding:24px;background:var(--bg);color:var(--text)}
+main{border:1px solid var(--line);padding:24px;border-radius:12px;background:var(--panel)}h1{font-size:24px;letter-spacing:-.03em}#phase{color:var(--muted)}
+form{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:14px}
+select,button{display:block;width:100%;margin-top:8px;padding:10px;border-radius:8px;border:1px solid var(--control);background:var(--raised);color:var(--text)}
+#apply{border-color:var(--accent);background:var(--accent);color:#151211;font-weight:650}:root[data-theme=light] #apply{color:white}
+pre{white-space:pre-wrap;color:var(--red)}button{cursor:pointer}button:disabled{opacity:.5}select:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:3px}</style><main>
 <h1>OraCache | Demo stand</h1><p id=phase>Loading status...</p><form id=cfg></form>
 <p><button id=apply>Apply and start</button><button id=restart>Restart</button><button id=stop>Stop</button></p><pre id=error></pre></main>
-<script>let built=false;const f=document.querySelector('#cfg');const actions=['apply','restart','stop'];
+<script>try{const theme=localStorage.getItem('oracache-theme');document.documentElement.dataset.theme=theme==='light'||theme==='system'&&matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'}catch{}let built=false;const f=document.querySelector('#cfg');const actions=['apply','restart','stop'];
 async function refresh(){try{const r=await fetch('/api/v1/demo-stand/status',{cache:'no-store'});const s=await r.json();
 document.querySelector('#phase').textContent=s.state+' / '+s.stage;document.querySelector('#error').textContent=s.error||'';
 if(!built){for(const [k,v] of Object.entries(s.requested)){const l=document.createElement('label');l.textContent=k;const e=document.createElement('select');e.name=k;for(const x of s.limits[k]){const o=document.createElement('option');o.value=x;o.textContent=x;e.append(o)}e.value=v;l.append(e);f.append(l)}built=true}

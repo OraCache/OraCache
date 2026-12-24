@@ -2,12 +2,10 @@
    The console outside this route retains its original identity. */
 .benchmark-cockpit-page {
   container-type:inline-size;
-  --panel:#101822;--canvas:#0b131f;--raised:#182332;--line:#303e50;--line-soft:#223041;
-  --control-line:#586b81;--text:#eaf1fa;--muted:#b2c1d2;--faint:#95a8bd;
-  --accent:#ffb84d;--accent-hover:#ffd081;--accent-wash:#352719;--accent-line:#a67438;
-  --green:#41e7c1;--green-wash:#0e3939;--amber:#ffbd66;--amber-wash:#352a20;
-  --bench-teal:#38eac8;--bench-teal-border:#2d9489;--bench-teal-surface:#102c32;
-  --bench-amber:#ffb84d;--bench-amber-border:#aa793e;--bench-amber-surface:#32271a;
+  /* In dark mode inherit the actual console's warm charcoal theme; the
+     benchmark keeps only its data-encoding accents, not a second UI palette. */
+  --bench-teal:#60c5e1;--bench-teal-border:color-mix(in srgb,var(--bench-teal) 35%,var(--line));--bench-teal-surface:var(--panel);
+  --bench-amber:var(--accent);--bench-amber-border:var(--accent-line);--bench-amber-surface:var(--accent-wash);
   gap:14px;
   font-variant-numeric:tabular-nums;
 }
@@ -23,7 +21,7 @@
 .benchmark-cockpit-page .heading-icon {border-color:var(--bench-amber-border);background:var(--bench-amber-surface);}
 .benchmark-cockpit-page .heading h1 {letter-spacing:-.04em;}
 .benchmark-cockpit-page .heading-actions {flex-wrap:wrap;}
-.benchmark-cockpit-page .primary {background:var(--bench-amber);border-color:var(--bench-amber);color:#172130;font-weight:720;}
+.benchmark-cockpit-page .primary {background:var(--bench-amber);border-color:var(--bench-amber);color:#210e02;font-weight:720;}
 :root[data-theme="light"] .benchmark-cockpit-page .primary {background:var(--bench-amber);border-color:var(--bench-amber);color:#fff;}
 .benchmark-cockpit-page .primary:hover:not(:disabled) {background:var(--accent-hover);border-color:var(--accent-hover);}
 .benchmark-cockpit-page .button:focus-visible,.benchmark-cockpit-page button:focus-visible,.benchmark-cockpit-page input:focus-visible,.benchmark-cockpit-page select:focus-visible,.benchmark-cockpit-page summary:focus-visible {outline-color:var(--bench-teal);}

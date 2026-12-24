@@ -1,8 +1,8 @@
-/* Reference cockpit: a quiet midnight console with two calibrated independent
+/* Reference cockpit: a quiet charcoal console with two calibrated independent
    gauges. Only observed values light the arc; draft targets are ticks, not data. */
 .benchmark-cockpit {
-  --cockpit-teal:#38eac8;--cockpit-amber:#ffb84d;--cockpit-track:#27343e;
-  --cockpit-surface:#090f19;--cockpit-border:#283745;
+  --cockpit-teal:#60c5e1;--cockpit-amber:var(--accent);--cockpit-track:var(--line);
+  --cockpit-surface:var(--panel);--cockpit-border:var(--line);
   container-type:inline-size;display:grid;grid-template-columns:minmax(0,1fr);
   min-width:0;margin:0;padding:16px;color:var(--text);background:var(--cockpit-surface);
   border:1px solid var(--cockpit-border);border-radius:12px;
@@ -78,3 +78,5 @@
 }
 .cockpit-face-center h3 {color:var(--dial-color)}
 .cockpit-dial-track {stroke:color-mix(in srgb,var(--dial-color) 12%,var(--cockpit-track));}
+
+:root:not([data-theme="light"]) .cockpit-stages {background:var(--cockpit-surface);}

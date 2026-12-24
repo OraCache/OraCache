@@ -1,9 +1,9 @@
-/* Flow map: quiet navy plotting surface, contrasting measured-series colors.
+/* Flow map: quiet charcoal plotting surface, contrasting measured-series colors.
    No transitions on data: new values appear only as actual samples arrive. */
 .benchmark-flow-latency {
-  --flow-paper:#101b2c;--flow-plot:#0c1625;--flow-line:#30435e;--flow-grid:#273b54;
-  --flow-text:#edf4fc;--flow-muted:#b1c1d5;--flow-base:#a8bedf;--flow-aqua:#5ed8ef;
-  --flow-mint:#40e9ac;--flow-amber:#ffbd58;--flow-blue:#b8a7ff;--flow-warning:#ffd284;
+  --flow-paper:var(--panel);--flow-plot:var(--canvas);--flow-line:var(--line);--flow-grid:var(--line-soft);
+  --flow-text:var(--text);--flow-muted:var(--muted);--flow-base:#c4bcb5;--flow-aqua:#60c5e1;
+  --flow-mint:var(--green);--flow-amber:var(--accent);--flow-blue:#b8a7ff;--flow-warning:var(--amber);
   min-width:0;min-height:0;padding:16px;display:grid;align-content:space-between;gap:14px;
   background:var(--flow-paper);color:var(--flow-text);border:1px solid var(--flow-line);border-radius:11px;
   font-variant-numeric:tabular-nums;

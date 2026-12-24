@@ -1,7 +1,7 @@
 /* Native load: two independent instrument lanes, one time base. */
-.stress-launch-form,.stress-instrument {--stress-read:#60c5e1;--stress-read-wash:#1c3139;--stress-write:var(--accent);--stress-write-wash:var(--accent-wash);font-variant-numeric:tabular-nums;}
+.stress-launch-form,.stress-instrument {--stress-read:#60c5e1;--stress-read-wash:var(--raised);--stress-write:var(--accent);--stress-write-wash:var(--accent-wash);font-variant-numeric:tabular-nums;}
 :root[data-theme="light"] .stress-launch-form,:root[data-theme="light"] .stress-instrument {--stress-read:#176e88;--stress-read-wash:#dceff5;}
-.stress-results {--stress-read:#60c5e1;--stress-read-wash:#1c3139;--stress-write:var(--accent);--stress-write-wash:var(--accent-wash);font-variant-numeric:tabular-nums;min-width:0;}
+.stress-results {--stress-read:#60c5e1;--stress-read-wash:var(--raised);--stress-write:var(--accent);--stress-write-wash:var(--accent-wash);font-variant-numeric:tabular-nums;min-width:0;}
 :root[data-theme="light"] .stress-results {--stress-read:#176e88;--stress-read-wash:#dceff5;}
 .stress-launch-form,.stress-results {display:grid;gap:12px;padding:14px 16px;min-width:0;}
 .stress-intro {display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;}
