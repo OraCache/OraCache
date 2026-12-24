@@ -14,6 +14,8 @@ test('renders actual topology and measures real replication with independent RTT
   await page.goto('/settings');
   await page.getByRole('button',{name:'Русский',exact:true}).click();
   await page.getByRole('link',{name:'Тест кэша',exact:true}).click();
+  // A previous native run may be retained by the shared validation journal.
+  await page.getByRole('button',{name:'Чтения профилей',exact:true}).click();
   const response=await page.request.get('/api/v1/benchmark/topology');
   expect(response.ok()).toBe(true);
   const topology=await response.json() as BenchmarkTopology;
@@ -65,8 +67,10 @@ test('renders actual topology and measures real replication with independent RTT
   await page.getByLabel('Запросов за этап').fill('120');
   await page.getByLabel('Режим нагрузки').selectOption('fixed');
   await page.getByLabel('Целевой RPS').fill('30');
+  const details=page.locator('.cockpit-details-drawer');
+  await details.locator(':scope > summary').click();
   await startRead.click();
-  const timeline=page.locator('.phase-timeline');
+  const timeline=details.locator('.phase-timeline');
   await expect(timeline).toBeVisible();
   await expect(timeline.locator('.timeline-line').first()).toBeVisible();
   if(capture){
@@ -75,7 +79,7 @@ test('renders actual topology and measures real replication with independent RTT
   }
   const fetchRun=async()=>(await (await page.request.get('/api/v1/benchmark/runs/current')).json()) as Run;
   await expect.poll(async()=>{const r=await fetchRun();return r.state==='done'&&r.settings.scenario==='read';},{timeout:25000}).toBe(true);
-  await expect(page.locator('.rps-gauge-phases li[data-state="measured"]')).toHaveCount(3);
+  for(const phase of ['direct','cold','warm'])await expect(page.locator('.cockpit-stages li[data-stage="'+phase+'"]')).toHaveAttribute('data-state','done');
   const read=await fetchRun();
   expect(read.topology?.regions.length).toBe(3);
   expect(read.topology_status).toBe('matched');
@@ -94,13 +98,13 @@ test('renders actual topology and measures real replication with independent RTT
     expect(series.windows.every(w=>w.success>0?w.p95_ms!==undefined:w.p95_ms===undefined)).toBe(true);
   }
   await expect(timeline.locator('.timeline-line')).toHaveCount(3);
-  await page.getByRole('button',{name:'HTTP RPS',exact:true}).click();
+  await details.getByRole('button',{name:'HTTP RPS',exact:true}).click();
   await expect(timeline.locator('.timeline-line')).toHaveCount(3);
   await timeline.getByRole('slider').fill('1');
   await expect(timeline.getByRole('slider')).toHaveAttribute('aria-valuetext',/1–2/);
-  await page.getByRole('button',{name:'PG QPS',exact:true}).click();
+  await details.getByRole('button',{name:'PG QPS',exact:true}).click();
   await expect(timeline).toContainText('границах этапов');
-  await page.getByRole('button',{name:'Задержка',exact:true}).click();
+  await details.getByRole('button',{name:'Задержка',exact:true}).click();
   if(capture)await page.screenshot({path:join(capture,'regional-reads.png'),fullPage:true});
   await page.getByRole('button',{name:'Записи и репликация',exact:true}).click();
   await page.getByLabel('Последовательных записей').fill('8');
@@ -150,8 +154,13 @@ test('renders actual topology and measures real replication with independent RTT
       }
     }
     expect(run.write_observations?.every(w=>w.ack_ok&&w.ack_ms!==undefined&&w.deliveries.length===2&&w.deliveries.every(d=>d.state==='delivered'&&d.observed_ms!==undefined))).toBe(true);
-    await expect(page.getByRole('status').filter({hasText:'Сравнение завершено'})).toBeVisible();
-    const trace=page.locator('.replication-trace');
+    await expect(page.locator('.cockpit-stages li[data-stage="finish"]')).toHaveAttribute('data-state','done');
+    await expect(page.locator('.cockpit-stages li[data-stage="ack"]')).toHaveAttribute('data-state','done');
+    await expect(page.locator('.cockpit-stages li[data-stage="delivery"]')).toHaveAttribute('data-state','done');
+    await expect(page.locator('.cockpit-face[data-accent="teal"] .cockpit-dial-numbers strong')).toHaveAttribute('data-value','8');
+    await expect(page.locator('.cockpit-face[data-accent="amber"] .cockpit-dial-numbers strong')).toHaveAttribute('data-value','16');
+    if(await details.getAttribute('open')===null)await details.locator(':scope > summary').click();
+    const trace=details.locator('.replication-trace');
     await expect(trace.locator('.trace-cell[data-state="delivered"]')).toHaveCount(24);
     await expect(trace.locator('.coverage-shard')).toHaveCount(2);
     await expect(trace.locator('.coverage-shard').first()).toContainText('4/4');

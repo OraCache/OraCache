@@ -14,6 +14,7 @@ test('prepares the local and DB-only drafts, measures identical traces and chart
   await page.goto('/benchmark?scenario=read');
   const current=async()=>await(await page.request.get('/api/v1/benchmark/runs/current')).json() as Run;
   const before=await current();
+  await page.locator('.cockpit-presets > summary').click();
   const presets=page.getByRole('group',{name:'Подготовить эксперимент'});
   const network=page.locator('.benchmark-network');
   await expect(presets.getByRole('button',{name:/Индексный поиск/})).toBeEnabled();

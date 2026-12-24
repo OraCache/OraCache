@@ -23,7 +23,7 @@ test('prepares exact saved settings, measures repeats, and presents distinct rec
   await expect(launch).toBeEnabled();
   if(old.id!==source!.id){
     await expect(page.locator('.benchmark-retained')).toContainText('#'+source!.id!.slice(0,8));
-    await expect(page.locator('.benchmark-retained')).toContainText('активного прогона нет');
+    await expect(page.locator('.benchmark-retained')).toContainText('настройки относятся к следующему прогону');
     if(capture)await page.screenshot({path:join(capture,`retained-result-${port}.png`)});
   }
   await page.goto(`/benchmark?scenario=${scenario}&archive=${source!.id}`);
@@ -51,7 +51,7 @@ test('prepares exact saved settings, measures repeats, and presents distinct rec
   if(capture)await page.screenshot({path:join(capture,`prepared-draft-${port}.png`)});
   if(process.env.CONSOLE_REPEATABILITY_CHECK_ONLY==='1'){
     expect(old.state).toBe('idle');
-    if(!regional)await expect(page.locator('.instrument-status')).toContainText('Сравнение завершено');
+    if(!regional)await expect(page.locator('.cockpit-observation-label')).toContainText('Сравнение завершено');
     return;
   }
   const repeats=regional?1:2;

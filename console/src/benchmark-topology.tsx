@@ -211,7 +211,7 @@ export function CacheTopologyBlock({topology,delays,change,disabled=false,frozen
   </>;
 }
 
-export function ReplicationMonitor({run,network,starting=false}:{run?:Run;network:React.ReactNode;starting?:boolean}) {
+export function ReplicationMonitor({run,network,starting=false,detailsOnly=false}:{run?:Run;network?:React.ReactNode;starting?:boolean;detailsOnly?:boolean}) {
   const {t,locale}=useI18n();
   const [percentile,setPercentile]=useState<'p50_ms'|'p95_ms'|'p99_ms'>('p50_ms');
   const results=run?.replication_results??[];
@@ -222,9 +222,9 @@ export function ReplicationMonitor({run,network,starting=false}:{run?:Run;networ
   const status=starting?t('Starting…','Запуск…'):run?.state==='running'&&run.cancel_requested?t('Stopping…','Остановка…'):run?.state==='cancelled'?t('Run stopped','Прогон остановлен'):run?.state==='running'&&run.phase==='preparing_replication'?t('Preparing topology','Подготовка топологии'):run?.state==='running'&&run.phase==='connecting_gateways'?t('Connecting gateways','Подключение к Gateway'):run?.state==='running'?t('Measuring','Идёт измерение'):run?.state==='done'?t('Comparison complete','Сравнение завершено'):run?.state==='error'?t('Comparison failed','Ошибка сравнения'):t('Ready','Готово');
   const max=Math.max(1,...results.filter(r=>r.delivered>0).map(r=>r[percentile]));
   const measured=(n:number,v:number)=>n>0?fmt(locale,v,2):'—';
-  return <section className="bench-instrument" aria-label={t('Regional replication telemetry','Телеметрия репликации')}>
-    <header className="instrument-header"><div><h2>{t('Replication telemetry','Телеметрия репликации')}</h2><span role="status" className="instrument-status">{status}</span></div><div className="instrument-progress"><strong>{fmt(locale,progress)}%</strong><progress value={progress} max="100" aria-label={t('Experiment progress','Прогресс эксперимента')}/></div></header>
-    <div className="instrument-live-row">{network}<aside className="replication-ack">
+  return <section className={detailsOnly?"cockpit-advanced-instrument":"bench-instrument"} aria-label={t('Regional replication telemetry','Телеметрия репликации')}>
+    {!detailsOnly&&<header className="instrument-header"><div><h2>{t('Replication telemetry','Телеметрия репликации')}</h2><span role="status" className="instrument-status">{status}</span></div><div className="instrument-progress"><strong>{fmt(locale,progress)}%</strong><progress value={progress} max="100" aria-label={t('Experiment progress','Прогресс эксперимента')}/></div></header>}
+    <div className={detailsOnly?"cockpit-ack-detail":"instrument-live-row"}>{!detailsOnly&&network}<aside className="replication-ack">
       <small>{t('Master write ACK','Подтверждение записи master')}</small><strong>{ack?measured(ack.success,ack.p95_ms):'—'} <span>{t('ms','мс')} p95</span></strong>
       <dl><dt>{t('Confirmed','Подтверждено')}</dt><dd>{ack?`${fmt(locale,ack.success)} / ${fmt(locale,ack.attempted)}`:'—'}</dd><dt>{t('Errors','Ошибки')}</dt><dd>{ack?fmt(locale,ack.errors):'—'}</dd>{!!ack?.cancelled&&<><dt>{t('Cancelled','Прервано')}</dt><dd>{ack.cancelled}</dd></>}<dt>p50</dt><dd>{ack?measured(ack.success,ack.p50_ms):'—'} {t('ms','мс')}</dd><dt>p99</dt><dd>{ack?measured(ack.success,ack.p99_ms):'—'} {t('ms','мс')}</dd></dl>{plan&&<div className="replication-connect-fact"><span>{t('gRPC connection setup','Подключение gRPC')}</span><strong>{plan.connect_ms===undefined?'—':fmt(locale,plan.connect_ms,2)+' '+t('ms','мс')}</strong><small>{t('Before the timed writes','До измеряемых записей')}</small></div>}
     </aside></div>

@@ -22,10 +22,12 @@ test('renders exact measured latency shares, not synthesized percentiles',async(
   const start=page.getByRole('button',{name:'Сравнить режимы'});
   await expect(start).toBeEnabled();
   await start.click();
+  await page.locator('.cockpit-details-drawer > summary').click();
   const panel=page.locator('.latency-distribution');
   await expect(panel).toBeVisible({timeout:30000});
   if(capture){await panel.scrollIntoViewIfNeeded();await page.screenshot({path:join(capture,`distribution-live-${port}.png`)});}
-  await expect(page.getByText('Сравнение завершено',{exact:true})).toBeVisible({timeout:30000});
+  await expect(page.locator('.cockpit-observation-label')).toHaveText('Сравнение завершено',{timeout:30000});
+  await expect(page.locator('.cockpit-stages [data-stage="finish"]')).toHaveAttribute('data-state','done');
   const run=await(await page.request.get('/api/v1/benchmark/runs/current')).json() as Run;
   expect(run.state).toBe('done');
   expect(run.results?.length).toBe(3);

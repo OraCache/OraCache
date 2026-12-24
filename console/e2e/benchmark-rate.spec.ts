@@ -24,6 +24,8 @@ test('switches fixed and unlimited dispatch while retaining the same workload an
   await page.getByLabel('Сетевой сценарий').selectOption('local');
   await mode.selectOption('fixed');
   await target.fill('200');
+  const details=page.locator('.cockpit-details-drawer');
+  await details.locator(':scope > summary').click();
   const results:Run[]=[];
   for(const rate of ['fixed','unlimited'] as const) {
     await mode.selectOption(rate);
@@ -38,7 +40,7 @@ test('switches fixed and unlimited dispatch while retaining the same workload an
     await start.click();
     expect((await response).status()).toBe(202);
     await expect.poll(async()=>{const r=await page.request.get('/api/v1/benchmark/runs/current');return (await r.json()).state;},{timeout:25_000}).toBe('done');
-    await expect(page.getByText('Сравнение завершено',{exact:true})).toBeVisible({timeout:25_000});
+    await expect(page.locator('.cockpit-observation-label')).toHaveText('Сравнение завершено',{timeout:25_000});
     const reply=await page.request.get('/api/v1/benchmark/runs/current');
     expect(reply.ok()).toBe(true);
     const run=await reply.json() as Run;
@@ -59,14 +61,17 @@ test('switches fixed and unlimited dispatch while retaining the same workload an
     expect(run.results?.[0]?.pg_selects).toBe(400);
     expect(run.results?.[2]?.pg_selects).toBe(0);
     expect(run.results?.[2]?.hits).toBe(400);
-    await expect(page.locator('.rps-gauge-phases li[data-state="measured"]')).toHaveCount(3);
+    for(const phase of ['direct','cold','warm'])await expect(page.locator('.cockpit-stages li[data-stage="'+phase+'"]')).toHaveAttribute('data-state','done');
+    const gauge=page.locator('.cockpit-face[data-accent="teal"]');
+    await expect(gauge.locator('.cockpit-dial-numbers strong')).toHaveAttribute('data-value',String(run.results![2]!.rps));
     if(rate==='unlimited'){
-      await expect(page.locator('.rps-gauge')).toContainText('Без лимита RPS');
-      await expect(page.locator('.rps-gauge .rps-target')).toHaveCount(0);
+      await expect(gauge.locator('.cockpit-dial-target-value')).toHaveCount(0);
+      await expect(gauge.locator('.cockpit-dial-target')).toHaveCount(0);
     }else{
-      await expect(page.locator('.rps-gauge')).toContainText('Цель 200');
+      await expect(gauge.locator('.cockpit-dial-target-value')).toHaveText('200');
+      await expect(gauge.locator('.cockpit-dial-target')).toBeVisible();
     }
-    await page.getByRole('button',{name:'HTTP RPS',exact:true}).click();
+    await details.getByRole('button',{name:'HTTP RPS',exact:true}).click();
     if(capture) await page.screenshot({path:join(capture,`rate-${rate}.png`),fullPage:true});
     const record=page.locator('.bench-record summary');
     await record.click();

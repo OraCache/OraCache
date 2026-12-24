@@ -42,9 +42,11 @@ test('stops only the active run, resets RTT, and compares exact terminal history
   expect(cancelled.id).toBe(started.id);
   expect(cancelled.cancel_requested).toBe(true);
   expect(cancelled.network_checks?.at(-1)).toMatchObject({stage:'cleared',status:'matched',verified_proxies:3});
+  await page.locator('.cockpit-details-drawer > summary').click();
   await expect(page.locator('.instrument-comparison [data-direction="lower"],.instrument-comparison [data-direction="higher"]')).toHaveCount(0);
   expect(cancelled.series?.some(s=>s.partial)).toBe(true);
-  await expect(page.getByText('Прогон остановлен',{exact:true})).toBeVisible();
+  await expect(page.locator('.cockpit-observation-label')).toHaveText('Прогон остановлен');
+  await expect(page.locator('.cockpit-stages [data-stage="finish"]')).toHaveAttribute('data-state','stopped');
   await expect(start).toBeEnabled();
   // Verify actual toxics before launching another run, not merely the next
   // run's nominal settings. This test is intentionally scoped to the Mac demo.

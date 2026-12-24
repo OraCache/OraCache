@@ -11,6 +11,7 @@ test('records an identical ordered trace for repeat runs and different locality 
   await page.goto('/settings');
   await page.getByRole('button',{name:'Русский',exact:true}).click();
   await page.goto('/benchmark?scenario=read');
+  await page.locator('.cockpit-details-drawer > summary').click();
   const start=page.getByRole('button',{name:'Сравнить режимы'});
   await expect(start).toBeEnabled();
   await page.getByLabel('Запросов за этап').fill('100');

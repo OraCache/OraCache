@@ -21,10 +21,12 @@ test('renders real PostgreSQL execution and buffer counters with phase-boundary 
   const start=page.getByRole('button',{name:'Сравнить режимы'});
   await expect(start).toBeEnabled();
   await start.click();
+  await page.locator('.cockpit-details-drawer > summary').click();
   const work=page.locator('.pg-work-panel');
   await expect(work).toBeVisible({timeout:20000});
   await expect(work.locator('.pg-work-row.direct[data-measured=true]')).toHaveCount(2);
-  await expect(page.getByText('Сравнение завершено',{exact:true})).toBeVisible({timeout:30000});
+  await expect(page.locator('.cockpit-observation-label')).toHaveText('Сравнение завершено',{timeout:30000});
+  await expect(page.locator('.cockpit-stages [data-stage="finish"]')).toHaveAttribute('data-state','done');
   const run=await(await page.request.get('/api/v1/benchmark/runs/current')).json() as Run;
   expect(run.state).toBe('done');
   expect(run.results?.length).toBe(3);

@@ -18,7 +18,7 @@ test('retains the actual archived experiment and saves new terminal evidence in 
   if(process.env.CONSOLE_EXPECT_ARCHIVE_ID)expect(old?.id).toBe(process.env.CONSOLE_EXPECT_ARCHIVE_ID);
   await page.goto('/settings');
   await page.getByRole('button',{name:'Русский',exact:true}).click();
-  await page.goto(`/benchmark?scenario=${old!.settings.scenario==='replication'?'replication':'read'}&archive=${old!.id}`);
+  await page.goto(`/benchmark?scenario=${old!.settings.scenario??'read'}&archive=${old!.id}`);
   const journal=page.getByRole('dialog',{name:'Журнал прогонов'});
   await expect(journal).toBeVisible();
   await expect(journal).toContainText('сохраняются локально после перезапуска');

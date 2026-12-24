@@ -11,7 +11,7 @@ test('downloads a self-contained printable report retaining the exact real run',
   const capture=process.env.CONSOLE_SCREENSHOTS??testInfo.outputPath('report');
   await mkdir(capture,{recursive:true});
   const history=await(await page.request.get('/api/v1/benchmark/runs/history')).json() as Run[];
-  const recorded=history.find(r=>r.state==='done'&&(regional?r.settings.scenario==='replication':r.settings.scenario!=='replication'));
+  const recorded=history.find(r=>r.state==='done'&&(regional?r.settings.scenario==='replication':(r.settings.scenario??'read')==='read'));
   expect(recorded).toBeTruthy();
   const original=await(await page.request.get(`/api/v1/benchmark/runs/${recorded!.id}`)).text();
   const exact=JSON.parse(original) as Run;

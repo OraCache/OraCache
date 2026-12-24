@@ -94,7 +94,7 @@ function RpsGauge({run,starting}:{run?:Run;starting:boolean}) {
 }
 function signature(value: number, locale: string) { return value === 0 ? '0%' : `${value > 0 ? '+' : '−'}${number(locale, Math.abs(value), 1)}%`; }
 
-export function PhasePlot({run,starting=false,network}:{run?:Run;starting?:boolean;network?:ReactNode}) {
+export function PhasePlot({run,starting=false,network,detailsOnly=false}:{run?:Run;starting?:boolean;network?:ReactNode;detailsOnly?:boolean}) {
   const {t,locale} = useI18n();
   const [metric, setMetric] = useState<Metric>('latency');
   const rows = modes.map(mode=>reading(run, mode));
@@ -124,19 +124,21 @@ export function PhasePlot({run,starting=false,network}:{run?:Run;starting?:boole
   const single = current?.final ?? current?.live;
   const count = current?.final?.requests ?? current?.live?.completed;
   const unit = metricUnit(metric,t);
-  return <section className="bench-instrument" aria-labelledby="bench-telemetry">
-    <header className="instrument-header"><div><h2 id="bench-telemetry">{t('Run telemetry','Телеметрия прогона')}</h2><span className="instrument-status" role="status"><i aria-hidden="true" data-live={run?.state==='running'}/>{status}</span></div>
-      <div className="instrument-progress"><strong>{phaseProgress == null ? '—' : `${number(locale,phaseProgress)}%`}</strong><progress aria-label={t('Overall benchmark progress','Общий прогресс тестирования')} value={phaseProgress??0} max="100"/></div></header>
-    <div className={network?"instrument-live-row read-live-row":"instrument-live-row read-live-row gauge-only"}>{network}<div className="instrument-live-side"><RpsGauge run={run} starting={starting}/>
-    <aside className="instrument-comparison">
+  const comparisonPanel=<aside className="instrument-comparison">
       <div className="instrument-deltas">
       <h3>{comparing ? `${phaseLabel(comparing.mode,t)} ${t('vs direct','/ напрямую')}` : t('Compared with direct reads','Сравнение с прямым чтением')}</h3>
       <div className="instrument-delta"><span>HTTP p95</span><strong data-direction={deltaP95==null?'':deltaP95<0?'lower':deltaP95>0?'higher':''}>{deltaP95==null?'—':signature(deltaP95,locale)}</strong></div>
       <div className="instrument-delta"><span>{'SQL / 100'}</span><strong data-direction={deltaSQL==null?'':deltaSQL<0?'lower':deltaSQL>0?'higher':''}>{deltaSQL==null?'—':signature(deltaSQL,locale)}</strong></div>
       {hasPG&&<div className="instrument-delta pg-live-delta"><span>{t('PG exec ms / 100','PG SQL мс / 100')}</span><strong data-direction={deltaPG==null?'':deltaPG<0?'lower':deltaPG>0?'higher':''}>{deltaPG==null?'—':signature(deltaPG,locale)}</strong></div>}
       <small>{(run?.state==='error'||run?.state==='cancelled'||(comparing&&!comparable))?t('Comparison unverified; absolute readings only.','Сравнение не подтверждено; только абсолютные значения.') : !comparing?t('Available from the second phase.','Появится со второго этапа.') : run?.state==='running'?t('Preliminary until final validation.','Предварительно до итоговой проверки.') : t('Measured phases. Lower is better.','Завершённые этапы. Меньше — лучше.')}</small></div>
-    </aside>
-    </div></div>
+    </aside>;
+  return <section className={detailsOnly?"cockpit-advanced-instrument":"bench-instrument"} aria-label={detailsOnly?t("Detailed phase telemetry","Детальные метрики этапов"):undefined} aria-labelledby={detailsOnly?undefined:"bench-telemetry"}>
+    {!detailsOnly&&<><header className="instrument-header"><div><h2 id="bench-telemetry">{t('Run telemetry','Телеметрия прогона')}</h2><span className="instrument-status" role="status"><i aria-hidden="true" data-live={run?.state==='running'}/>{status}</span></div>
+      <div className="instrument-progress"><strong>{phaseProgress == null ? '—' : `${number(locale,phaseProgress)}%`}</strong><progress aria-label={t('Overall benchmark progress','Общий прогресс тестирования')} value={phaseProgress??0} max="100"/></div></header>
+    <div className={network?"instrument-live-row read-live-row":"instrument-live-row read-live-row gauge-only"}>{network}<div className="instrument-live-side"><RpsGauge run={run} starting={starting}/>
+    {comparisonPanel}
+    </div></div></>}
+    {detailsOnly&&comparisonPanel}
     <div className="instrument-grid"><div className="instrument-plot">
       <div className="instrument-options" role="group" aria-label={t('Chart metric','Показатель графика')}>{metrics.map(m=><button type="button" aria-pressed={metric===m} key={m} onClick={()=>setMetric(m)}>{metricLabel(m,t)}</button>)}</div>
       <div className="instrument-chart" aria-label={metricLabel(metric,t)}>

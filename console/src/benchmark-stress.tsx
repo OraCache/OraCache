@@ -50,11 +50,11 @@ export function StressControls({settings,onChange,topology,locked,valid,active,s
     </div>
     <div className="stress-run-settings">{field('duration_sec',t('Offer duration, s','Длительность подачи, с'),1,30)}{field('payload_bytes',t('Value bytes','Байт в значении'),64,4096)}<div className="stress-planned"><small>{t('Planned RPC attempts','Запланировано RPC')}</small><strong>{Number.isFinite(total)&&total>=0?integer(locale,total):'—'}</strong><span>{t('Limit','Лимит')} {integer(locale,maxStressRequests)}</span></div>{active?<button type="button" className="bench-stop" onClick={stop} disabled={stopping}><Square size={15} aria-hidden="true"/>{stopping?t('Stopping…','Остановка…'):t('Stop run','Остановить прогон')}</button>:<button type="submit" className="primary" disabled={!valid||locked}><Play size={16} aria-hidden="true"/>{t('Start stress test','Запустить стресс-тест')}</button>}</div>
     {!valid&&!locked&&<small className="stress-form-warning" role="status">{t('Set nonzero GET or PUT, valid read regions, duration and concurrency within the limits.','Укажите GET или PUT больше нуля, доступные регионы чтения, длительность и параллельность в пределах лимитов.')}</small>}
-    <p className="stress-launch-note">{t('0 disables a stream. Rates are total per stream, not per Gateway. Saturated slots or generator scheduling delays drop offers; actual RPS may be lower. 128 synthetic keys per stream.','0 отключает поток. RPS суммарный на поток, не на Gateway. Пропуски: занятые слоты или задержка генератора. Фактический RPS может быть ниже. По 128 синтетических ключей на поток.')}</p>
+    <details className="cockpit-stress-method"><summary>{t('Limits and scheduling','Лимиты и подача')}</summary><p className="stress-launch-note">{t('0 disables a stream. Rates are total per stream, not per Gateway. Saturated slots or generator scheduling delays drop offers; actual RPS may be lower. 128 synthetic keys per stream.','0 отключает поток. RPS суммарный на поток, не на Gateway. Пропуски: занятые слоты или задержка генератора. Фактический RPS может быть ниже. По 128 синтетических ключей на поток.')}</p></details>
   </form>;
 }
 
-function StressPath({run,settings,topology,active}:{run?:Run;settings:StressSettings;topology?:BenchmarkTopology;active:boolean}) {
+export function StressPath({run,settings,topology,active}:{run?:Run;settings:StressSettings;topology?:BenchmarkTopology;active:boolean}) {
   const {t,locale}=useI18n();
   const [motion,setMotion]=useState(true);
   const data=run?.stress;
@@ -113,7 +113,7 @@ function StressTimeline({windows,settings}:{windows:readonly StressWindow[];sett
 }
 
 /** Used both in live telemetry and immutable archived details. */
-export function StressResults({run,compact=false}:{run:Run;compact?:boolean}) {
+export function StressResults({run,compact=false,detailsOnly=false}:{run:Run;compact?:boolean;detailsOnly?:boolean}) {
   const {t,locale}=useI18n();const data=run.stress;const settings=run.settings.stress;
   if(!settings)return null;
   const metrics:{label:string;value:(s:StressStats)=>string}[]=[
@@ -138,7 +138,7 @@ export function StressResults({run,compact=false}:{run:Run;compact?:boolean}) {
   ];
   return <section className={`stress-results${compact?' compact':''}`} aria-label={t('Native stress results','Результаты нативной нагрузки')}>
     {run.id&&<small className="stress-record-id">{t('Recorded run','Измеренный прогон')} #{run.id.slice(0,8)}</small>}
-    <div className="stress-gauges"><GaugeLane op="read" target={settings.read_rps} stats={data&&data.elapsed_ms>0?data.read:undefined} dropCauses={data?.protocol!=='native-grpc-open-loop-v1'}/><GaugeLane op="write" target={settings.write_rps} stats={data&&data.elapsed_ms>0?data.write:undefined} dropCauses={data?.protocol!=='native-grpc-open-loop-v1'}/></div>
+    {!detailsOnly&&<div className="stress-gauges"><GaugeLane op="read" target={settings.read_rps} stats={data&&data.elapsed_ms>0?data.read:undefined} dropCauses={data?.protocol!=='native-grpc-open-loop-v1'}/><GaugeLane op="write" target={settings.write_rps} stats={data&&data.elapsed_ms>0?data.write:undefined} dropCauses={data?.protocol!=='native-grpc-open-loop-v1'}/></div>}
     {data&&<div className="stress-observation"><span><b>{t('Offered for','Подача')}</b> {dec(locale,data.offered_ms/1000,2)} s</span><span><b>{t('Total measured','Всего замер')}</b> {dec(locale,data.elapsed_ms/1000,2)} s</span><span><b>{t('Preparation','Подготовка')}</b> {dec(locale,data.prepare_ms/1000,2)} s</span><span><b>{t('Protocol','Протокол')}</b> {data.protocol}</span>{run.topology&&<TopologyObservationBadge run={run}/>}<NetworkObservationBadge run={run}/></div>}
     <StressTimeline windows={data?.windows??[]} settings={settings}/>
     <details className="stress-exact"><summary>{t('Exact RPC results','Точные результаты RPC')}</summary>

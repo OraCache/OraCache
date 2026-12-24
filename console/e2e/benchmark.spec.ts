@@ -56,6 +56,9 @@ test('reads actual profiles and compares two reproducible workloads', async ({ p
   expect(JSON.parse((await profile.locator('pre').textContent())!)).toEqual(directPayload);
   if (capture) await page.screenshot({ path: join(capture, 'profile-hit.png'), fullPage: true });
 
+  const details=page.locator('.cockpit-details-drawer');
+  await details.locator(':scope > summary').click();
+  await expect(details).toHaveAttribute('open','');
   await page.getByLabel('Requests / phase').fill('400');
   await page.getByLabel('Concurrent requests').fill('8');
   await page.getByLabel('Target RPS').fill('200');
@@ -66,10 +69,12 @@ test('reads actual profiles and compares two reproducible workloads', async ({ p
     expect((await started).status()).toBe(202);
     await expect(page.getByRole('button', { name: 'Running…' })).toBeDisabled();
     await expect(read).toBeDisabled();
-    await expect(page.locator('.phase-band[data-state="live"]')).toBeVisible({ timeout: 12_000 });
+    await expect(page.locator('.cockpit-stages li[data-stage="direct"][data-state="active"]')).toBeVisible({timeout:12_000});
+    await expect(page.locator('.cockpit-face[data-accent="teal"][data-measured="true"] .cockpit-dial-fill')).toBeVisible({timeout:12_000});
+    await expect(details.locator('.phase-band[data-state="live"]')).toBeVisible({ timeout: 12_000 });
     await expect(page.locator('.phase-band[data-state="live"] .band-fill')).toBeVisible();
     if (capture) await page.screenshot({path:join(capture, `benchmark-${view}-live.png`), fullPage: true});
-    await expect(page.getByText('Comparison complete', { exact: true })).toBeVisible({ timeout: 35_000 });
+    await expect(page.locator('.cockpit-observation-label')).toHaveText('Comparison complete',{timeout:35_000});
     const res = await page.request.get('/api/v1/benchmark/runs/current');
     expect(res.ok()).toBe(true);
     const run = await res.json() as CompletedRun;
@@ -91,7 +96,10 @@ test('reads actual profiles and compares two reproducible workloads', async ({ p
       expect(result.p99_ms).toBeGreaterThanOrEqual(result.p95_ms);
       expect(result.rps).toBeGreaterThan(0);
     }
-    await expect(page.locator('.instrument-comparison')).toContainText('−100.0%');
+    await expect(page.locator('.cockpit-stages li[data-stage="warm"]')).toHaveAttribute('data-state','done');
+    await expect(page.locator('.cockpit-face[data-accent="teal"] .cockpit-dial-numbers strong')).toHaveAttribute('data-value',String(warm!.rps));
+    await expect(page.locator('.cockpit-face[data-accent="amber"] .cockpit-dial-numbers strong')).toHaveAttribute('data-value','0');
+    await expect(details.locator('.instrument-comparison')).toContainText('−100.0%');
     const methodology = page.locator('details').filter({has:page.getByText('Run methodology',{exact:true})});
     if (!await methodology.getAttribute('open').then(value=>value!==null)) await methodology.locator('summary').click();
     await expect(methodology.getByText(view === 'overview' ? /Profile overview · 400 requests/ : /Basic profile · 400 requests/)).toBeVisible();

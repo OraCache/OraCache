@@ -66,10 +66,13 @@ test('all console routes preserve reflow, language, and accessible navigation', 
   await expect(page.locator('.problem')).toHaveCount(0);
   await page.goto('/benchmark?scenario=replication');
   await expect(page.getByRole('button',{name:'Write & replicate'})).toHaveAttribute('aria-pressed','true');
-  await expect(page.getByRole('heading',{name:'Replication telemetry'})).toBeVisible();
+  await expect(page.getByRole('heading',{name:'Run telemetry'})).toBeVisible();
+  await expect(page.locator('.benchmark-cockpit[data-mode="replication"],.benchmark-cockpit-page[data-mode="replication"] .benchmark-cockpit')).toBeVisible();
+  await expect(page.locator('.replication-direct-path')).toBeVisible();
   await page.getByRole('button',{name:'Profile reads'}).click();
   await expect(page.getByRole('heading',{name:'Run telemetry'})).toBeVisible();
-  await expect(page.getByRole('heading',{name:'Replication telemetry'})).toHaveCount(0);
+  await expect(page.locator('.replication-direct-path')).toHaveCount(0);
+  await expect(page.locator('.benchmark-cockpit-page[data-mode="read"] .benchmark-cockpit')).toBeVisible();
   await expect(page).toHaveURL(/scenario=read/);
   expect(errors).toEqual([]);
 });

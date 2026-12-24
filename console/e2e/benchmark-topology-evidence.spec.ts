@@ -81,6 +81,7 @@ test('proves complete boundary topology and exports the exact observed membershi
     expect(run.write_ack?.success).toBe(4);
     expect(run.replication_results?.every(r=>r.delivered===4)).toBe(true);
   }else expect(run.results?.every(r=>r.success===100&&r.errors===0)).toBe(true);
+  await page.locator('.cockpit-details-drawer > summary').click();
   await expect(page.locator(regional?'.replication-topology-snapshot':'.instrument-config').getByText('Снимки до/после совпали',{exact:true})).toBeVisible();
   await page.getByText('Методика прогона',{exact:true}).click();
   const observation=page.locator('.bench-method .topology-observation');

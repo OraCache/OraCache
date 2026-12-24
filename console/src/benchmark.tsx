@@ -23,7 +23,11 @@ import type { PGWork } from './benchmark-pgwork';
 import { CacheTopologyBlock, ReplicationMonitor, type BenchmarkTopology, type ReplicationResult, type WriteAck } from './benchmark-topology';
 import { ReplicationPath, type WriteObservation, type ReplicationPlan } from './benchmark-replication-trace';
 import './benchmark.css';
-import { StressControls, StressMonitor } from './benchmark-stress';
+import { StressControls, StressPath, StressResults } from './benchmark-stress';
+import { CockpitInstrument } from './benchmark-cockpit';
+import { FlowLatencyPanel } from './benchmark-flow-summary';
+import { BookOpen, Layers3, Zap, Settings2, ChevronDown } from 'lucide-react';
+import './benchmark-cockpit-layout.css';
 import { defaultStressSettings, validStressSettings, type StressSettings, type StressResult } from './benchmark-stress-types';
 
 type Mode = 'direct' | 'cold' | 'warm';
@@ -175,6 +179,7 @@ export function AppliedNetwork({run}:{run:Run}) {
 export function BenchmarkPage({ config }: { config?: Config }) {
   const { t, lang } = useI18n();
   const [settings, setSettings] = useState<Settings>(defaultSettings);
+  const detailDrawer=useRef<HTMLDetailsElement>(null);
   const [params, setParams] = useSearchParams();
   const choice = params.get('scenario');
   const requestedScenario: Scenario | undefined = choice === 'replication' || choice==='read' || choice==='stress' ? choice : undefined;
@@ -365,19 +370,21 @@ export function BenchmarkPage({ config }: { config?: Config }) {
   const sourceTopology=recordedTopologyKey(prepared?.source.topology);
   const draftTopology=recordedTopologyKey(topology);
   const sameDraftTopology=sourceTopology!==undefined&&draftTopology!==undefined&&sourceTopology===draftTopology;
-  const draft: Run = {state:'idle',phase:'idle',completed:0,total:0,results:[],settings:{...settings,scenario}};
-  const diagram=scenario==='stress'?undefined:<NetworkDiagram network={settings.network??localNetwork} run={observedRun} topology={currentTopology} scenario={scenario} change={network=>setSettings(s=>({...s,network}))} disabled={settingsLocked}/>;
-  return <div className="stack benchmark-page">
-    <Heading title={t("Cache Benchmark", "Тестирование кэша")} caption={scenario==='stress'?t('Independent concurrent GET and PUT through real Gateway RPC','Одновременные независимые GET и PUT через Gateway по gRPC'):scenario==='replication'?t('Independent regional delivery measurements via gRPC','Независимые замеры межрегиональной доставки gRPC'):t('PostgreSQL and OraCache on the same HTTP workload','PostgreSQL и OraCache под одинаковой HTTP-нагрузкой')} icon={<BarChart3 size={24} />} action={enabled&&<><ReportButton run={observedRun}/><RunJournal current={run} prepare={reuseSettings} canPrepare={!settingsLocked&&!reading&&!freshnessBusy&&!!topology}/></>}/>
+  const draft: Run = {state:'idle',phase:'idle',completed:0,total:0,results:[],topology:currentTopology,settings:{...settings,scenario,...(scenario==='stress'?{stress:stressSettings}:scenario==='replication'?{requests:writes}: {})}};
+  const diagram=scenario==='stress'?<StressPath run={observedRun} settings={stressSettings} topology={currentTopology} active={active}/>:<NetworkDiagram network={settings.network??localNetwork} run={observedRun} topology={currentTopology} scenario={scenario} change={network=>setSettings(s=>({...s,network}))} disabled={settingsLocked}/>;
+  return <div className="stack benchmark-page benchmark-cockpit-page" data-mode={scenario}>
+    <Heading title={t("Cache Benchmark", "Тестирование кэша")} caption={scenario==='stress'?t('Independent concurrent GET and PUT through real Gateway RPC','Одновременные независимые GET и PUT через Gateway по gRPC'):scenario==='replication'?t('Independent regional delivery measurements via gRPC','Независимые замеры межрегиональной доставки gRPC'):t('PostgreSQL and OraCache on the same HTTP workload','PostgreSQL и OraCache под одинаковой HTTP-нагрузкой')} icon={<BarChart3 size={24} />} action={enabled&&<><button type="button" className="button cockpit-details-button" onClick={()=>{if(detailDrawer.current){detailDrawer.current.open=true;detailDrawer.current.scrollIntoView({block:'start'});detailDrawer.current.querySelector('summary')?.focus();}}}><BarChart3 size={16} aria-hidden="true"/>{t('Details','Детали')}</button><ReportButton run={observedRun}/><RunJournal current={run} prepare={reuseSettings} canPrepare={!settingsLocked&&!reading&&!freshnessBusy&&!!topology}/></>}/>
     {!enabled ? <Panel title={t("Profile demo environment", "Демонстрационный стенд профилей")}><Empty>{config ? t('Benchmark services are not configured. Launch the profile demo stack to enable this page.', 'Сервисы тестирования не настроены. Запустите демонстрационный стенд профилей.') : t('Waiting for console configuration…', 'Ожидание конфигурации консоли…')}</Empty></Panel> : <>
-      <div className="bench-launch">
+      <div className="cockpit-top-grid">
+      <section className="bench-launch cockpit-settings" aria-label={t('Experiment settings','Настройки эксперимента')}>
+        <div className="cockpit-settings-heading"><Settings2 size={18} aria-hidden="true"/><h2>{t('Settings','Настройки')}</h2></div>
         <div className="bench-experiment" role="group" aria-label={t('Experiment','Эксперимент')}>
-          <button type="button" aria-pressed={scenario==='read'} disabled={active} onClick={()=>setScenario('read')}>{t('Profile reads','Чтения профилей')}</button>
-          <button type="button" aria-pressed={scenario==='replication'} disabled={active||!canReplicate} onClick={()=>setScenario('replication')} title={!canReplicate?t('Requires at least two ready regions','Нужны минимум два готовых региона'):undefined}>{t('Write & replicate','Записи и репликация')}</button>
-          <button type="button" aria-pressed={scenario==='stress'} disabled={active} onClick={()=>setScenario('stress')}>{t('Native stress test','Стресс-тест GET / PUT')}</button>
+          <button type="button" aria-pressed={scenario==='read'} disabled={active} onClick={()=>setScenario('read')}><BookOpen size={17} aria-hidden="true"/><span>{t('Profile reads','Чтения профилей')}</span><i aria-hidden="true"/></button>
+          <button type="button" aria-pressed={scenario==='replication'} disabled={active||!canReplicate} onClick={()=>setScenario('replication')} title={!canReplicate?t('Requires at least two ready regions','Нужны минимум два готовых региона'):undefined}><Layers3 size={17} aria-hidden="true"/><span>{t('Write & replicate','Записи и репликация')}</span><i aria-hidden="true"/></button>
+          <button type="button" aria-pressed={scenario==='stress'} disabled={active} onClick={()=>setScenario('stress')}><Zap size={17} aria-hidden="true"/><span>{t('Native stress test','Стресс-тест GET / PUT')}</span><i aria-hidden="true"/></button>
           {!canReplicate&&<small>{t('Delivery probe requires 2+ ready regions','Проверка доставки: нужны 2+ готовых региона')}</small>}
         </div>
-        {scenario==='read'&&<QuickExperiments settings={settings} disabled={settingsLocked||reading||freshnessBusy||!topology} prepare={prepareExperiment}/>}
+        {scenario==='read'&&<details className="cockpit-presets"><summary>{t('Quick experiments','Быстрые эксперименты')}<ChevronDown size={14} aria-hidden="true"/></summary><QuickExperiments settings={settings} disabled={settingsLocked||reading||freshnessBusy||!topology} prepare={prepareExperiment}/></details>}
         {scenario==='stress'?<StressControls settings={stressSettings} onChange={next=>{initializedStressRegions.current=true;setStressSettings(next);}} topology={currentTopology} locked={settingsLocked||reading||freshnessBusy} valid={valid} active={run?.state==='running'} stopping={!!stopping} start={()=>{void start();}} stop={()=>{void stop();}}/>:<>
         <form className={scenario==='read'?'benchmark-form':'benchmark-form replication-form'} onSubmit={e => { e.preventDefault(); void start(); }}>
           {scenario==='read'?<>
@@ -392,24 +399,36 @@ export function BenchmarkPage({ config }: { config?: Config }) {
           {run?.state==='running'?<button type="button" className="bench-stop" disabled={!run.id||stopping} onClick={()=>{void stop();}}><Square size={15} aria-hidden="true"/>{stopping?t('Stopping…','Остановка…'):t('Stop run','Остановить прогон')}</button>:
           <button type="submit" className="primary" disabled={!valid || !available || active || reading || freshnessBusy || !run || !!error}><Play size={16} aria-hidden="true"/>{active ? t('Running…', 'Выполняется…') : scenario==='replication'?t('Measure replication','Проверить репликацию'):t('Compare modes', 'Сравнить режимы')}</button>}
         </form>
-        <small id="bench-concurrency-help" className="bench-concurrency-help">{scenario==='replication'?t('One write at a time; each slave is probed locally for the confirmed value. No profile/DB traffic.','Записи последовательно; каждый slave проверяется локальным чтением подтверждённого значения. Без запросов в профили и БД.'):unlimited?t('Each free slot starts another request immediately, up to 32 simultaneous requests.','Каждый свободный слот сразу отправляет следующий запрос. Не более 32 запросов одновременно.'):t('Target 20–10,000 RPS is a dispatch cap. At most 32 requests in flight; actual RPS depends on latency and concurrency.','Цель 20–10 000 RPS — предел отправки. Не более 32 запросов одновременно; фактический RPS зависит от задержки и параллельности.')}</small>
+        <details className="cockpit-limit-help"><summary>{t('Load limits','Лимиты нагрузки')}</summary><div>        <small id="bench-concurrency-help" className="bench-concurrency-help">{scenario==='replication'?t('One write at a time; each slave is probed locally for the confirmed value. No profile/DB traffic.','Записи последовательно; каждый slave проверяется локальным чтением подтверждённого значения. Без запросов в профили и БД.'):unlimited?t('Each free slot starts another request immediately, up to 32 simultaneous requests.','Каждый свободный слот сразу отправляет следующий запрос. Не более 32 запросов одновременно.'):t('Target 20–10,000 RPS is a dispatch cap. At most 32 requests in flight; actual RPS depends on latency and concurrency.','Цель 20–10 000 RPS — предел отправки. Не более 32 запросов одновременно; фактический RPS зависит от задержки и параллельности.')}</small></div></details>
         </>}
         {prepared&&experimentScenario(prepared.source)===scenario&&<div className="benchmark-draft-banner" role="status"><RotateCcw size={16} aria-hidden="true"/><div><strong>{t('Draft from run','Черновик из прогона')} #{prepared.source.id?.slice(0,8)}</strong><small>{t('Review and start manually.','Проверьте настройки и запустите вручную.')} {sameDraftTopology?t('Recorded topology matches the current snapshot.','Текущая топология совпадает с зафиксированной.'):t('Current topology is different or unverified; deployment is unchanged.','Текущая топология отличается или не подтверждена; развёртывание не менялось.')}
           {prepared.removed.length>0&&` · ${t('Unavailable replication targets omitted','Недоступные направления репликации исключены')}: ${prepared.removed.join(', ')}`}
           {prepared.added.length>0&&` · ${t('New targets at zero RTT','Новые направления с нулевой RTT')}: ${prepared.added.join(', ')}`}</small></div><button type="button" className="button" onClick={()=>setPrepared(undefined)}>{t('Dismiss','Скрыть')}</button></div>}
         {scenario==='read'&&<small id="bench-pattern-rule" className="bench-pattern-rule">{patternRule(settings.access_pattern,t)}</small>}
-        {scenario==='read'&&observedRun?.workload_plan&&<WorkloadPlanSummary key={observedRun.id} plan={observedRun.workload_plan} active={observedRun.state==='running'}/>}
+
         {stopping&&<p className="bench-stopping" role="status">{t('Waiting for in-flight requests to finish and network delays to be cleared.','Ожидаем завершения активных запросов и сброса сетевых задержек.')}</p>}
         {topologyError&&<Problem>{problemText(topologyError,lang)}</Problem>}
         {error && <Problem>{problemText(error, lang)}</Problem>}
         {startError && <Problem>{problemText(startError, lang)}</Problem>}
         {observedRun?.error && <Problem>{problemText(observedRun.error, lang)}</Problem>}
+      </section>
+      <div className="bench-instrument cockpit-instrument-shell">
+        <CockpitInstrument scenario={scenario} run={observedRun} draft={draft} starting={starting}/>
+        {retained&&<div className="benchmark-retained cockpit-retained"><History size={17} aria-hidden="true"/><div><strong>{t('Recorded result','Сохранённый результат')} #{observedRun.id?.slice(0,8)}</strong><small>{t('Results from history; controls are the next-run draft.','Результаты из журнала; настройки относятся к следующему прогону.')}</small></div><Link className="button" to={`/benchmark?scenario=${scenario}&archive=${observedRun.id}`}>{t('Open record','Открыть запись')}</Link></div>}
       </div>
-      {retained&&<div className="benchmark-retained"><History size={17} aria-hidden="true"/><div><strong>{t('Recorded result','Сохранённый результат')} #{observedRun.id?.slice(0,8)}</strong><small>{t('Historical evidence, no active run. Controls and network diagram describe the current draft; results keep the original recorded configuration.','Архивный замер, активного прогона нет. Настройки и схема сети показывают текущий черновик; результаты сохраняют исходную конфигурацию.')}</small></div><Link className="button" to={`/benchmark?scenario=${scenario}&archive=${observedRun.id}`}>{t('Open record','Открыть запись')}</Link></div>}
-      {scenario==='stress'?<StressMonitor run={observedRun} settings={stressSettings} topology={currentTopology} starting={starting}/>:scenario==='replication'?<ReplicationMonitor run={observedRun} starting={starting} network={diagram}/>:<>
-        <BenchmarkMonitor run={observedRun??draft} starting={starting} network={diagram}/>
-        <BenchmarkResults results={observedRun?.results??[]} run={observedRun}/>
-      </>}
+      <div className="cockpit-flow-deck">
+        <div className="cockpit-flow-map">{diagram}</div>
+        <FlowLatencyPanel scenario={scenario} run={observedRun} starting={starting}/>
+      </div>
+      </div>
+      <details className="bench-disclosure cockpit-details-drawer" ref={detailDrawer}>
+        <summary><span><BarChart3 size={17} aria-hidden="true"/>{t('Detailed measurements','Детальные измерения')}</span><small>{t('All measurements, intervals and exact values','Все метрики, интервалы и точные значения')}</small></summary>
+        {scenario==='read'&&observedRun?.workload_plan&&<WorkloadPlanSummary key={observedRun.id} plan={observedRun.workload_plan} active={observedRun.state==='running'}/>}
+        {scenario==='stress'?<StressResults run={observedRun??draft} detailsOnly/>:scenario==='replication'?<ReplicationMonitor run={observedRun} starting={starting} detailsOnly/>:<>
+          <BenchmarkMonitor run={observedRun??draft} starting={starting} detailsOnly/>
+          <BenchmarkResults results={observedRun?.results??[]} run={observedRun}/>
+        </>}
+      </details>
       <details className="bench-disclosure"><summary><span>{t('Run methodology','Методика прогона')}</span></summary>
       <div className="bench-method">
         {scenario!=='stress'&&<p>{t('Added RTT is split across both directions by a network proxy. The values are configured, not measured ping.','Добавленная задержка RTT разделяется сетевым прокси между направлениями. Это заданные значения, а не измеренный ping.')}</p>}
