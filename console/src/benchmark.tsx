@@ -1,3 +1,4 @@
+import type { LatencyDistribution } from './benchmark-latency';
 import { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import { ArrowRight, BarChart3, Database, Play, Search, Server, Network, Monitor, Square, Gauge, LayoutDashboard, Pause, Users, MapPin, Activity } from 'lucide-react';
@@ -52,7 +53,7 @@ const sourceName = (source: string, t: Translate) => ({ direct:t('direct','на�
 export interface Result {
   mode: Mode; requests: number; success: number; errors: number;
   duration_ms: number; rps: number; p50_ms: number; p95_ms: number; p99_ms: number;
-  db_selects: number; pg_selects: number; hits: number; misses: number; hit_rate: number; pg_work?:PGWork; pg_work_issue?:string;
+  db_selects: number; pg_selects: number; hits: number; misses: number; hit_rate: number; pg_work?:PGWork; pg_work_issue?:string; latency_distribution?:LatencyDistribution;
 }
 export interface LiveMeasurement { mode: Mode; completed: number; success: number; errors: number; elapsed_ms: number; rps: number; p95_ms: number; hits?: number; misses?: number; db_selects?: number }
 export interface PhaseWindow { readonly start_ms:number; readonly end_ms:number; readonly completed:number; readonly success:number; readonly errors:number; readonly rps:number; readonly p50_ms?:number; readonly p95_ms?:number; readonly p99_ms?:number; readonly hits:number; readonly misses:number; readonly response_selects:number }

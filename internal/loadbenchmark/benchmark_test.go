@@ -170,6 +170,10 @@ func TestBenchmarkCorrectness(t *testing.T) {
 		t.Fatalf("wrong comparison %+v", r)
 	}
 	for _, v := range r {
+		d := v.LatencyDistribution
+		if d == nil || d.SampleCount != v.Success || d.Buckets[len(d.Buckets)-1].Cumulative+d.Overflow != v.Success || *d.MinMS > v.P50MS || *d.MaxMS < v.P99MS {
+			t.Fatalf("invalid distribution for completed phase: %+v", v)
+		}
 		if v.Success != 100 || v.Errors != 0 || v.P50MS <= 0 || v.P95MS < v.P50MS || v.P99MS < v.P95MS || v.RPS <= 0 {
 			t.Errorf("invalid metrics %+v", v)
 		}
@@ -184,6 +188,10 @@ func TestBenchmarkRejectsDifferentPayload(t *testing.T) {
 	run := sampleRun(t, &fakeProfiles{cache: map[string]bool{}, wrongData: true})
 	if run.State != "error" || len(run.Results) != 2 || run.Results[1].Errors != 100 {
 		t.Fatalf("mismatch not detected: %+v", run)
+	}
+	d := run.Results[1].LatencyDistribution
+	if d == nil || d.SampleCount != 0 || d.MinMS != nil || d.MaxMS != nil {
+		t.Fatalf("invalid responses must not enter latency distribution: %+v", d)
 	}
 }
 

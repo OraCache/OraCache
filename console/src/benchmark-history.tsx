@@ -1,3 +1,4 @@
+import { LatencyDistributionPanel } from './benchmark-distribution';
 import { useEffect, useId, useRef, useState } from 'react';
 import { CalendarClock, History, Layers3, X } from 'lucide-react';
 import { useSearchParams } from 'react-router';
@@ -121,6 +122,7 @@ function ArchivedDetail({run}:{run:Run}) {
       <option value="latency">HTTP p95</option><option value="rps">RPS</option><option value="sql">SQL / 100</option><option value="hits">{t('Hit rate','Попадания')}</option><option value="errors">{t('Errors','Ошибки')}</option>
     </select></label><PhaseTimeline series={run.series} metric={metric}/></section>}
     <PGWorkPanel results={run.results??[]}/>
+    <LatencyDistributionPanel results={run.results??[]}/>
     <BenchmarkResults results={run.results??[]} run={run}/>
   </>;
   const ack=run.write_ack;

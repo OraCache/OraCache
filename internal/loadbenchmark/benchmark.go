@@ -191,22 +191,23 @@ func unique(ids []int) []int {
 
 // Result is an observed phase. Percentiles use successful full HTTP responses.
 type Result struct {
-	Mode        string  `json:"mode"`
-	Requests    int     `json:"requests"`
-	Success     int     `json:"success"`
-	Errors      int     `json:"errors"`
-	DurationMS  float64 `json:"duration_ms"`
-	RPS         float64 `json:"rps"`
-	P50MS       float64 `json:"p50_ms"`
-	P95MS       float64 `json:"p95_ms"`
-	P99MS       float64 `json:"p99_ms"`
-	DBSelects   int64   `json:"db_selects"`
-	PGSelects   int64   `json:"pg_selects"`
-	Hits        int     `json:"hits"`
-	Misses      int     `json:"misses"`
-	HitRate     float64 `json:"hit_rate"`
-	PGWork      *PGWork `json:"pg_work,omitempty"`
-	PGWorkIssue string  `json:"pg_work_issue,omitempty"`
+	Mode                string               `json:"mode"`
+	Requests            int                  `json:"requests"`
+	Success             int                  `json:"success"`
+	Errors              int                  `json:"errors"`
+	DurationMS          float64              `json:"duration_ms"`
+	RPS                 float64              `json:"rps"`
+	P50MS               float64              `json:"p50_ms"`
+	P95MS               float64              `json:"p95_ms"`
+	P99MS               float64              `json:"p99_ms"`
+	DBSelects           int64                `json:"db_selects"`
+	PGSelects           int64                `json:"pg_selects"`
+	Hits                int                  `json:"hits"`
+	Misses              int                  `json:"misses"`
+	HitRate             float64              `json:"hit_rate"`
+	PGWork              *PGWork              `json:"pg_work,omitempty"`
+	PGWorkIssue         string               `json:"pg_work_issue,omitempty"`
+	LatencyDistribution *LatencyDistribution `json:"latency_distribution,omitempty"`
 }
 
 // Live is the cumulative measured progress of the active HTTP phase.
@@ -689,6 +690,7 @@ func (s *Service) execute(ctx context.Context, settings Settings, ids, warmIDs [
 			values = append(values, float64(item.elapsed)/float64(time.Millisecond))
 		}
 		sort.Float64s(values)
+		result.LatencyDistribution = summarizeLatency(values)
 		result.P50MS = percentile(values, 50)
 		result.P95MS = percentile(values, 95)
 		result.P99MS = percentile(values, 99)

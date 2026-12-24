@@ -342,3 +342,24 @@ unchanged and startup reports the problem; on a write failure the in-memory
 measurement remains usable and the journal status warns to export it. The
 file contains only bounded synthetic experiment telemetry, not profile payloads,
 credentials or individual cache keys. No Docker socket or remote storage is used.
+
+### Latency distribution
+
+Every completed HTTP phase now stores `latency_distribution` (version
+`http-latency-v1`): exact cumulative counts at fixed inclusive millisecond
+boundaries 0.125, 0.25, 0.5, 1, …, 8192, plus overflow, observed sample count,
+minimum and maximum. The distribution is computed after timing from the same
+validated successful response durations as p50/p95/p99. It does not include
+errors or payload mismatches, add instrumentation during requests, invent
+individual timings or convert old percentiles into synthetic samples.
+
+The threshold selector in the telemetry and archive displays the exact
+count at or below the selected boundary and its percentage of successful
+responses. The log₂ chart displays measured counts at bucket edges; the
+horizontal portions are lower bounds between them, not interpolated
+quantiles. The default 16 ms is only an inspection point, not an SLA.
+An interrupted phase without a recorded distribution and legacy records
+are absent, not a zero-latency result. The exact counts remain in raw JSON
+and the downloadable offline report. Percentiles use nearest rank as before;
+see [Prometheus histogram semantics](https://prometheus.io/docs/practices/histograms/)
+and [NIST empirical CDF](https://itl.nist.gov/div898/software/dataplot/refman1/auxillar/ecdfplot.htm).
