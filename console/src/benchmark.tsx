@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, BarChart3, Database, Layers3, Play, Search, Server, Network, Monitor } from 'lucide-react';
+import { ArrowRight, BarChart3, Database, Play, Search, Server, Network, Monitor } from 'lucide-react';
 import { api, message, send } from './api';
 import type { Config } from './api';
 import { Badge, Empty, Heading, Panel, Problem, Table } from './ui';
 import { problemText, useI18n } from './i18n';
 import { PhasePlot, phaseLabel } from './benchmark-plot';
-import { ClusterDiagram, ReplicationMonitor, TopologySetup, type BenchmarkTopology, type ReplicationResult, type WriteAck } from './benchmark-topology';
+import { CacheTopologyBlock, ReplicationMonitor, type BenchmarkTopology, type ReplicationResult, type WriteAck } from './benchmark-topology';
 import './benchmark.css';
 
 type Mode = 'direct' | 'cold' | 'warm';
@@ -138,12 +138,12 @@ export function NetworkDiagram({network, change, disabled = false, run,topology,
       {link('client_rtt_ms',t('Client ↔ profiles','Клиент ↔ профили'),t('completed requests','выполненных запросов'))}
       <div className="benchmark-net-node net-profiles"><Server size={21}/><strong>{t('Profile service','Сервис профилей')}</strong><small>{t('Go · HTTP API','Go · HTTP API')}</small></div>
       {link('cache_rtt_ms',t('Profiles ↔ cache','Профили ↔ кэш'),t('cache read outcomes','исходов чтения из кэша'))}
-      <div className="benchmark-net-node net-cache"><Layers3 size={21}/><strong>OraCache</strong><small>{topology?.regions?.find(r=>r.role==='master')?.id??'Gateway · Raft'}</small></div>
+      <CacheTopologyBlock topology={topology} delays={applied.replication_rtt_ms??{}} change={next=>{setCustom(true);change({...network,replication_rtt_ms:next});}} disabled={disabled} motion={motion} replicationResults={run?.state==='running'&&run.settings.scenario==='replication'?run.replication_results:[]}/>
       {link('db_rtt_ms',t('Profiles ↔ database','Профили ↔ БД'),t('observed SELECTs','наблюдаемых SELECT'))}
       <div className="benchmark-net-node net-db"><Database size={21}/><strong>PostgreSQL</strong><small>SQL</small></div>
     </div>
     {scenario==='replication'&&<p className="benchmark-network-foot">{t('Replication probe: direct gRPC to master and slave gateways. Profile service and PostgreSQL are not on this measured path.','Тест репликации: прямой gRPC в Gateway master и slave. Сервис профилей и PostgreSQL не участвуют в измерении.')}</p>}
-    {topology&&<ClusterDiagram topology={topology} disabled={disabled} delays={applied.replication_rtt_ms??{}} change={(target,value)=>{setCustom(true);change({...network,replication_rtt_ms:{...network.replication_rtt_ms,[target]:value}});}} motion={motion} replicationResults={run?.state==='running'&&run.settings.scenario==='replication'?run.replication_results:[]}/>}
+
     <p className="benchmark-network-foot"><Network size={15}/>{live ? t('Flow is illustrative, based on cumulative measured outcomes; dots are not individual packets.','Поток показан условно по накопленным наблюдаемым ответам; точки не являются отдельными пакетами.') : t('Configure the draft for the next run. Traffic is shown only during a measured phase.','Настройте следующий прогон. Поток показывается только на этапе измерения.')}</p>
   </section>;
 }
@@ -244,7 +244,6 @@ export function BenchmarkPage({ config }: { config?: Config }) {
   return <div className="stack benchmark-page">
     <Heading title={t("Cache Benchmark", "Тестирование кэша")} caption={t('PostgreSQL and OraCache on the same HTTP workload','PostgreSQL и OraCache под одинаковой HTTP-нагрузкой')} icon={<BarChart3 size={24} />} />
     {!enabled ? <Panel title={t("Profile demo environment", "Демонстрационный стенд профилей")}><Empty>{config ? t('Benchmark services are not configured. Launch the profile demo stack to enable this page.', 'Сервисы тестирования не настроены. Запустите демонстрационный стенд профилей.') : t('Waiting for console configuration…', 'Ожидание конфигурации консоли…')}</Empty></Panel> : <>
-      <TopologySetup active={!!active} topology={currentTopology}/>
       <div className="bench-launch">
         <div className="bench-experiment" role="group" aria-label={t('Experiment','Эксперимент')}>
           <button type="button" aria-pressed={scenario==='read'} disabled={active} onClick={()=>setScenario('read')}>{t('Profile reads','Чтения профилей')}</button>

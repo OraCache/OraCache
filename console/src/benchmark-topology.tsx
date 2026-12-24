@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { ArrowDown, Check, Copy, GitBranch, Layers3, Server, ShieldCheck } from 'lucide-react';
+import { useId, useRef, useState } from 'react';
+import { ArrowDown, Check, ChevronDown, ChevronRight, Copy, GitBranch, Layers3, Server, ShieldCheck, X } from 'lucide-react';
 import { useI18n } from './i18n';
 import type { Run } from './benchmark';
 import { Table } from './ui';
@@ -30,7 +30,14 @@ export const topologyCommand=(s:Shape)=>`python3 scripts/profile-topology.py up 
 const fmt=(locale:string,n:number,d=0)=>n.toLocaleString(locale,{minimumFractionDigits:d,maximumFractionDigits:d});
 const roleName=(role:string,t:(en:string,ru:string)=>string)=>role==='master'?'Master':role==='slave'?'Slave':t('Unknown','Неизвестно');
 const countNodes=(r:RegionTopology)=>new Set(r.partitions.flatMap(p=>p.replicas.map(rep=>rep.id))).size;
-export function TopologySetup({active,topology}:{active:boolean;topology?:BenchmarkTopology}) {
+export function replicationFactor(region:RegionTopology) {
+  const values=region.partitions.map(p=>p.replicas.length);
+  if(!values.length)return '—';
+  const low=Math.min(...values),high=Math.max(...values);
+  return low===high?String(low):`${low}–${high}`;
+}
+const regionCounts=(r:RegionTopology,t:(en:string,ru:string)=>string)=>`${r.gateways.length} GW · ${r.partitions.length} ${t('sh.','ш.')} · RF${replicationFactor(r)}`;
+export function TopologySetup({active}:{active:boolean}) {
   const {t}=useI18n();
   const [shape,setShape]=useState<Shape>(defaultShape);
   const [copied,setCopied]=useState(false);
@@ -43,12 +50,11 @@ export function TopologySetup({active,topology}:{active:boolean;topology?:Benchm
   ] as const;
   const command=topologyCommand(shape)+(colima?' --context colima':'');
   const valid=validShape(shape);
-  const regionCount=topology?.regions?.length;
-  return <details className="bench-disclosure topology-setup">
-    <summary><span><GitBranch size={16} aria-hidden="true"/>{t('Configure demo topology','Конфигурация демостенда')}</span><small>{regionCount?regionCount+' '+t('regions','рег.')+' · '+topology?.partition_count+' '+t('shards','шард.'):t('Select a topology','Выбрать топологию')}</small></summary>
+  return <section className="topology-setup">
+    <header className="topology-setup-head"><span><GitBranch size={16} aria-hidden="true"/>{t('Deploy a different topology','Развернуть другую топологию')}</span><small>{t('Draft · cold start','Черновик · холодный старт')}</small></header>
     <div className="topology-setup-body">
-      <div className="topology-setup-fields">{fields.map(f=><label key={f.key}>{f.title}<select disabled={active} value={shape[f.key]} onChange={event=>{setCopied(false);setShape(s=>({...s,[f.key]:Number(event.target.value)}));}}>{f.options.map(n=><option key={n}>{n}</option>)}</select></label>)}</div>
-      <label className="topology-context">{t('Docker context','Контекст Docker')}<select value={colima?'colima':'active'} disabled={active} onChange={event=>{setCopied(false);setColima(event.target.value==='colima');}}><option value="active">{t('Active Docker context','Активный контекст Docker')}</option><option value="colima">Colima (Mac)</option></select></label>
+      <div className="topology-setup-fields">{fields.map(f=><label key={f.key}>{f.title}<select aria-label={f.title} disabled={active} value={shape[f.key]} onChange={event=>{setCopied(false);setShape(s=>({...s,[f.key]:Number(event.target.value)}));}}>{f.options.map(n=><option key={n}>{n}</option>)}</select></label>)}</div>
+      <label className="topology-context">{t('Docker context','Контекст Docker')}<select aria-label={t('Docker context','Контекст Docker')} value={colima?'colima':'active'} disabled={active} onChange={event=>{setCopied(false);setColima(event.target.value==='colima');}}><option value="active">{t('Active Docker context','Активный контекст Docker')}</option><option value="colima">Colima (Mac)</option></select></label>
       <p className="topology-budget" data-invalid={!valid}>{shape.regions*shape.partitions*shape.replicas} / 12 Storage Nodes · {shape.regions*shape.gateways} Gateway{shape.replicas===1?' · RF1 ('+t('no redundancy','без отказоустойчивости')+')':' · RF3'}</p>
       {!valid?<p role="alert">{t('Select a smaller topology for this local demo.','Выберите конфигурацию с меньшим числом Storage Nodes.')}</p>:<>
         <p>{t('Run from the repository root on the Docker host. This starts an isolated stand; the existing :4088 demo and other projects remain unchanged. Configuration applies at startup, not to a running cluster.','Запустите из корня репозитория на машине с Docker. Поднимется отдельный стенд; текущий :4088 и другие проекты останутся нетронутыми. Конфигурация применяется при запуске, не на работающем кластере.')}</p>
@@ -58,18 +64,23 @@ export function TopologySetup({active,topology}:{active:boolean;topology?:Benchm
       </>}
       <p className="topology-scope-note">{t('The browser cannot directly control Docker. Intra-Raft link delays are not emulated. Read comparisons use the first master Gateway; additional Gateways are real instances, not a load-balanced pool.','Браузер не управляет Docker напрямую. Задержка внутри Raft не эмулируется. Чтения идут через первый Gateway master; дополнительные Gateway реальны, но не объединены здесь в балансируемый пул.')}</p>
     </div>
-  </details>;
+  </section>;
 }
 export function ClusterDiagram({topology,delays,change,disabled=false,replicationResults=[],motion=true}:{topology?:BenchmarkTopology;delays:Record<string,number>;change:(target:string,value:number)=>void;disabled?:boolean;replicationResults?:ReplicationResult[];motion?:boolean}) {
   const {t,locale}=useI18n();
+  const [collapsed,setCollapsed]=useState<Record<string,boolean>>({});
   if (!topology||!topology.regions?.length) return <div className="topology-placeholder" role="status">{t('Waiting for live Control Plane topology…','Ожидание реальной топологии Control Plane…')}{topology?.error&&<small>{topology.error}</small>}</div>;
   const master=topology.regions.find(r=>r.role==='master');
   const followers=topology.regions.filter(r=>r!==master);
   const regionCard=(r:RegionTopology)=><article key={r.id} className={`topology-region ${r.role==='master'?'master':'slave'}`} data-region={r.id}>
-    <header><span><Layers3 size={15} aria-hidden="true"/><strong>{r.id}</strong></span><i>{roleName(r.role,t)}</i></header>
+    <button className="topology-region-toggle" type="button" aria-expanded={!collapsed[r.id]} onClick={()=>setCollapsed(v=>({...v,[r.id]:!v[r.id]}))}>
+      <span>{collapsed[r.id]?<ChevronRight size={14} aria-hidden="true"/>:<ChevronDown size={14} aria-hidden="true"/>}<strong>{r.id}</strong><i>{roleName(r.role,t)}</i></span>
+      <small>{regionCounts(r,t)}</small>
+    </button>
+    {!collapsed[r.id]&&<>
     <div className="topology-gateways"><small>Gateway</small>{r.gateways.map((g,i)=><span key={g.id} data-ready={g.ready} title={g.ready?t('Ready','Готов'):t('Not ready','Не готов')}><Server size={13} aria-hidden="true"/>{g.id}{r===master&&i===0?<em title={t('Read benchmark gateway','Gateway теста чтений')}>{t('Read','Чтение')}</em>:null}</span>)}</div>
     <div className="topology-shards">{r.partitions.map(p=><div key={p.group_id} className="topology-shard"><small>{t('Shard','Шард')} {p.id}</small><div>{p.replicas.map(rep=><span key={rep.id} className={rep.id===p.leader?'leader':'follower'} data-ready={rep.ready} title={rep.id+' · '+(rep.role??(rep.id===p.leader?'leader':'replica'))+' · '+(rep.ready?t('Ready','Готов'):t('Not ready','Не готов'))}>{rep.id===p.leader?'L':rep.role==='learner'?'N':'R'}<span className="topology-replica-id">{rep.id}</span></span>)}</div></div>)}</div>
-    <footer>{r.partitions.length} {t('shards','шард.')} · {countNodes(r)} {t('nodes','узлов')}</footer>
+    <footer>{r.partitions.length} {t('shards','шард.')} · {countNodes(r)} {t('nodes','узлов')} · RF{replicationFactor(r)}</footer></>}
   </article>;
   return <section className="bench-topology" aria-label={t('Actual cluster topology','Фактическая топология кластера')}>
     <div className="topology-title"><span><ShieldCheck size={15} aria-hidden="true"/>{t('Control Plane topology','Топология Control Plane')}</span><small>{topology.ready?t('Ready','Готова'):t('Not ready','Не готова')} · rev {topology.revision} · {topology.partition_count} {t('shards','шард.')}</small></div>
@@ -86,6 +97,43 @@ export function ClusterDiagram({topology,delays,change,disabled=false,replicatio
     <div className="topology-legend"><span><i className="legend-leader"/> Leader</span><span><i className="legend-replica"/> Replica</span>{followers.length>0&&<span>{t('Async replication · added RTT, not lag','Асинхронная репликация · заданный RTT, не отставание')}</span>}</div>
   </section>;
 }
+export function CacheTopologyBlock({topology,delays,change,disabled=false,motion=true,replicationResults=[]}:{topology?:BenchmarkTopology;delays:Record<string,number>;change:(next:Record<string,number>)=>void;disabled?:boolean;motion?:boolean;replicationResults?:ReplicationResult[]}) {
+  const {t,locale}=useI18n();
+  const dialog=useRef<HTMLDialogElement>(null);
+  const trigger=useRef<HTMLButtonElement>(null);
+  const [opened,setOpened]=useState(false);
+  const id=useId();
+  const regions=topology?.regions??[];
+  const targets=topology?.replication_targets??[];
+  const totalGateway=regions.reduce((n,r)=>n+r.gateways.length,0);
+  const same=targets.length?targets.every(r=>(delays[r]??0)===(delays[targets[0]!]??0)):false;
+  const preset=same&&[0,40,120].includes(delays[targets[0]!]??0)?String(delays[targets[0]!]??0):'custom';
+  const ready=topology?.ready;
+  const setPreset=(value:number)=>change(Object.fromEntries(targets.map(r=>[r,value])));
+  return <>
+    <button type="button" ref={trigger} className="benchmark-net-node net-cache cache-node-button" aria-haspopup="dialog" aria-expanded={opened} aria-controls={id} onClick={()=>{dialog.current?.showModal();setOpened(true);}}>
+      <span className="cache-node-title"><Layers3 size={20} aria-hidden="true"/><strong>OraCache</strong><ChevronRight size={16} className="cache-node-chevron" aria-hidden="true"/></span>
+      {regions.length>0?<><span className="cache-node-meta"><i data-ready={ready}/>{ready?t('Ready','Готов'):t('Not ready','Не готов')} · {regions.length} {t('reg.','рег.')} · {totalGateway} GW</span>
+      <span className="cache-node-regions">{regions.map(r=><span className="cache-node-region" key={r.id}>
+        <span><b>{r.id}</b><em data-role={r.role}>{roleName(r.role,t)}</em></span>
+        <small>{regionCounts(r,t)}{targets.includes(r.id)&&` · +${Number.isFinite(delays[r.id]??0)?fmt(locale,delays[r.id]??0):'—'} ${t('ms','мс')}`}</small>
+      </span>)}</span></>:<small>{t('Topology not available yet','Топология пока недоступна')}</small>}
+      <span className="cache-node-action">{t('Topology & settings','Топология и настройки')}<ChevronRight size={13} aria-hidden="true"/></span>
+    </button>
+    <dialog className="cache-topology-dialog" id={id} ref={dialog} aria-labelledby={id+'-title'} onClose={()=>{setOpened(false);trigger.current?.focus();}} onClick={e=>{if(e.target===dialog.current)dialog.current?.close();}}>
+      <div className="cache-dialog-inner">
+        <header className="cache-dialog-header"><div><span className="cache-dialog-mark"><Layers3 size={22} aria-hidden="true"/></span><div><h2 id={id+'-title'}>OraCache <span>{t('Topology','Топология')}</span></h2><p>{t('Actual cluster · Control Plane','Фактический кластер · Control Plane')}{regions.length>0?` · rev ${topology?.revision}`:''}</p></div></div><button type="button" className="cache-dialog-close" aria-label={t('Close topology','Закрыть топологию')} onClick={()=>dialog.current?.close()}><X size={20} aria-hidden="true"/></button></header>
+        <div className="cache-dialog-content">
+          {regions.length>0&&<div className="cache-dialog-stats"><span><strong>{regions.length}</strong>{t('Regions','Регионов')}</span><span><strong>{topology?.partition_count}</strong>{t('Shards / region','Шардов / регион')}</span><span><strong>{totalGateway}</strong>Gateway</span><span><strong>{regions.reduce((sum,r)=>sum+countNodes(r),0)}</strong>Storage Node</span></div>}
+          {targets.length>0&&<div className="cache-repl-settings"><div><strong>{t('Replication RTT','RTT репликации')}</strong><small>{disabled?t('Applied during this run','Зафиксировано для текущего прогона'):t('Next run · enter each slave delay below','Следующий прогон · задайте RTT каждого slave ниже')}</small></div><label>{t('Replication profile','Профиль репликации')}<select aria-label={t('Replication profile','Профиль репликации')} value={preset} disabled={disabled} onChange={e=>{if(e.target.value!=='custom')setPreset(Number(e.target.value));}}><option value="0">{t('Local · 0 ms','Локальный · 0 мс')}</option><option value="40">{t('Regional · 40 ms','Региональный · 40 мс')}</option><option value="120">{t('Cross-region · 120 ms','Межрегиональный · 120 мс')}</option><option value="custom" disabled>{t('Custom links','Свои задержки')}</option></select></label></div>}
+          <ClusterDiagram topology={topology} delays={delays} change={(target,value)=>change({...delays,[target]:value})} disabled={disabled} motion={motion} replicationResults={replicationResults}/>
+          <TopologySetup active={disabled}/>
+        </div>
+      </div>
+    </dialog>
+  </>;
+}
+
 export function ReplicationMonitor({run,network,starting=false}:{run?:Run;network:React.ReactNode;starting?:boolean}) {
   const {t,locale}=useI18n();
   const [percentile,setPercentile]=useState<'p50_ms'|'p95_ms'|'p99_ms'>('p50_ms');

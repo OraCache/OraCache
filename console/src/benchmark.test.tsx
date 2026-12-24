@@ -158,3 +158,17 @@ it('limits the local topology and only renders actual regions from the snapshot'
   expect(validNetwork({...localNetwork,replication_rtt_ms:{'region-b':201}})).toBe(false);
   expect(validNetwork({...localNetwork,replication_rtt_ms:{'region-b':17}})).toBe(true);
 });
+
+import { CacheTopologyBlock, replicationFactor } from './benchmark-topology';
+
+it('makes the cache endpoint an accessible navigator with real region counts',()=>{
+  const topology={ready:true,revision:7,partition_count:1,replication_targets:['region-b'],regions:[{id:'region-a',role:'master',gateways:[{id:'gw-1',ready:true},{id:'gw-2',ready:true}],partitions:[{id:0,group_id:'a',leader:'a1',replicas:[{id:'a1',ready:true},{id:'a2',ready:true},{id:'a3',ready:true}]}]},{id:'region-b',role:'slave',gateways:[{id:'gw-b',ready:true}],partitions:[{id:0,group_id:'b',leader:'b1',replicas:[{id:'b1',ready:true}]}]}]};
+  expect(replicationFactor(topology.regions[0]!)).toBe('3');
+  const html=renderToStaticMarkup(<CacheTopologyBlock topology={topology} delays={{'region-b':81}} change={()=>undefined}/>);
+  expect(html).toContain('aria-haspopup="dialog"');
+  expect(html).toContain('cache-node-region');
+  expect(html).toContain('2 GW · 1 sh. · RF3');
+  expect(html).toContain('+81 ms');
+  expect(html).toContain('region-b');
+  expect(html).not.toContain('region-c');
+});

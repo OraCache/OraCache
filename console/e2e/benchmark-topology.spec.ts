@@ -25,9 +25,37 @@ test('renders actual topology and measures real replication with independent RTT
     expect(region.partitions.length).toBe(2);
     expect(region.partitions.every(p=>p.replicas.length===1&&p.leader)).toBe(true);
   }
-  await expect(page.locator('.topology-region')).toHaveCount(3);
-  await expect(page.locator('.topology-shard')).toHaveCount(6);
-  await expect(page.locator('.topology-gateways>span')).toHaveCount(6);
+  const cache=page.locator('.cache-node-button');
+  const dialog=page.getByRole('dialog',{name:'OraCache Топология'});
+  await expect(cache.locator('.cache-node-region')).toHaveCount(3);
+  await expect(cache).toContainText('6 GW');
+  await cache.focus();
+  await page.keyboard.press('Enter');
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator('.topology-region')).toHaveCount(3);
+  await expect(dialog.locator('.topology-shard')).toHaveCount(6);
+  await expect(dialog.locator('.topology-gateways>span')).toHaveCount(6);
+  const region=dialog.locator('[data-region="region-b"]');
+  await region.locator('.topology-region-toggle').click();
+  await expect(region.locator('.topology-shard')).toHaveCount(0);
+  await region.locator('.topology-region-toggle').click();
+  await expect(region.locator('.topology-shard')).toHaveCount(2);
+  const setup=dialog.locator('.topology-setup');
+  await setup.getByLabel('Регионы',{exact:true}).selectOption('3');
+  await setup.getByLabel('Шарды / регион',{exact:true}).selectOption('2');
+  await setup.getByLabel('Реплики / шард',{exact:true}).selectOption('1');
+  await setup.getByLabel('Gateway / регион',{exact:true}).selectOption('2');
+  await setup.getByLabel('Контекст Docker',{exact:true}).selectOption('colima');
+  await expect(setup.locator('.topology-command code')).toContainText('--regions 3 --partitions 2 --replicas 1 --gateways 2 --context colima');
+  await expect(dialog.locator('.topology-region')).toHaveCount(3);
+  await dialog.getByLabel('Профиль репликации',{exact:true}).selectOption('40');
+  await expect(dialog.getByLabel('RTT репликации в region-b',{exact:true})).toHaveValue('40');
+  await expect(dialog.getByLabel('RTT репликации в region-c',{exact:true})).toHaveValue('40');
+  await dialog.getByLabel('Профиль репликации',{exact:true}).selectOption('0');
+  if(capture)await page.screenshot({path:join(capture,'cache-topology-dialog.png')});
+  await page.keyboard.press('Escape');
+  await expect(dialog).not.toBeVisible();
+  await expect(cache).toBeFocused();
   const startRead=page.getByRole('button',{name:'Сравнить режимы'});
   await expect(startRead).toBeEnabled();
   await page.getByLabel('Запросов за этап').fill('100');
@@ -44,14 +72,21 @@ test('renders actual topology and measures real replication with independent RTT
   await page.getByLabel('Последовательных записей').fill('8');
   const recorded:Run[]=[];
   for(const profile of [{b:0,c:0},{b:40,c:160}]){
-    await page.getByLabel('RTT репликации в region-b',{exact:true}).fill(String(profile.b));
-    await page.getByLabel('RTT репликации в region-c',{exact:true}).fill(String(profile.c));
+    await cache.click();
+    await expect(dialog).toBeVisible();
+    await dialog.getByLabel('RTT репликации в region-b',{exact:true}).fill(String(profile.b));
+    await dialog.getByLabel('RTT репликации в region-c',{exact:true}).fill(String(profile.c));
+    await dialog.getByRole('button',{name:'Закрыть топологию'}).click();
+    await expect(dialog).not.toBeVisible();
     const launched=page.waitForResponse(r=>r.request().method()==='POST'&&r.url().endsWith('/api/v1/benchmark/runs'));
     await page.getByRole('button',{name:'Проверить репликацию',exact:true}).click();
     expect((await launched).status()).toBe(202);
     if(profile.c>0&&capture){
-      await expect(page.locator('.replication-dot').first()).toBeVisible({timeout:15000});
-      await page.screenshot({path:join(capture,'regional-replication-live.png'),fullPage:true});
+      await cache.click();
+      await expect(dialog.locator('.replication-dot').first()).toBeVisible({timeout:15000});
+      await expect(dialog.getByLabel('RTT репликации в region-b',{exact:true})).toBeDisabled();
+      await page.screenshot({path:join(capture,'regional-replication-live.png')});
+      await dialog.getByRole('button',{name:'Закрыть топологию'}).click();
     }
     await expect.poll(async()=>{const r=await fetchRun();return r.settings.scenario==='replication'&&(r.settings.network?.replication_rtt_ms?.['region-c']??0)===profile.c&&r.state!=='running';},{timeout:45000}).toBe(true);
     const run=await fetchRun();
@@ -79,4 +114,9 @@ test('renders actual topology and measures real replication with independent RTT
   expect(await page.locator('body').evaluate(body=>body.scrollWidth)).toBeLessThanOrEqual(390);
   await page.getByRole('button',{name:'Переключить на английский'}).click();
   await expect(page.getByRole('button',{name:'Write & replicate'})).toBeVisible();
+  await cache.click();
+  const enDialog=page.getByRole('dialog',{name:'OraCache Topology'});
+  await expect(enDialog).toBeVisible();
+  expect(await enDialog.evaluate(el=>el.scrollWidth)).toBeLessThanOrEqual(await enDialog.evaluate(el=>el.clientWidth));
+  await page.keyboard.press('Escape');
 });
