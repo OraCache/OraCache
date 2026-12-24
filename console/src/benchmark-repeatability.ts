@@ -1,0 +1,121 @@
+import type { Run } from './benchmark';
+import type { BenchmarkTopology } from './benchmark-topology';
+import { modes, phaseLabel, type Phase } from './benchmark-chart-utils';
+import type { Translate } from './i18n';
+
+export const experimentScenario=(run:Run)=>run.settings.scenario==='replication'?'replication':'read';
+const sorted=<T extends {id:string}>(values:readonly T[])=>[...values].sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
+const regionTargets=(run:Run)=>[...(run.topology?.regions.filter(r=>r.role==='slave').map(r=>r.id)??[])].sort();
+const validCount=(n:number)=>Number.isSafeInteger(n)&&n>=0;
+const validMS=(n:number)=>Number.isFinite(n)&&n>=0;
+const same=(a:unknown,b:unknown)=>JSON.stringify(a)===JSON.stringify(b);
+
+function readPlanProven(run:Run):boolean {
+  const p=run.workload_plan;
+  return !!p&&!!p.trace_version&&/^[a-f0-9]{64}$/.test(p.trace_sha256)&&p.requests===run.settings.requests&&
+    p.access_pattern===(run.settings.access_pattern??'hot')&&validCount(p.unique_profiles)&&validCount(p.repeat_requests)&&
+    p.unique_profiles+p.repeat_requests===p.requests&&validCount(p.hot_requests)&&p.hot_requests<=p.requests;
+}
+
+/** Request plan identity does not assert identical WAN, placement or host load.
+ * Legacy runs with no observed fingerprint/probe protocol remain absolute-only.
+ */
+export function sameRequestPlan(a:Run,b:Run):boolean {
+  if(experimentScenario(a)!==experimentScenario(b)||a.settings.requests!==b.settings.requests)return false;
+  if(experimentScenario(a)==='replication'){
+    const p=a.replication_plan,q=b.replication_plan;
+    return !!p&&!!q&&!!p.protocol&&!!p.shard_strategy&&p.protocol===q.protocol&&p.shard_strategy===q.shard_strategy&&
+      p.poll_interval_ms>0&&p.slave_deadline_ms>0&&p.poll_interval_ms===q.poll_interval_ms&&p.slave_deadline_ms===q.slave_deadline_ms&&
+      same(regionTargets(a),regionTargets(b))&&
+      (p.shard_strategy!=='fixed_round_robin'||(a.topology!==undefined&&b.topology!==undefined&&a.topology.partition_count===b.topology.partition_count));
+  }
+  const x=a.settings,y=b.settings;
+  return readPlanProven(a)&&readPlanProven(b)&&a.workload_plan!.trace_version===b.workload_plan!.trace_version&&a.workload_plan!.trace_sha256===b.workload_plan!.trace_sha256&&
+    x.view===y.view&&(x.access_pattern??'hot')===(y.access_pattern??'hot')&&x.seed===y.seed&&x.concurrency===y.concurrency&&
+    (x.rate_mode??'fixed')===(y.rate_mode??'fixed')&&x.rps===y.rps;
+}
+
+export function completeEvidence(run:Run):boolean {
+  if(run.state!=='done'||run.completed!==run.total||!validCount(run.settings.requests)||run.settings.requests===0)return false;
+  const n=run.settings.requests;
+  if(experimentScenario(run)==='replication'){
+    const a=run.write_ack,targets=regionTargets(run),rows=run.replication_results??[];
+    return !!a&&targets.length>0&&a.attempted===n&&a.success===n&&a.errors===0&&(a.cancelled??0)===0&&validMS(a.p95_ms)&&
+      rows.length===targets.length&&same(rows.map(r=>r.region).sort(),targets)&&
+      rows.every(r=>r.attempted===n&&r.delivered===n&&r.mismatches===0&&r.timeouts===0&&(r.cancelled??0)===0&&validMS(r.p95_ms));
+  }
+  return run.results?.length===3&&modes.every(mode=>{
+    const r=run.results?.find(item=>item.mode===mode);
+    return !!r&&r.requests===n&&r.success===n&&r.errors===0&&validMS(r.p95_ms)&&validMS(r.rps)&&
+      validCount(r.db_selects)&&r.db_selects===r.pg_selects;
+  })===true;
+}
+
+/** Normalize only ordering; preserve actual topology revisions, roles, IDs,
+ * leaders, membership and readiness. Does not assert stability during a run. */
+export function recordedTopologyKey(topology:BenchmarkTopology|undefined):string|undefined {
+  if(!topology?.ready||!topology.routing_mode||!topology.regions.length||!topology.partition_count||topology.revision===undefined)return undefined;
+  const regions=sorted(topology.regions);
+  if(regions.filter(r=>r.role==='master').length!==1||regions.some(r=>!r.id||!r.role||!r.gateways.length||!r.partitions.length||
+    r.gateways.some(g=>!g.id||typeof g.ready!=='boolean')||r.partitions.some(p=>!p.group_id||!p.leader||!p.replicas.length||
+      p.replicas.some(n=>!n.id||!n.role||typeof n.ready!=='boolean'))))return undefined;
+  return JSON.stringify({
+    revision:String(topology.revision),routing:topology.routing_mode,routingRevision:topology.routing_revision===undefined?null:String(topology.routing_revision),
+    partitions:topology.partition_count,targets:[...(topology.replication_targets??[])].sort(),
+    regions:regions.map(r=>({id:r.id,role:r.role,gateways:sorted(r.gateways).map(g=>[g.id,g.ready]),
+      partitions:[...r.partitions].sort((a,b)=>a.id-b.id).map(p=>[p.id,p.group_id,p.leader,sorted(p.replicas).map(n=>[n.id,n.role,n.ready])])}))
+  });
+}
+function networkKey(run:Run):string|undefined {
+  const n=run.settings.network;
+  if(!n)return undefined;
+  const targets=regionTargets(run);
+  const links=[n.client_rtt_ms,n.cache_rtt_ms,n.db_rtt_ms];
+  const replication=Object.entries(n.replication_rtt_ms??{});
+  if(links.some(v=>!validCount(v)||v>200)||replication.some(([id,v])=>!targets.includes(id)||!validCount(v)||v>200))return undefined;
+  // Missing per-region RTT means configured zero. HTTP links are not exercised
+  // by a replication probe, but are still matched for identical recorded settings.
+  return JSON.stringify([links,targets.map(id=>[id,n.replication_rtt_ms?.[id]??0])]);
+}
+
+export function sameRecordedConditions(a:Run,b:Run):boolean {
+  if(!sameRequestPlan(a,b)||!completeEvidence(a)||!completeEvidence(b))return false;
+  const topology=recordedTopologyKey(a.topology),network=networkKey(a);
+  return topology!==undefined&&network!==undefined&&topology===recordedTopologyKey(b.topology)&&network===networkKey(b);
+}
+
+export function repetitionCohort(selected:Run,history:readonly Run[]):Run[] {
+  if(!selected.id||!sameRecordedConditions(selected,selected))return [];
+  const seen=new Set<string>();
+  const entries:Run[]=[];
+  for(const candidate of [selected,...history]){
+    if(candidate.id&&!seen.has(candidate.id)&&sameRecordedConditions(selected,candidate)){
+      seen.add(candidate.id);entries.push(candidate);
+    }
+  }
+  return entries;
+}
+export function median(values:readonly number[]):number|undefined {
+  if(!values.length||values.some(v=>!Number.isFinite(v)))return undefined;
+  const ordered=[...values].sort((a,b)=>a-b);
+  const middle=Math.floor(ordered.length/2);
+  return ordered.length%2?ordered[middle]:(ordered[middle-1]!+ordered[middle]!)/2;
+}
+export interface RepeatedMetric {
+  readonly key:string;readonly label:string;readonly samples:readonly {readonly id:string;readonly value:number}[];
+  readonly minimum:number;readonly maximum:number;readonly median:number;
+}
+export function repeatedMetrics(cohort:readonly Run[],t:Translate):RepeatedMetric[] {
+  const first=cohort[0];
+  if(!first||cohort.length<2)return [];
+  const definitions:{key:string;label:string;value:(r:Run)=>number|undefined}[]=experimentScenario(first)==='read'?
+    modes.map((mode:Phase)=>({key:mode,label:phaseLabel(mode,t),value:r=>r.results?.find(x=>x.mode===mode)?.p95_ms})):
+    [{key:'ack',label:t('Master ACK','ACK master'),value:r=>r.write_ack?.p95_ms},
+      ...regionTargets(first).map(region=>({key:region,label:region,value:(r:Run)=>r.replication_results?.find(x=>x.region===region)?.p95_ms}))];
+  return definitions.flatMap(metric=>{
+    const samples=cohort.flatMap(r=>{const value=metric.value(r);return r.id&&value!==undefined&&validMS(value)?[{id:r.id,value}]:[];});
+    if(samples.length!==cohort.length)return [];
+    const values=samples.map(s=>s.value),middle=median(values);
+    return middle===undefined?[]:[{key:metric.key,label:metric.label,samples,minimum:Math.min(...values),maximum:Math.max(...values),median:middle}];
+  });
+}

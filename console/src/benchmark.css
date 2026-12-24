@@ -753,3 +753,39 @@
 @media(max-width:780px){.latency-distribution{padding:12px;}.distribution-scroll svg{min-width:570px;}}
 @media(prefers-reduced-motion:no-preference){.distribution-line{animation:distribution-enter 180ms ease-out both;}}
 @keyframes distribution-enter{from{opacity:0;}to{opacity:1;}}
+/* Repeated-run dot/interval plot. All dots are independent measured p95 values. */
+.repeatability-panel {min-width:0;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--panel);}
+.repeatability-head {display:flex;justify-content:space-between;align-items:start;gap:8px;flex-wrap:wrap;padding:13px 15px;}
+.repeatability-head h3 {display:flex;align-items:center;gap:6px;font-size:15px;}
+.repeatability-head h3 svg {color:var(--accent);}
+.repeatability-head span {display:block;margin-top:3px;color:var(--muted);font-size:11px;}
+.repeatability-head button {font-size:12px;min-height:32px;}
+.repeatability-plot {margin:0 12px 8px;padding:12px;border:1px solid var(--line);border-radius:6px;background:var(--canvas);min-width:0;}
+.repeatability-plot-title {display:flex;align-items:start;justify-content:space-between;gap:7px;flex-wrap:wrap;margin-bottom:12px;}
+.repeatability-plot-title strong {font-size:12px;}
+.repeatability-plot-title span {font-size:11px;color:var(--muted);}
+.repeatability-row,.repeatability-axis {display:grid;grid-template-columns:minmax(85px,1fr) minmax(0,2fr) minmax(68px,.9fr);gap:10px;align-items:center;padding:5px 0;}
+.repeatability-row>strong {font-size:11px;overflow-wrap:anywhere;line-height:1.3;}
+.repeatability-rail {height:29px;position:relative;background:linear-gradient(to right,var(--line) 1px,transparent 1px);background-size:25% 100%;border-right:1px solid var(--line);}
+.repeatability-range {position:absolute;top:13px;height:3px;background:var(--muted);border-radius:2px;min-width:2px;}
+.repeatability-observation,.repeatability-median {position:absolute;top:50%;width:7px;height:7px;transform:translate(-50%,-50%);border-radius:50%;background:var(--muted);border:1px solid var(--canvas);}
+.repeatability-observation[data-selected=true] {width:11px;height:11px;background:var(--accent);z-index:1;}
+.repeatability-median {transform:translate(-50%,-50%) rotate(45deg);border-radius:1px;width:9px;height:9px;background:var(--text);top:22%;z-index:2;}
+.repeatability-value {display:grid;gap:2px;text-align:right;font-variant-numeric:tabular-nums;}
+.repeatability-value b {font-size:16px;line-height:1.1;}
+.repeatability-value small {font-size:10px;color:var(--muted);overflow-wrap:anywhere;}
+.repeatability-axis {padding-bottom:0;color:var(--muted);font-size:10px;}
+.repeatability-axis>div {grid-column:2;display:flex;justify-content:space-between;gap:3px;}
+.repeatability-note {font-size:11px;line-height:1.55;color:var(--muted);padding:5px 15px 11px;}
+.repeatability-link {font-family:var(--mono,monospace);font-size:12px;border:0;background:transparent;padding:5px;min-height:24px;color:var(--accent);text-decoration:underline;text-underline-offset:3px;}
+.repeatability-link[aria-current=true] {font-weight:750;color:var(--text);}
+@media(max-width:600px){.repeatability-row,.repeatability-axis{grid-template-columns:minmax(60px,.8fr) minmax(0,1fr) minmax(48px,.65fr);gap:7px;}.repeatability-plot{margin:0 8px 8px;padding:9px;}.repeatability-value b{font-size:14px;}.repeatability-value small{font-size:9px;}.repeatability-plot-title span{font-size:10px;}.repeatability-axis>div span:nth-child(2n){display:none;}}
+.benchmark-retained,.benchmark-draft-banner {display:flex;align-items:center;gap:10px;padding:12px 15px;border:1px solid var(--line);border-radius:8px;background:var(--panel);min-width:0;}
+.benchmark-retained>svg,.benchmark-draft-banner>svg {flex:none;color:var(--accent);}
+.benchmark-retained>div,.benchmark-draft-banner>div {display:grid;gap:4px;flex:1;min-width:0;}
+.benchmark-retained strong,.benchmark-draft-banner strong {font-size:13px;font-weight:650;}
+.benchmark-retained small,.benchmark-draft-banner small {font-size:11px;color:var(--muted);line-height:1.55;overflow-wrap:anywhere;}
+.benchmark-draft-banner {margin:0 12px 9px;background:var(--canvas);}
+.benchmark-retained .button,.benchmark-draft-banner .button {font-size:12px;min-height:32px;flex:none;}
+.distribution-scroll-hint {display:none;color:var(--muted);font-size:11px;margin:0 0 6px;}
+@media(max-width:780px){.distribution-scroll-hint{display:block;}.benchmark-retained,.benchmark-draft-banner{align-items:start;flex-wrap:wrap;}.benchmark-retained .button,.benchmark-draft-banner .button{margin-left:26px;}}

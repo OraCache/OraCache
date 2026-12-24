@@ -230,16 +230,18 @@ it('shows cancelled progress and permits exporting an incomplete measured run',(
 });
 
 describe('run journal comparison',()=>{
-  const baseRun={id:'a'.repeat(32),state:'done' as const,phase:'done',completed:330,total:330,settings,results:[direct,warm]};
+  const cold={...direct,mode:'cold' as const};
+  const plan={trace_version:'pcg-profile-id-v1',access_pattern:'hot' as const,requests:100,unique_profiles:80,repeat_requests:20,hot_requests:80,trace_sha256:'0123456789abcdef'.repeat(4)};
+  const baseRun={id:'a'.repeat(32),state:'done' as const,phase:'done',completed:330,total:330,settings,results:[direct,cold,warm],workload_plan:plan};
   it('only calculates relative changes for matching complete request plans',async()=>{
     const {sameRequestPlan,RunComparison}=await import('./benchmark-history');
-    const remote={...baseRun,id:'b'.repeat(32),settings:{...settings,network:{...localNetwork,db_rtt_ms:60}},results:[direct,{...warm,p95_ms:2}]};
+    const remote={...baseRun,id:'b'.repeat(32),settings:{...settings,network:{...localNetwork,db_rtt_ms:60}},results:[direct,cold,{...warm,p95_ms:2}]};
     expect(sameRequestPlan(baseRun,remote)).toBe(true);
     expect(sameRequestPlan(baseRun,{...remote,settings:{...remote.settings,seed:43}})).toBe(false);
     const markup=renderToStaticMarkup(<RunComparison selected={baseRun} comparison={remote}/>);
     expect(markup).toContain('+100%');
     const mismatched=renderToStaticMarkup(<RunComparison selected={baseRun} comparison={{...remote,settings:{...remote.settings,seed:43}}}/>);
-    expect(mismatched).toContain('Different request plans');
+    expect(mismatched).toContain('Different or unverified request plans');
     expect(mismatched).not.toContain('+100%');
     const cancelled=renderToStaticMarkup(<RunComparison selected={{...baseRun,state:'cancelled'}} comparison={remote}/>);
     expect(cancelled).toContain('incomplete or invalid');

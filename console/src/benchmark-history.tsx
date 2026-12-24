@@ -1,3 +1,6 @@
+import { completeEvidence, sameRequestPlan } from './benchmark-repeatability';
+import { RepeatabilityPanel } from './benchmark-repeatability-panel';
+export { sameRequestPlan } from './benchmark-repeatability';
 import { LatencyDistributionPanel } from './benchmark-distribution';
 import { useEffect, useId, useRef, useState } from 'react';
 import { CalendarClock, History, Layers3, X } from 'lucide-react';
@@ -27,14 +30,6 @@ const findPhase=(r:Run,m:Result['mode'])=>r.results?.find(item=>item.mode===m);
 const latency=(r:Run,m:Result['mode'])=>{const p=findPhase(r,m);return p?.success?p.p95_ms:undefined;};
 const statusTone=(r:Run)=>r.state==='done'?'good':r.state==='error'?'bad':'warn';
 
-export function sameRequestPlan(a:Run,b:Run):boolean {
-  if(scenario(a)!==scenario(b)||a.settings.requests!==b.settings.requests)return false;
-  if(scenario(a)==='replication')return a.replication_plan?.protocol===b.replication_plan?.protocol&&a.replication_plan?.shard_strategy===b.replication_plan?.shard_strategy&&
-    (a.replication_plan?.shard_strategy!=='fixed_round_robin'||a.topology?.partition_count===b.topology?.partition_count);
-  const sameTrace=a.workload_plan?.trace_version===b.workload_plan?.trace_version&&a.workload_plan?.trace_sha256===b.workload_plan?.trace_sha256;
-  return sameTrace&&a.settings.view===b.settings.view&&(a.settings.access_pattern??'hot')===(b.settings.access_pattern??'hot')&&a.settings.seed===b.settings.seed&&a.settings.concurrency===b.settings.concurrency&&
-    (a.settings.rate_mode??'fixed')===(b.settings.rate_mode??'fixed')&&a.settings.rps===b.settings.rps;
-}
 
 function RunFacts({run}:{run:Run}) {
   const {t,locale}=useI18n();
@@ -93,12 +88,12 @@ function comparisonRows(a:Run,b:Run,t:Translate):CompareRow[] {
 export function RunComparison({selected,comparison}:{selected:Run;comparison:Run}) {
   const {t,locale}=useI18n();
   const same=sameRequestPlan(selected,comparison);
-  const valid=same&&selected.state==='done'&&comparison.state==='done';
+  const valid=same&&completeEvidence(selected)&&completeEvidence(comparison);
   const display=(value:number|undefined,unit:string)=>value===undefined?'—':num(locale,value)+(unit?' '+unit:'');
   return <section className="archive-comparison">
     <h3>{t('Compare recorded runs','Сравнение сохранённых прогонов')}</h3>
     <div className="archive-compare-context"><RunFacts run={comparison}/></div>
-    <p className={valid?'archive-comparison-note':'archive-comparison-note warn'}>{!same?t('Different request plans: absolute values only.','Параметры нагрузки отличаются: только абсолютные значения.'):!valid?t('At least one run is incomplete or invalid: no relative conclusion.','Хотя бы один прогон неполный или невалидный: без относительного вывода.'):t('Same request plan; WAN, placement and machine load may differ. Delta is selected A relative to B, not proof of causation.','План нагрузки совпадает; WAN, размещение и нагрузка машины могут отличаться. Δ — A относительно B, не доказательство причинности.')}</p>
+    <p className={valid?'archive-comparison-note':'archive-comparison-note warn'}>{!same?t('Different or unverified request plans: absolute values only.','Параметры нагрузки отличаются или не подтверждены: только абсолютные значения.'):!valid?t('At least one run is incomplete or invalid: no relative conclusion.','Хотя бы один прогон неполный или невалидный: без относительного вывода.'):t('Same request plan; WAN, placement and machine load may differ. Delta is selected A relative to B, not proof of causation.','План нагрузки совпадает; WAN, размещение и нагрузка машины могут отличаться. Δ — A относительно B, не доказательство причинности.')}</p>
     <Table heads={[t('Metric','Метрика'),`A · #${shortID(selected)}`,`B · #${shortID(comparison)}`,'Δ A/B']}>
       {comparisonRows(selected,comparison,t).map(row=>{
         const delta=valid&&row.lower!==undefined&&row.a!==undefined&&row.b!==undefined&&row.b>0?(row.a/row.b-1)*100:undefined;
@@ -138,7 +133,7 @@ function ArchivedDetail({run}:{run:Run}) {
   </>;
 }
 
-export function RunJournal({current}:{current?:Run}) {
+export function RunJournal({current,prepare,canPrepare=false}:{current?:Run;prepare?:(run:Run)=>void;canPrepare?:boolean}) {
   const {t,locale}=useI18n();
   const dialog=useRef<HTMLDialogElement>(null);
   const titleID=useId();
@@ -147,6 +142,7 @@ export function RunJournal({current}:{current?:Run}) {
   const archiveRequested=params.get('archive');
   const clearArchive=()=>{if(archiveRequested)setParams(previous=>{const next=new URLSearchParams(previous);next.delete('archive');return next;},{replace:true});};
   useEffect(()=>{if(archiveRequested&&!dialog.current?.open)dialog.current?.showModal();},[archiveRequested]);
+  const closingForDraft=useRef(false);
   const [picked,setPicked]=useState<string>();
   const [compareID,setCompareID]=useState('');
   const history=useQuery<readonly Run[]>('/benchmark/runs/history');
@@ -161,15 +157,17 @@ export function RunJournal({current}:{current?:Run}) {
   const compared=entries.find(r=>r.id===compareID&&r.id!==selectedID&&selected&&scenario(r)===scenario(selected));
   const detail=useQuery<Run>((open||!!archiveRequested)&&selectedID?`/benchmark/runs/${encodeURIComponent(selectedID)}`:undefined);
   const selection=detail.data??selected;
+  const selectRun=(id:string)=>{setOpen(true);setPicked(id);setCompareID('');clearArchive();};
+
   return <>
     <button className="button history-trigger" type="button" onClick={()=>{dialog.current?.showModal();setOpen(true);historyRefresh();storageRefresh();}}><History size={17} aria-hidden="true"/>{t('Run journal','Журнал прогонов')}{entries.length>0&&<span>{entries.length}</span>}</button>
-    <dialog ref={dialog} className="run-history-dialog" aria-labelledby={titleID} onClose={()=>{setOpen(false);setPicked(undefined);setCompareID('');clearArchive();}} onClick={event=>{if(event.target===event.currentTarget)dialog.current?.close();}}>
+    <dialog ref={dialog} className="run-history-dialog" aria-labelledby={titleID} onClose={()=>{setOpen(false);setPicked(undefined);setCompareID('');if(!closingForDraft.current)clearArchive();closingForDraft.current=false;}} onClick={event=>{if(event.target===event.currentTarget)dialog.current?.close();}}>
       <div className="run-history-inner">
         <header className="history-header"><div><History size={22} aria-hidden="true"/><div><h2 id={titleID}>{t('Run journal','Журнал прогонов')}</h2><p>{storage.data?.persistent?t('Last 8 terminal runs, stored locally across generator restarts.','Последние 8 завершённых прогонов сохраняются локально после перезапуска нагрузчика.'):storage.data?t('Last 8 terminal runs in memory. Export JSON to retain data after restart.','Последние 8 завершённых прогонов в памяти. Скачайте JSON для сохранения после перезапуска.'):t('Last 8 terminal runs. Storage status is not yet confirmed.','Последние 8 завершённых прогонов. Статус хранения пока не подтверждён.')}</p></div></div><button type="button" className="icon-button" aria-label={t('Close journal','Закрыть журнал')} onClick={()=>dialog.current?.close()}><X size={20} aria-hidden="true"/></button></header>
         {storage.data?.error?<div className="history-storage-warning"><Problem>{t('The latest journal save failed. Measurements remain in memory; download their JSON or HTML before restarting.','Последнее сохранение журнала не удалось. Замеры остаются в памяти: скачайте JSON или HTML до перезапуска.')}</Problem></div>:storage.data?.persistent?<div className="history-storage-status"><Badge label={t('Local journal','Локальный журнал')} tone="good"/><small>{storage.data.saved_runs}/8 {t('saved on disk','сохранено на диске')}</small></div>:storage.error?<div className="history-storage-status"><small>{t('Storage status unavailable; export important records.','Статус хранения недоступен; экспортируйте важные прогоны.')}</small></div>:null}
         {history.error?<div className="panel-body"><Problem>{history.error}</Problem><button type="button" onClick={historyRefresh}>{t('Retry','Повторить')}</button></div>:!history.data?<Empty>{t('Loading journal…','Загрузка журнала…')}</Empty>:entries.length===0?<Empty>{archiveRequested?t('This recorded run is no longer available in the retained journal.','Этот сохранённый прогон больше недоступен в текущем журнале.'):t('No completed experiments yet. Close the journal and run a test to record the first result.','Пока нет прогонов. Закройте журнал и выполните тест, чтобы получить первую запись.')}</Empty>:
           <div className="history-layout">
-            <aside className="history-list" aria-label={t('Recorded runs','Список прогонов')}>{entries.map(run=><button type="button" key={run.id} className="history-item" aria-pressed={run.id===selectedID} onClick={()=>{setOpen(true);setPicked(run.id);setCompareID('');clearArchive();}}>
+            <aside className="history-list" aria-label={t('Recorded runs','Список прогонов')}>{entries.map(run=><button type="button" key={run.id} className="history-item" aria-pressed={run.id===selectedID} onClick={()=>{if(run.id)selectRun(run.id);}}>
               <span><strong>{experimentName(run,t)}</strong><Badge label={run.state} tone={statusTone(run)}/></span><small>{dateLabel(run,locale)} · #{shortID(run)}</small>
               <span className="history-item-result">{scenario(run)==='read'?<>
                 {t('Warm p95','Прогретый p95')} <b>{latency(run,'warm')===undefined?'—':num(locale,latency(run,'warm')??0)+` ${t('ms','мс')}`}</b>
@@ -180,6 +178,8 @@ export function RunJournal({current}:{current?:Run}) {
                 <option value="">{t('Select a run…','Выберите прогон…')}</option>{entries.filter(r=>r.id!==selectedID&&scenario(r)===scenario(selection)).map(r=><option key={r.id} value={r.id}>{dateLabel(r,locale)} · #{shortID(r)} · {experimentName(r,t)}</option>)}
               </select></label>
               {compared&&<RunComparison selected={selection} comparison={compared}/>}
+              <RepeatabilityPanel selected={selection} history={entries} select={selectRun} canPrepare={canPrepare} prepare={prepare?()=>{closingForDraft.current=true;prepare(selection);setParams(previous=>{const next=new URLSearchParams(previous);next.set('scenario',scenario(selection));next.delete('archive');return next;},{replace:true});dialog.current?.close();}:undefined}/>
+
               {detail.error?<Problem>{detail.error}</Problem>:detail.data?<ArchivedDetail key={detail.data.id} run={detail.data}/>:<Empty>{t('Loading recorded measurements…','Загрузка сохранённых измерений…')}</Empty>}
             </>}</div>
           </div>}

@@ -1,0 +1,60 @@
+import {describe,expect,it} from 'vitest';
+import {renderToStaticMarkup} from 'react-dom/server';
+import type {Run,Result} from './benchmark';
+import type {BenchmarkTopology} from './benchmark-topology';
+import {completeEvidence,median,recordedTopologyKey,repeatedMetrics,repetitionCohort,sameRecordedConditions,sameRequestPlan} from './benchmark-repeatability';
+import {RepeatabilityPanel} from './benchmark-repeatability-panel';
+import {english} from './i18n';
+
+const top:BenchmarkTopology={ready:true,revision:1,partition_count:1,routing_mode:'fixed',replication_targets:['b'],regions:[
+  {id:'a',role:'master',gateways:[{id:'ag1',ready:true},{id:'ag2',ready:true}],partitions:[{id:0,group_id:'a-p0',leader:'a1',replicas:[{id:'a1',role:'leader',ready:true},{id:'a2',role:'follower',ready:true}]}]},
+  {id:'b',role:'slave',gateways:[{id:'bg',ready:true}],partitions:[{id:0,group_id:'b-p0',leader:'b1',replicas:[{id:'b1',role:'leader',ready:true}]}]}
+]};
+const result:Result={mode:'direct',requests:100,success:100,errors:0,duration_ms:1000,rps:100,p50_ms:1,p95_ms:4,p99_ms:8,db_selects:100,pg_selects:100,hits:0,misses:0,hit_rate:0};
+const base:Run={id:'a'.repeat(32),state:'done',phase:'done',completed:350,total:350,settings:{scenario:'read',view:'overview',requests:100,concurrency:8,rps:100,rate_mode:'fixed',seed:42,access_pattern:'hot',network:{client_rtt_ms:4,cache_rtt_ms:4,db_rtt_ms:60,replication_rtt_ms:{b:0}}},
+  workload_plan:{trace_version:'pcg-profile-id-v1',access_pattern:'hot',requests:100,unique_profiles:80,repeat_requests:20,hot_requests:80,trace_sha256:'0123456789abcdef'.repeat(4)},
+  topology:top,results:[result,{...result,mode:'cold',p95_ms:8},{...result,mode:'warm',p95_ms:2,pg_selects:0,db_selects:0,hits:100,hit_rate:1}]};
+const next=(id:string,p95:number):Run=>({...base,id:id.repeat(32),results:base.results!.map(r=>r.mode==='warm'?{...r,p95_ms:p95}:r)});
+describe('repeatability uses demonstrated records',()=>{
+  it('only includes distinct, complete independent runs with matching actual conditions',()=>{
+    const b=next('b',3),c=next('c',5);
+    const changedWAN={...next('d',3),settings:{...base.settings,network:{...base.settings.network!,db_rtt_ms:100}}};
+    const changedTopology={...next('e',3),topology:{...top,revision:2}};
+    const legacy={...next('f',3),workload_plan:undefined};
+    const partial={...next('1',3),state:'cancelled' as const};
+    const inconsistent={...next('2',3),results:base.results!.map(r=>({...r,pg_selects:r.pg_selects+1}))};
+    expect(sameRequestPlan(base,changedWAN)).toBe(true);
+    expect(sameRecordedConditions(base,changedWAN)).toBe(false);
+    expect(sameRequestPlan(legacy,legacy)).toBe(false);
+    expect(completeEvidence(inconsistent)).toBe(false);
+    expect(completeEvidence({...base,results:[result]})).toBe(false);
+    const cohort=repetitionCohort(base,[base,b,c,changedWAN,changedTopology,legacy,partial,inconsistent]);
+    expect(cohort.map(r=>r.id)).toEqual([base.id,b.id,c.id]);
+    expect(repeatedMetrics(cohort,english).find(m=>m.key==='warm')).toMatchObject({median:3,minimum:2,maximum:5});
+    expect(median([3,5])).toBe(4);
+    expect(median([8,3,5])).toBe(5);
+    expect(median([])).toBeUndefined();
+    const html=renderToStaticMarkup(<RepeatabilityPanel selected={base} history={cohort} select={()=>{}} canPrepare prepare={()=>{}}/>);
+    expect(html).toContain('3 matching recorded runs');
+    expect(html).toContain('Median and observed range');
+    expect(html).toContain('not a pooled p95');
+    expect(html).toContain('Reuse settings');
+    expect(html).toContain('#cccccccc');
+  });
+  it('ignores topology ordering, not real membership or leader changes',()=>{
+    const reversed={...top,regions:[...top.regions].reverse().map(r=>({...r,gateways:[...r.gateways].reverse(),partitions:r.partitions.map(p=>({...p,replicas:[...p.replicas].reverse()}))}))};
+    expect(recordedTopologyKey(reversed)).toBe(recordedTopologyKey(top));
+    const replaced={...top,regions:top.regions.map(r=>({...r,partitions:r.partitions.map(p=>({...p,leader:'different'}))}))};
+    expect(recordedTopologyKey(replaced)).not.toBe(recordedTopologyKey(top));
+    expect(recordedTopologyKey({...top,ready:false})).toBeUndefined();
+  });
+  it('keeps ACK and individual regional delivery as separate repeated metrics',()=>{
+    const replication:Run={...base,id:'a'.repeat(32),settings:{...base.settings,scenario:'replication',requests:4,concurrency:1,rps:0,rate_mode:'unlimited'},completed:4,total:4,results:[],workload_plan:undefined,
+      replication_plan:{protocol:'route-observation-v2',shard_strategy:'fixed_round_robin',poll_interval_ms:20,slave_deadline_ms:5000},
+      write_ack:{attempted:4,success:4,errors:0,p50_ms:1,p95_ms:2,p99_ms:2},replication_results:[{region:'b',attempted:4,delivered:4,mismatches:0,timeouts:0,p50_ms:20,p95_ms:30,p99_ms:30}]};
+    const second={...replication,id:'c'.repeat(32),write_ack:{...replication.write_ack!,p95_ms:4},replication_results:[{...replication.replication_results![0]!,p95_ms:50}]};
+    expect(repeatedMetrics(repetitionCohort(replication,[second]),english).map(m=>[m.key,m.median])).toEqual([['ack',3],['b',40]]);
+    expect(completeEvidence({...second,replication_results:[{...second.replication_results[0]!,timeouts:1}]})).toBe(false);
+    expect(sameRequestPlan(replication,{...second,replication_plan:{...second.replication_plan!,poll_interval_ms:40}})).toBe(false);
+  });
+});

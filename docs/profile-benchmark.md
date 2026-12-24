@@ -363,3 +363,24 @@ are absent, not a zero-latency result. The exact counts remain in raw JSON
 and the downloadable offline report. Percentiles use nearest rank as before;
 see [Prometheus histogram semantics](https://prometheus.io/docs/practices/histograms/)
 and [NIST empirical CDF](https://itl.nist.gov/div898/software/dataplot/refman1/auxillar/ecdfplot.htm).
+
+### Repeatability and prepared runs
+The journal's Reuse settings action copies only the recorded experiment settings
+into an editable draft; it never starts a run or redeploys a topology. Removed
+replication targets are explicitly listed, new targets start at zero added RTT.
+The live topology is checked against the recorded snapshot before launch. The
+latest archived result for each scenario remains visible after a load generator
+restart, separately marked as historical evidence; the controls stay editable.
+
+The repeatability panel groups independent complete runs only when their actual
+ordered request fingerprints (or replication protocol and shard strategy), phase
+counts, successful responses/SQL counter checks, configured WAN links, and
+recorded topology/routing revisions, membership, leader and readiness match.
+Run IDs must differ. Legacy records without proof are not pooled. It shows
+each measured run p95, the observed minimum/maximum and the median of those p95
+values, not a pooled latency percentile, confidence interval or causal proof.
+Prefer at least three repeats; random key namespace, host/background load and
+database warm state remain uncontrolled. A/B comparisons of different WAN or
+topology may still report descriptive differences with the same proven workload;
+they do not count as repetitions of identical recorded conditions.
+See [NIST on medians](https://www.itl.nist.gov/div898/handbook/eda/section3/eda351.htm).

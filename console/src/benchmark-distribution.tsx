@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { ChartNoAxesCombined } from 'lucide-react';
 import type { Result } from './benchmark';
 import { useI18n } from './i18n';
@@ -22,6 +22,22 @@ export function LatencyDistributionPanel({results}:{results:readonly Result[]}) 
   const {t,locale}=useI18n();
   const id=useId();
   const [selected,setSelected]=useState(defaultLatencyThreshold);
+  const scroller=useRef<HTMLDivElement>(null);
+  useEffect(()=>{
+    const el=scroller.current;
+    const svg=el?.querySelector('svg');
+    if(!el||!svg)return;
+    const reveal=()=>{
+      const cursor=x(selected)*svg.getBoundingClientRect().width/width;
+      if(cursor<el.scrollLeft+18)el.scrollLeft=Math.max(0,cursor-18);
+      else if(cursor>el.scrollLeft+el.clientWidth-18)el.scrollLeft=cursor-el.clientWidth+18;
+    };
+    const observer=new ResizeObserver(reveal);
+    observer.observe(el);
+    reveal();
+    return ()=>observer.disconnect();
+  },[selected,results.length]);
+
   const rows=modes.map(mode=>({mode,d:validLatencyDistribution(results.find(r=>r.mode===mode))}));
   const hasData=rows.some(r=>r.d!==undefined);
   const fmt=(n:number,digits=2)=>n.toLocaleString(locale,{maximumFractionDigits:digits});
@@ -33,7 +49,8 @@ export function LatencyDistributionPanel({results}:{results:readonly Result[]}) 
       <div><h3 id={id}><ChartNoAxesCombined size={17} aria-hidden="true"/>{t('Latency distribution','Распределение задержек')}</h3><p>{t('Exact cumulative share of successful HTTP responses at each measured threshold.','Точная накопленная доля успешных HTTP-ответов для каждого порога.')}</p></div>
       <small>{t('Log₂ latency scale','Шкала задержки log₂')}</small>
     </header>
-    <div className="distribution-scroll" tabIndex={0} role="region" aria-label={t('Scrollable latency distribution plot','Прокручиваемый график распределения задержек')}>
+    <small className="distribution-scroll-hint">{t('Swipe or scroll to view the full scale','Прокрутите для просмотра всей шкалы')}</small>
+    <div className="distribution-scroll" ref={scroller} tabIndex={0} role="region" aria-label={t('Scrollable latency distribution plot','Прокручиваемый график распределения задержек')}>
       <svg viewBox={`0 0 ${width} ${height}`} aria-hidden="true">
         {[0,25,50,75,100].map(value=><g key={value}><line className="distribution-grid" x1={left} x2={width-right} y1={y(value)} y2={y(value)}/><text x={left-7} y={y(value)+4} textAnchor="end">{value}%</text></g>)}
         {latencyBounds.map((bound,i)=><g key={bound}><line className="distribution-grid vertical" x1={x(i)} x2={x(i)} y1={y(100)} y2={y(0)}/>{i%2===0&&<text x={x(i)} y={height-bottom+17} textAnchor="middle">{fmt(bound,3)}</text>}</g>)}

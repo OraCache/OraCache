@@ -1,7 +1,8 @@
+import { experimentScenario, recordedTopologyKey } from './benchmark-repeatability';
 import type { LatencyDistribution } from './benchmark-latency';
 import { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
-import { ArrowRight, BarChart3, Database, Play, Search, Server, Network, Monitor, Square, Gauge, LayoutDashboard, Pause, Users, MapPin, Activity } from 'lucide-react';
+import { ArrowRight, BarChart3, Database, Play, Search, Server, Network, Monitor, Square, Gauge, LayoutDashboard, Pause, Users, MapPin, Activity, History, RotateCcw } from 'lucide-react';
 import { api, message, send } from './api';
 import type { Config } from './api';
 import { Badge, Empty, Heading, Panel, Problem } from './ui';
@@ -168,6 +169,8 @@ export function BenchmarkPage({ config }: { config?: Config }) {
   const choice = params.get('scenario');
   const requestedScenario: Scenario | undefined = choice === 'replication' ? 'replication' : choice === 'read' ? 'read' : undefined;
   const hydrated = useRef(false);
+  const historyHydrated=useRef(false);
+  const [prepared,setPrepared]=useState<{source:Run;removed:string[];added:string[]}>();
   const [runs, setRuns] = useState<Partial<Record<Scenario,Run>>>({});
   const [writes,setWrites]=useState(10);
   const [topology,setTopology]=useState<BenchmarkTopology>();
@@ -197,6 +200,27 @@ export function BenchmarkPage({ config }: { config?: Config }) {
     let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
     const controller = new AbortController();
+    async function restoreRecent(epoch:number,current:Run) {
+      // Only display immutable archived evidence. Do not copy its configuration
+      // into the editable launch form unless the user chooses Reuse settings.
+      try {
+        const entries=await api<Run[]>('/benchmark/runs/history',{signal:controller.signal});
+        const latest=(['read','replication'] as const).flatMap(scenario=>{
+          if(current.state!=='idle'&&experimentScenario(current)===scenario)return [];
+          const entry=entries.find(r=>r.id&&experimentScenario(r)===scenario&&(r.state==='done'||r.state==='error'||r.state==='cancelled'));
+          return entry?.id?[{scenario,id:entry.id}]:[];
+        });
+        const restored=await Promise.allSettled(latest.map(async ({scenario,id})=>({scenario,record:await api<Run>(`/benchmark/runs/${encodeURIComponent(id)}`,{signal:controller.signal})})));
+        if(!disposed&&epoch===requestEpoch.current)setRuns(previous=>{
+          const next={...previous};
+          for(const result of restored)if(result.status==='fulfilled'&&!next[result.value.scenario])next[result.value.scenario]=result.value.record;
+          return next;
+        });
+      } catch {
+        // The journal itself reports storage/API issues; unrelated measurement
+        // controls remain available if restoring historical evidence fails.
+      }
+    }
     async function poll() {
       const epoch = requestEpoch.current;
       try {
@@ -215,6 +239,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
             }
           }
           hydrated.current = true;
+          if(!historyHydrated.current){historyHydrated.current=true;void restoreRecent(epoch,data);}
         }
       } catch (e) {
         if (!disposed && epoch === requestEpoch.current) setError(message(e));
@@ -239,6 +264,23 @@ export function BenchmarkPage({ config }: { config?: Config }) {
     void discover();
     return ()=>{disposed=true;controller.abort();clearTimeout(timer);};
   },[enabled,active]);
+  function reuseSettings(record:Run) {
+    if(settingsLocked||reading||!topology)return;
+    const saved=record.settings.network??localNetwork;
+    const targets=topology.replication_targets??[];
+    const recordedTargets=Object.keys(saved.replication_rtt_ms??{});
+    const removed=recordedTargets.filter(id=>!targets.includes(id));
+    const added=targets.filter(id=>!recordedTargets.includes(id));
+    const replicaRTT=Object.fromEntries(targets.map(id=>[id,saved.replication_rtt_ms?.[id]??0]));
+    if(experimentScenario(record)==='replication'){
+      setWrites(record.settings.requests);
+      setSettings(previous=>({...previous,network:{...localNetwork,...previous.network,replication_rtt_ms:replicaRTT}}));
+    }else{
+      setSettings({...defaultSettings,...record.settings,network:{...localNetwork,...saved,replication_rtt_ms:replicaRTT}});
+    }
+    setPrepared({source:record,removed,added});
+    setStartError('');
+  }
   async function start() {
     requestEpoch.current++;
     setStarting(true); setStartError('');
@@ -251,6 +293,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
       requestEpoch.current++;
       setRun(data);
       hydrated.current = true;
+      setPrepared(undefined);
       setRuns(previous=>({...previous,[scenario]:data}));
     } catch (e) { setStartError(message(e)); }
     finally { setStarting(false); }
@@ -289,10 +332,14 @@ export function BenchmarkPage({ config }: { config?: Config }) {
   const available=!topology||topology.ready||(!topology.regions.length&&topology.error?.includes('not configured'));
   const currentTopology=run?.state==='running'?(run.topology??topology):topology;
   const observedRun = starting ? undefined : run?.state==='running' ? run : runs[scenario];
+  const retained=observedRun?.id&&observedRun.state!=='running'&&observedRun.id!==run?.id;
+  const sourceTopology=recordedTopologyKey(prepared?.source.topology);
+  const draftTopology=recordedTopologyKey(topology);
+  const sameDraftTopology=sourceTopology!==undefined&&draftTopology!==undefined&&sourceTopology===draftTopology;
   const draft: Run = {state:'idle',phase:'idle',completed:0,total:0,results:[],settings:{...settings,scenario}};
   const diagram=<NetworkDiagram network={settings.network??localNetwork} run={observedRun} topology={currentTopology} scenario={scenario} change={network=>setSettings(s=>({...s,network}))} disabled={settingsLocked}/>;
   return <div className="stack benchmark-page">
-    <Heading title={t("Cache Benchmark", "Тестирование кэша")} caption={scenario==='replication'?t('Independent regional delivery measurements via gRPC','Независимые замеры межрегиональной доставки gRPC'):t('PostgreSQL and OraCache on the same HTTP workload','PostgreSQL и OraCache под одинаковой HTTP-нагрузкой')} icon={<BarChart3 size={24} />} action={enabled&&<><ReportButton run={observedRun}/><RunJournal current={run}/></>}/>
+    <Heading title={t("Cache Benchmark", "Тестирование кэша")} caption={scenario==='replication'?t('Independent regional delivery measurements via gRPC','Независимые замеры межрегиональной доставки gRPC'):t('PostgreSQL and OraCache on the same HTTP workload','PostgreSQL и OraCache под одинаковой HTTP-нагрузкой')} icon={<BarChart3 size={24} />} action={enabled&&<><ReportButton run={observedRun}/><RunJournal current={run} prepare={reuseSettings} canPrepare={!settingsLocked&&!reading&&!!topology}/></>}/>
     {!enabled ? <Panel title={t("Profile demo environment", "Демонстрационный стенд профилей")}><Empty>{config ? t('Benchmark services are not configured. Launch the profile demo stack to enable this page.', 'Сервисы тестирования не настроены. Запустите демонстрационный стенд профилей.') : t('Waiting for console configuration…', 'Ожидание конфигурации консоли…')}</Empty></Panel> : <>
       <div className="bench-launch">
         <div className="bench-experiment" role="group" aria-label={t('Experiment','Эксперимент')}>
@@ -314,6 +361,9 @@ export function BenchmarkPage({ config }: { config?: Config }) {
           <button type="submit" className="primary" disabled={!valid || !available || active || reading || !run || !!error}><Play size={16} aria-hidden="true"/>{active ? t('Running…', 'Выполняется…') : scenario==='replication'?t('Measure replication','Проверить репликацию'):t('Compare modes', 'Сравнить режимы')}</button>}
         </form>
         <small id="bench-concurrency-help" className="bench-concurrency-help">{scenario==='replication'?t('One write at a time; each slave is probed locally for the confirmed value. No profile/DB traffic.','Записи последовательно; каждый slave проверяется локальным чтением подтверждённого значения. Без запросов в профили и БД.'):unlimited?t('Each free slot starts another request immediately, up to 32 simultaneous requests.','Каждый свободный слот сразу отправляет следующий запрос. Не более 32 запросов одновременно.'):t('Concurrent requests = maximum in flight; total dispatch is capped at the target RPS.','Параллельные запросы — максимум одновременно. Общая частота отправки — не выше заданного RPS.')}</small>
+        {prepared&&experimentScenario(prepared.source)===scenario&&<div className="benchmark-draft-banner" role="status"><RotateCcw size={16} aria-hidden="true"/><div><strong>{t('Draft from run','Черновик из прогона')} #{prepared.source.id?.slice(0,8)}</strong><small>{t('Review and start manually.','Проверьте настройки и запустите вручную.')} {sameDraftTopology?t('Recorded topology matches the current snapshot.','Текущая топология совпадает с зафиксированной.'):t('Current topology is different or unverified; deployment is unchanged.','Текущая топология отличается или не подтверждена; развёртывание не менялось.')}
+          {prepared.removed.length>0&&` · ${t('Unavailable replication targets omitted','Недоступные направления репликации исключены')}: ${prepared.removed.join(', ')}`}
+          {prepared.added.length>0&&` · ${t('New targets at zero RTT','Новые направления с нулевой RTT')}: ${prepared.added.join(', ')}`}</small></div><button type="button" className="button" onClick={()=>setPrepared(undefined)}>{t('Dismiss','Скрыть')}</button></div>}
         {scenario==='read'&&<small id="bench-pattern-rule" className="bench-pattern-rule">{patternRule(settings.access_pattern,t)}</small>}
         {scenario==='read'&&observedRun?.workload_plan&&<WorkloadPlanSummary key={observedRun.id} plan={observedRun.workload_plan} active={observedRun.state==='running'}/>}
         {stopping&&<p className="bench-stopping" role="status">{t('Waiting for in-flight requests to finish and network delays to be cleared.','Ожидаем завершения активных запросов и сброса сетевых задержек.')}</p>}
@@ -322,6 +372,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
         {startError && <Problem>{problemText(startError, lang)}</Problem>}
         {observedRun?.error && <Problem>{problemText(observedRun.error, lang)}</Problem>}
       </div>
+      {retained&&<div className="benchmark-retained"><History size={17} aria-hidden="true"/><div><strong>{t('Recorded result','Сохранённый результат')} #{observedRun.id?.slice(0,8)}</strong><small>{t('Historical evidence, no active run. Controls and network diagram describe the current draft; results keep the original recorded configuration.','Архивный замер, активного прогона нет. Настройки и схема сети показывают текущий черновик; результаты сохраняют исходную конфигурацию.')}</small></div><Link className="button" to={`/benchmark?scenario=${scenario}&archive=${observedRun.id}`}>{t('Open record','Открыть запись')}</Link></div>}
       {scenario==='replication'?<ReplicationMonitor run={observedRun} starting={starting} network={diagram}/>:<>
         <BenchmarkMonitor run={observedRun??draft} starting={starting} network={diagram}/>
         <BenchmarkResults results={observedRun?.results??[]} run={observedRun}/>
