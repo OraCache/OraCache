@@ -49,9 +49,7 @@ Observed issues and decisions:
   arrival throughput. Compare actual completed throughput, error counts
   and latency for the same workload.
 
-All actions are local, maintain read-only capabilities of the demo, and use
-only actual measured data. Browser screenshots/test logs are generated
-locally, not committed as assets.
+All changes are local and keep the demo console's general cluster and Docker write capabilities disabled. The separate opt-in synthetic profile freshness and replication experiments explicitly perform bounded demo writes; the UI uses only actual observations. Browser screenshots/test logs are generated locally, not committed as assets.
 
 ## Interval instrumentation
 
@@ -169,3 +167,38 @@ metric lookups require the real node/region/partition labels, so a series from
 another group cannot accidentally become the selected group's value. Grafana
 health probes and grpcui capability are described independently of configured
 addresses; missing integrations have links to existing working console views.
+
+
+## Final acceptance on the local demo
+
+On 2026-12-24 the existing isolated Colima stacks were verified with actual
+Control Plane and Gateway state, not mocked topology:
+
+| Stack | Live topology | Containers | Console routes / browser views |
+| --- | --- | ---: | ---: |
+| Local profile demo (:4088) | 1 region, 1 shard, RF3, 1 Gateway | 10 | 17 / 51 |
+| Regional profile demo (:4089) | 3 regions, 2 shards each, RF1, 2 Gateways per region | 22 | 18 / 54 |
+
+Both themes and languages were exercised at 1480, 390 and 320 px. The 105
+real route/scenario views included 2400 checks of accessible control names,
+with no unnamed controls, unexpected horizontal page overflow or JavaScript
+page errors. This is a targeted browser check, not a formal WCAG conformance
+claim. Separate tests exercised live rate modes, cancellation and stale run
+IDs, WAN cleanup, matched experiments, actual regional delivery, exact exports,
+network/membership drill-down and recorded evidence after restart. The 73
+frontend unit tests, production build and ESLint passed. `make test` passed
+793 main-module, 1 protobuf-module and 26 CLI race tests; `make vet` passed.
+
+Each load generator was subsequently restarted on its existing named volume
+without restarting PostgreSQL, CP, Gateways or Storage Nodes. All eight saved
+records per stand were byte-for-byte identical through their archive API,
+including exact numeric evidence. The UI restored the latest archived results
+per scenario and the Overview continued to link their exact IDs. Both generators
+were idle, all configured proxy toxics cleared, both topologies ready, and
+synthetic profile #1 returned its original city. Only the console loopback
+ports were published; no privileged containers, host network or Docker socket
+were added to either demo. The cold-start configuration generator also passed
+36 supported / 12 rejected bounded shape combinations (render-only matrix,
+not 36 actual clusters). No claim of production load or fault coverage follows
+from these tests; see [defence guide](console/demo-defense.md) and
+[benchmark methodology](profile-benchmark.md).
