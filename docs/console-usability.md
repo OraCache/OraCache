@@ -202,3 +202,19 @@ were added to either demo. The cold-start configuration generator also passed
 not 36 actual clusters). No claim of production load or fault coverage follows
 from these tests; see [defence guide](console/demo-defense.md) and
 [benchmark methodology](profile-benchmark.md).
+
+
+The final read-only archive completeness check then opened **every one of the
+16 retained records** through the actual browser and verified both independent
+downloads: 16 exact JSON files and 16 offline HTML reports containing the exact
+JSON text, including the cancelled experiment. At 390 px every report reflowed,
+there were no external requests or scripts, and Escape returned focus to the
+journal trigger. On both real stands, invalid loopback Host/Origin, absent
+mutation Origin, non-JSON, malformed JSON, out-of-bounds requests and an
+out-of-scope synthetic profile ID returned their expected 403/415/400 statuses.
+Current experiment and history bytes were unchanged. The additional four
+Chrome tests in `benchmark-archive-completeness.spec.ts` passed without starting
+any new run. These are bounded tests of the existing local HTTP controls,
+not a penetration test or a claim that the console is safe to expose publicly.
+The lightweight browser resource smoke also confirmed the benchmark JS/CSS
+chunk is not loaded on Overview, and reduced-motion mode ran zero animations.
