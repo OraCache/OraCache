@@ -42,6 +42,7 @@ const (
 
 // Settings specifies a bounded, reproducible workload.
 type Settings struct {
+	ProfileCount  int             `json:"profile_count,omitempty"`
 	Pulse         *PulseSettings  `json:"pulse,omitempty"`
 	Scenario      string          `json:"scenario"`
 	Requests      int             `json:"requests"`
@@ -142,7 +143,11 @@ func (s Settings) defaults() (Settings, error) {
 func trace(s Settings) []int {
 	r := mathrand.New(mathrand.NewPCG(uint64(s.Seed), 0x9e3779b97f4a7c15))
 	ids := make([]int, s.Requests)
-	const population = lastBenchmarkProfile - firstBenchmarkProfile + 1
+	last := s.ProfileCount
+	if last == 0 {
+		last = lastBenchmarkProfile
+	}
+	population := last - firstBenchmarkProfile + 1
 	switch s.AccessPattern {
 	case patternDistinct:
 		// Choose without replacement; the bounded 5k requests fit 9,999 IDs.
@@ -259,17 +264,19 @@ type livePhase struct {
 
 // Run is the published snapshot of the current or most recent experiment.
 type Run struct {
-	ID              string         `json:"id,omitempty"`
-	StartedAt       string         `json:"started_at,omitempty"`
-	FinishedAt      string         `json:"finished_at,omitempty"`
-	Series          []PhaseSeries  `json:"series,omitempty"`
-	Topology        *Topology      `json:"topology,omitempty"`
-	TopologyStartAt string         `json:"topology_start_at,omitempty"`
-	TopologyEnd     *Topology      `json:"topology_end,omitempty"`
-	TopologyEndAt   string         `json:"topology_end_at,omitempty"`
-	TopologyStatus  string         `json:"topology_status,omitempty"`
-	NetworkChecks   []NetworkCheck `json:"network_checks,omitempty"`
-	Stress          *StressSummary `json:"stress,omitempty"`
+	Deployment      *DeploymentReceipt `json:"deployment,omitempty"`
+	Database        *DatabaseConfig    `json:"database,omitempty"`
+	ID              string             `json:"id,omitempty"`
+	StartedAt       string             `json:"started_at,omitempty"`
+	FinishedAt      string             `json:"finished_at,omitempty"`
+	Series          []PhaseSeries      `json:"series,omitempty"`
+	Topology        *Topology          `json:"topology,omitempty"`
+	TopologyStartAt string             `json:"topology_start_at,omitempty"`
+	TopologyEnd     *Topology          `json:"topology_end,omitempty"`
+	TopologyEndAt   string             `json:"topology_end_at,omitempty"`
+	TopologyStatus  string             `json:"topology_status,omitempty"`
+	NetworkChecks   []NetworkCheck     `json:"network_checks,omitempty"`
+	Stress          *StressSummary     `json:"stress,omitempty"`
 
 	WorkloadPlan       *WorkloadPlan      `json:"workload_plan,omitempty"`
 	ReplicationPlan    *ReplicationPlan   `json:"replication_plan,omitempty"`
@@ -305,6 +312,8 @@ type sample struct {
 
 // Service owns the run lifecycle and only accesses the profile service over HTTP.
 type Service struct {
+	deployment         *DeploymentReceipt
+	profileCount       int
 	pulse              *pulseRecorder
 	cpConn             *grpc.ClientConn
 	cp                 cp.ControlPlaneAPIClient
@@ -484,6 +493,7 @@ func (s *Service) start(ctx context.Context, settings Settings) (Run, bool) {
 	if s.run.State == "running" {
 		return s.run, false
 	}
+	settings.ProfileCount = s.profileCount
 	var ids, warmIDs []int
 	var plan *WorkloadPlan
 	if settings.Scenario == "read" {
@@ -514,7 +524,7 @@ func (s *Service) start(ctx context.Context, settings Settings) (Run, bool) {
 	runID := hex.EncodeToString(nonce[:])
 	namespace := "bench-" + runID
 	s.live = nil
-	s.run = Run{ID: runID, StartedAt: time.Now().UTC().Format(time.RFC3339Nano), State: "running", Phase: "warming_db", Total: len(warmIDs) + 3*len(ids), Settings: settings, Results: []Result{}, WorkloadPlan: plan}
+	s.run = Run{Deployment: s.deployment, ID: runID, StartedAt: time.Now().UTC().Format(time.RFC3339Nano), State: "running", Phase: "warming_db", Total: len(warmIDs) + 3*len(ids), Settings: settings, Results: []Result{}, WorkloadPlan: plan}
 	if settings.Scenario == "replication" {
 		s.run.Phase = "preparing_replication"
 		s.run.Total = settings.Requests
@@ -532,6 +542,20 @@ func (s *Service) start(ctx context.Context, settings Settings) (Run, bool) {
 	s.cancel = cancel
 	go func() {
 		defer cancel()
+		if settings.Scenario == "read" && s.profileCount > 0 {
+			d, e := s.databaseConfig(runCtx)
+			if e != nil {
+				s.finish(e)
+				return
+			}
+			s.mu.Lock()
+			s.run.Database = &d
+			s.mu.Unlock()
+			if err := s.deployment.verifyDatabase(d); err != nil {
+				s.finish(err)
+				return
+			}
+		}
 		if s.cp != nil {
 			t := s.topology(runCtx)
 			s.mu.Lock()
@@ -550,6 +574,10 @@ func (s *Service) start(ctx context.Context, settings Settings) (Run, bool) {
 				s.finish(errors.New(t.Error))
 				return
 			}
+		}
+		if err := s.deployment.verifyTopology(s.run.Topology); err != nil {
+			s.finish(err)
+			return
 		}
 		err := s.runWithNetwork(runCtx, settings, ids, warmIDs, namespace)
 		if err == nil && s.cp != nil {

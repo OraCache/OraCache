@@ -81,8 +81,9 @@ type repository interface {
 }
 
 type postgres struct {
-	db     *sql.DB
-	seeded atomic.Bool
+	db           *sql.DB
+	seeded       atomic.Bool
+	profileCount int
 }
 
 func (p *postgres) read(ctx context.Context, id int, v view) ([]byte, error) {
@@ -130,7 +131,7 @@ func (p *postgres) ready(ctx context.Context) error {
 	if err := p.db.QueryRowContext(ctx, "SELECT count(*) FROM profiles").Scan(&count); err != nil {
 		return err
 	}
-	if count != 10000 {
+	if count != fixtureCount(p.profileCount) {
 		return fmt.Errorf("unexpected seed count %d", count)
 	}
 	_, err := p.stats(ctx)
@@ -147,13 +148,14 @@ type gateway interface {
 }
 
 type service struct {
-	pulse   pulseState
-	repo    repository
-	cache   gateway
-	routes  string
-	http    *http.Client
-	selects atomic.Int64
-	manual  sync.Mutex
+	pulse        pulseState
+	profileCount int
+	repo         repository
+	cache        gateway
+	routes       string
+	http         *http.Client
+	selects      atomic.Int64
+	manual       sync.Mutex
 }
 
 var namespacePattern = regexp.MustCompile("^[a-z0-9][a-z0-9-]{0,62}$")
@@ -161,7 +163,12 @@ var namespacePattern = regexp.MustCompile("^[a-z0-9][a-z0-9-]{0,62}$")
 // Handler creates the profile API backed by a shared DB connection pool and
 // OraCache Gateway. The manual profile has single-process write semantics.
 func Handler(db *sql.DB, cache pb.CacheGatewayClient, routes string) http.Handler {
-	return (&service{repo: &postgres{db: db}, cache: cache, routes: routes, http: &http.Client{Timeout: 2 * time.Second}}).handler()
+	return HandlerWithProfileCount(db, cache, routes, 10000)
+}
+
+// HandlerWithProfileCount configures the fixture size checked by health.
+func HandlerWithProfileCount(db *sql.DB, cache pb.CacheGatewayClient, routes string, count int) http.Handler {
+	return (&service{profileCount: count, repo: &postgres{db: db, profileCount: count}, cache: cache, routes: routes, http: &http.Client{Timeout: 2 * time.Second}}).handler()
 }
 func (s *service) handler() http.Handler {
 	mux := http.NewServeMux()
@@ -169,6 +176,7 @@ func (s *service) handler() http.Handler {
 	mux.HandleFunc("GET /pulse/profiles/{id}", s.pulseProfile)
 	mux.HandleFunc("PUT /pulse/profiles/{id}", s.pulseProfile)
 	mux.HandleFunc("GET /healthz", s.health)
+	mux.HandleFunc("GET /database", s.database)
 	mux.HandleFunc("GET /stats", s.stats)
 	mux.HandleFunc("GET /profiles/{id}", s.profile)
 	mux.HandleFunc("POST /profiles/1", s.update)
@@ -261,7 +269,7 @@ func (s *service) profile(w http.ResponseWriter, r *http.Request) {
 	if v == "" {
 		v = basicView
 	}
-	if err != nil || (v != basicView && v != overviewView) || id < 1 || id > 10000 || !namespacePattern.MatchString(ns) || (mode != "direct" && mode != "cache") || (id == 1 && ns != "manual") {
+	if err != nil || (v != basicView && v != overviewView) || id < 1 || id > fixtureCount(s.profileCount) || !namespacePattern.MatchString(ns) || (mode != "direct" && mode != "cache") || (id == 1 && ns != "manual") {
 		fail(w, 400, "Invalid profile ID, mode, view or namespace")
 		return
 	}

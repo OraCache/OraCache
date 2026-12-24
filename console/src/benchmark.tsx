@@ -1,3 +1,4 @@
+import {useManagedStandGate,type DatabaseMetrics} from './benchmark-stand';
 import {PulseDashboard,type PulseWindow,type PulseResult} from './benchmark-pulse';
 import type {NetworkCheck} from './benchmark-network-evidence';
 import {NetworkObservations} from './benchmark-network-observations';
@@ -36,7 +37,7 @@ type View = 'basic' | 'overview';
 export interface NetworkSettings { client_rtt_ms: number; cache_rtt_ms: number; db_rtt_ms: number; replication_rtt_ms?: Record<string,number> }
 export type Scenario='read'|'replication'|'stress';
 export type RateMode='fixed'|'unlimited';
-interface Settings { pulse?:{write_rps:number;auto_concurrency:boolean}; scenario?:Scenario; rate_mode?:RateMode; requests: number; concurrency: number; rps: number; seed: number; view: View; access_pattern?:AccessPattern; network?: NetworkSettings; stress?:StressSettings }
+interface Settings { profile_count?:number; pulse?:{write_rps:number;auto_concurrency:boolean}; scenario?:Scenario; rate_mode?:RateMode; requests: number; concurrency: number; rps: number; seed: number; view: View; access_pattern?:AccessPattern; network?: NetworkSettings; stress?:StressSettings }
 export const localNetwork: NetworkSettings = {client_rtt_ms:0,cache_rtt_ms:0,db_rtt_ms:0};
 export const networkPresets = {
   local: localNetwork,
@@ -72,7 +73,10 @@ export interface Result { pulse?:PulseResult;
 export interface LiveMeasurement { pulse?:PulseResult; mode: Mode; completed: number; success: number; errors: number; elapsed_ms: number; rps: number; p95_ms: number; hits?: number; misses?: number; db_selects?: number }
 export interface PhaseWindow { readonly pulse?:PulseWindow; readonly start_ms:number; readonly end_ms:number; readonly completed:number; readonly success:number; readonly errors:number; readonly rps:number; readonly p50_ms?:number; readonly p95_ms?:number; readonly p99_ms?:number; readonly hits:number; readonly misses:number; readonly response_selects:number }
 export interface PhaseSeries { readonly mode:Mode; readonly interval_ms:number; readonly partial:boolean; readonly windows:readonly PhaseWindow[] }
+export interface DeploymentReceipt {readonly receipt_id:string;readonly source_revision:string;readonly source_dirty:boolean;readonly requested:{readonly regions:number;readonly partitions:number;readonly replicas:number;readonly gateways:number;readonly profile_count:number;readonly shared_buffers_mb:number}}
 export interface Run {
+  readonly deployment?:DeploymentReceipt;
+  readonly database?: DatabaseMetrics;
   readonly id?:string; readonly started_at?:string; readonly finished_at?:string; readonly series?:readonly PhaseSeries[];
   readonly cancel_requested?:boolean; readonly network_checks?:readonly NetworkCheck[];
   state: 'idle' | 'running' | 'done' | 'error' | 'cancelled'; phase: string; completed: number; total: number;
@@ -208,7 +212,8 @@ export function BenchmarkPage({ config }: { config?: Config }) {
   const [profile, setProfile] = useState<{ value: unknown; source: string; selects: string; view: View; id:number; bodyBytes:number; cacheKey?:string; region?:string }>();
   const [profileError, setProfileError] = useState('');
   const active = starting || run?.state === 'running';
-  const settingsLocked=active||!run||!!error;
+  const standGate=useManagedStandGate();
+  const settingsLocked=active||!run||!!error||standGate.blocked;
   const measuredScenario: Scenario = run ? experimentScenario(run) : 'read';
   const scenario: Scenario = run?.state === 'running' ? measuredScenario : requestedScenario ?? measuredScenario;
   const setScenario = (value: Scenario) => setParams(previous => {
@@ -323,7 +328,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
       const requestedNetwork=settings.network??localNetwork;
       const data = await send<Run>('/benchmark/runs', scenario==='stress'?{scenario:'stress',stress:stressSettings,network:localNetwork}:scenario==='replication'?
         {...settings,pulse:undefined,scenario,requests:writes,concurrency:1,rate_mode:'unlimited',rps:0,network:{...localNetwork,replication_rtt_ms:requestedNetwork.replication_rtt_ms}}:
-        {...settings,scenario,pulse:settings.rate_mode==='unlimited'?{auto_concurrency:false,write_rps:0}:settings.pulse??{auto_concurrency:true,write_rps:0},rps:settings.rate_mode==='unlimited'?0:settings.rps});
+        httpBenchmarkRequest);
 
       requestEpoch.current++;
       setRun(data);
@@ -345,7 +350,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
     }
   }
   async function inspect() {
-    if(active||reading||freshnessBusy)return;
+    if(active||reading||freshnessBusy||standGate.blocked)return;
     setReading(true); setProfileError(''); setProfile(undefined);
     try {
       const res = await fetch(`/api/v1/benchmark/profiles/${profileID}?mode=${mode}&view=${profileView}`);
@@ -365,7 +370,8 @@ export function BenchmarkPage({ config }: { config?: Config }) {
   const canReplicate=!!topology?.ready && topology.regions.length>=2;
   const valid = scenario==='stress'?!!topology?.ready&&validStressSettings(stressSettings,topology.regions.map(r=>r.id)):(scenario==='replication'?canReplicate && Number.isInteger(writes)&&writes>=1&&writes<=100:
     (unlimited||(!settings.pulse||(Number.isInteger(settings.pulse.write_rps)&&settings.pulse.write_rps>=0&&settings.pulse.write_rps<=2000&&settings.rps+settings.pulse.write_rps>0&&settings.requests<=300*(settings.rps+settings.pulse.write_rps)))) && patterns.includes(settings.access_pattern??'hot') && controls.every(c => (c.key==='rps' && unlimited) || Number.isInteger(settings[c.key]) && settings[c.key] >= (c.key==='rps'&&settings.pulse?0:c.min) && settings[c.key] <= c.max)) && (scenario==='replication'?validReplicationNetwork(settings.network??localNetwork):validNetwork(settings.network??localNetwork));
-  const available=!topology||topology.ready||(!topology.regions.length&&topology.error?.includes('not configured'));
+  const httpBenchmarkRequest={...settings,profile_count:undefined,network:{...settings.network??localNetwork,replication_rtt_ms:undefined},scenario:'read' as const,pulse:settings.rate_mode==='unlimited'?{auto_concurrency:false,write_rps:0}:settings.pulse??{auto_concurrency:true,write_rps:0},rps:settings.rate_mode==='unlimited'?0:settings.rps};
+  const available=!standGate.blocked&&(!topology||topology.ready||(!topology.regions.length&&topology.error?.includes('not configured')));
   const currentTopology=run?.state==='running'?(run.topology??topology):topology;
   const observedRun = starting ? undefined : run?.state==='running' ? run : runs[scenario];
   const retained=observedRun?.id&&observedRun.state!=='running'&&observedRun.id!==run?.id;
@@ -419,7 +425,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
         {observedRun?.error && <Problem>{problemText(observedRun.error, lang)}</Problem>}
       </section>
       <div className="bench-instrument cockpit-instrument-shell">
-        {scenario==='read'?<PulseDashboard run={observedRun} draft={draft} settingsLink={()=>{if(networkDrawer.current){networkDrawer.current.open=true;networkDrawer.current.scrollIntoView({block:'start'});networkDrawer.current.querySelector('summary')?.focus();}}}/>:<CockpitInstrument scenario={scenario} run={observedRun} draft={draft} starting={starting}/>}
+        {scenario==='read'?<PulseDashboard run={observedRun} draft={draft} standLocked={active||reading||freshnessBusy} benchmarkRequest={scenario==='read'&&valid?httpBenchmarkRequest:undefined} settingsLink={()=>{if(networkDrawer.current){networkDrawer.current.open=true;networkDrawer.current.scrollIntoView({block:'start'});networkDrawer.current.querySelector('summary')?.focus();}}}/>:<CockpitInstrument scenario={scenario} run={observedRun} draft={draft} starting={starting}/>}
         {retained&&<div className="benchmark-retained cockpit-retained"><History size={17} aria-hidden="true"/><div><strong>{t('Recorded result','Сохранённый результат')} #{observedRun.id?.slice(0,8)}</strong><small>{t('Results from history; controls are the next-run draft.','Результаты из журнала; настройки относятся к следующему прогону.')}</small></div><Link className="button" to={`/benchmark?scenario=${scenario}&archive=${observedRun.id}`}>{t('Open record','Открыть запись')}</Link></div>}
       </div>
       {scenario==='read'?<details ref={networkDrawer} className="bench-disclosure"><summary>{t('Topology settings and diagnostics','Настройки топологии и диагностика')}</summary>{diagram}</details>:(      <div className="cockpit-flow-deck">
@@ -457,10 +463,10 @@ export function BenchmarkPage({ config }: { config?: Config }) {
       {scenario!=='stress'&&<>
       <details className="bench-disclosure"><summary><span>{t('Inspect a profile','Просмотр профиля')}</span><small>{t('Manual HTTP request','Ручной HTTP-запрос')}</small></summary>
         <form className="benchmark-profile" onSubmit={e => { e.preventDefault(); void inspect(); }}>
-          <label>{t("Profile ID", "ID профиля")}<input type="number" min={1} max={10000} required value={Number.isNaN(profileID) ? '' : profileID} disabled={active || reading || freshnessBusy} onChange={e => setProfileID(e.target.valueAsNumber)} /></label>
+          <label>{t("Profile ID", "ID профиля")}<input type="number" min={1} max={standGate.profileCount} required value={Number.isNaN(profileID) ? '' : profileID} disabled={active || reading || freshnessBusy} onChange={e => setProfileID(e.target.valueAsNumber)} /></label>
           <label>{t("Profile view", "Вид профиля")}<select value={profileView} disabled={active || reading || freshnessBusy} onChange={e => setProfileView(e.target.value as View)}><option value="overview">{t("Profile overview", "Расширенный профиль")}</option><option value="basic">{t("Basic profile", "Базовый профиль")}</option></select></label>
           <label>{t("Read path", "Путь чтения")}<select value={mode} disabled={active || reading || freshnessBusy} onChange={e => setMode(e.target.value as 'direct' | 'cache')}><option value="direct">{t("Direct PostgreSQL", "Напрямую в PostgreSQL")}</option><option value="cache">{t("Via OraCache", "Через OraCache")}</option></select></label>
-          <button disabled={active || reading || freshnessBusy || !run || !!error || !Number.isInteger(profileID) || profileID < 1 || profileID > 10000}><Search size={16} />{t("Read profile", "Прочитать профиль")}</button>
+          <button disabled={active || reading || freshnessBusy || !run || !!error || !Number.isInteger(profileID) || profileID < 1 || profileID > standGate.profileCount||standGate.blocked}><Search size={16} />{t("Read profile", "Прочитать профиль")}</button>
         </form>
         <p className="benchmark-note benchmark-profile-note">{t("Manual cache reads use their own namespace. Repeat a read to observe MISS → HIT. Inspection is disabled during comparison to keep database counts isolated.", "Ручные чтения используют отдельное пространство ключей. Повторите чтение для перехода MISS → HIT. Просмотр отключён во время сравнения для чистоты счётчиков БД.")}</p>
         {profileError && <Problem>{problemText(profileError, lang)}</Problem>}

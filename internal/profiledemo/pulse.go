@@ -13,7 +13,7 @@ import (
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 )
 
-// Pulse uses its own mutable copy; the 10,000 original profiles, the manual
+// Pulse uses its own mutable copy; the original synthetic profiles, the manual
 // inspector, and all user-defined data remain untouched even after a crash.
 type pulseKey struct{}
 type pulseCounts struct{ Select, Update, Get, Fill, Invalidate int }
@@ -47,15 +47,30 @@ func (p *postgres) preparePulse(ctx context.Context) error {
 		return e
 	}
 	defer tx.Rollback()
-	if _, e = tx.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS pulse_profiles (LIKE profiles INCLUDING ALL)"); e != nil {
+	// Legacy stand upgrade: create the full mutable copy once, then restore
+	// only written rows. New managed datasets prepare this table at init.
+	var exists bool
+	if e = tx.QueryRowContext(ctx, "SELECT to_regclass('pulse_profiles') IS NOT NULL").Scan(&exists); e != nil {
 		return e
 	}
-	// Seed once, then only restore rows changed by previous measured phases.
-	if _, e = tx.ExecContext(ctx, `INSERT INTO pulse_profiles AS dst SELECT * FROM profiles WHERE id>=2 ON CONFLICT(id) DO UPDATE SET city=EXCLUDED.city WHERE dst.city IS DISTINCT FROM EXCLUDED.city`); e != nil {
+	if !exists {
+		if _, e = tx.ExecContext(ctx, "CREATE TABLE pulse_profiles (LIKE profiles INCLUDING ALL)"); e != nil {
+			return e
+		}
+		if _, e = tx.ExecContext(ctx, "INSERT INTO pulse_profiles SELECT * FROM profiles WHERE id>=2"); e != nil {
+			return e
+		}
+	}
+	if _, e = tx.ExecContext(ctx, "CREATE INDEX IF NOT EXISTS pulse_profiles_changed_idx ON pulse_profiles(id) WHERE city LIKE 'Pulse %'"); e != nil {
 		return e
 	}
-	if _, e = tx.ExecContext(ctx, "ANALYZE pulse_profiles"); e != nil {
+	if _, e = tx.ExecContext(ctx, "UPDATE pulse_profiles dst SET city=src.city FROM profiles src WHERE dst.city LIKE 'Pulse %' AND dst.id=src.id"); e != nil {
 		return e
+	}
+	if !exists {
+		if _, e = tx.ExecContext(ctx, "ANALYZE pulse_profiles"); e != nil {
+			return e
+		}
 	}
 	return tx.Commit()
 }
@@ -103,7 +118,7 @@ func (s *service) pulseProfile(w http.ResponseWriter, r *http.Request) {
 	ns, mode, v := q.Get("namespace"), q.Get("mode"), view(q.Get("view"))
 	id, e := strconv.Atoi(r.PathValue("id"))
 	repo, ok := s.repo.(pulseRepository)
-	if !ok || e != nil || id < 2 || id > 10000 || !pulseNamespace.MatchString(ns) || (v != basicView && v != overviewView) || (mode != "direct" && mode != "cache") {
+	if !ok || e != nil || id < 2 || id > fixtureCount(s.profileCount) || !pulseNamespace.MatchString(ns) || (v != basicView && v != overviewView) || (mode != "direct" && mode != "cache") {
 		fail(w, 400, "Invalid benchmark profile")
 		return
 	}

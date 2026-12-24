@@ -32,7 +32,7 @@ export function sameRequestPlan(a:Run,b:Run):boolean {
   }
   const x=a.settings,y=b.settings;
   return readPlanProven(a)&&readPlanProven(b)&&a.workload_plan!.trace_version===b.workload_plan!.trace_version&&a.workload_plan!.trace_sha256===b.workload_plan!.trace_sha256&&
-    !!x.pulse===!!y.pulse && x.pulse?.write_rps===y.pulse?.write_rps && x.pulse?.auto_concurrency===y.pulse?.auto_concurrency && x.view===y.view&&(x.access_pattern??'hot')===(y.access_pattern??'hot')&&x.seed===y.seed&&x.concurrency===y.concurrency&&
+    (x.profile_count??10000)===(y.profile_count??10000) && !!x.pulse===!!y.pulse && x.pulse?.write_rps===y.pulse?.write_rps && x.pulse?.auto_concurrency===y.pulse?.auto_concurrency && x.view===y.view&&(x.access_pattern??'hot')===(y.access_pattern??'hot')&&x.seed===y.seed&&x.concurrency===y.concurrency&&
     (x.rate_mode??'fixed')===(y.rate_mode??'fixed')&&x.rps===y.rps;
 }
 
@@ -92,6 +92,14 @@ function networkKey(run:Run):string|undefined {
 
 export function sameRecordedConditions(a:Run,b:Run):boolean {
   if(!sameRequestPlan(a,b)||!completeEvidence(a)||!completeEvidence(b)||networkEvidence(a)!==networkEvidence(b)||a.topology_status!==b.topology_status)return false;
+  if (!!a.deployment!==!!b.deployment) return false;
+  if (a.deployment&&b.deployment&&(a.deployment.source_revision!==b.deployment.source_revision||a.deployment.source_dirty!==b.deployment.source_dirty||a.deployment.source_dirty&&a.deployment.receipt_id!==b.deployment.receipt_id)) return false;
+  if (experimentScenario(a)==='read') {
+    // Older runs have no observed database configuration. They can still be
+    // compared with one another, but cannot prove they match a known setup.
+    if (!!a.database!==!!b.database) return false;
+    if (a.database && b.database && (a.database.profile_count!==b.database.profile_count || a.database.shared_buffers_bytes!==b.database.shared_buffers_bytes)) return false;
+  }
   const topology=recordedTopologyKey(a.topology),network=networkKey(a);
   return topology!==undefined&&network!==undefined&&topology===recordedTopologyKey(b.topology)&&network===networkKey(b);
 }

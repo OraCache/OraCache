@@ -170,6 +170,21 @@ function runContext(run:Run,f:Formats):string {
     ...(!native?[
     [t('Concurrent requests','Параллельных запросов'),s.pulse?.auto_concurrency?t('Automatic · up to 256','Авто · до 256'):s.concurrency],[t('Rate mode','Режим нагрузки'),replication?t('Sequential writes','Последовательные записи'):s.rate_mode==='unlimited'?t('Unlimited, bounded concurrency','Без лимита RPS, ограничение параллельностью'):`${s.rps} RPS · ${t('dispatch cap','предел отправки')}`],['Seed',s.seed],
         ] as const:[]),
+    ...(run.deployment?[
+      [t('Deployment receipt','ID развёртывания'),run.deployment.receipt_id],
+      [t('Source revision at build','Ревизия исходников сборки'),run.deployment.source_revision+(run.deployment.source_dirty?' · '+t('local modifications','локальные изменения'):'')],
+      [t('Requested topology','Запрошенная топология'),`${run.deployment.requested.regions} R × ${run.deployment.requested.partitions} S × RF ${run.deployment.requested.replicas} · ${run.deployment.requested.gateways} GW/R`],
+      [t('Requested PostgreSQL','Запрошенный PostgreSQL'),`${run.deployment.requested.profile_count} · ${run.deployment.requested.shared_buffers_mb} MiB`],
+      [t('Source vs observed','Источники метрик'),t('Requested geometry is from the controller; actual topology and database observations are recorded separately.','Запрошенная схема от контроллера; фактические топология и параметры БД ниже.')],
+    ] as const:[]),
+    ...(run.database?[
+      [t('Profile fixture (observed)','Профилей (измерено)'),run.database.profile_count],
+      [t('PostgreSQL database size (MiB)','Размер БД PostgreSQL (МиБ)'),n(run.database.database_bytes/1048576,2)],
+      [t('PostgreSQL shared_buffers (MiB)','shared_buffers PostgreSQL (МиБ)'),n(run.database.shared_buffers_bytes/1048576,2)],
+      [t('Buffer / database ratio','Буферы / размер БД'),n(run.database.buffers_to_database_ratio*100,1)+'%'],
+      [t('Buffer interpretation','Интерпретация буферов'),t('Database buffers, not OS page cache or physical I/O.','Буферы базы данных, не файловый кэш ОС и не физический диск.')],
+    ] as const:[]),
+    [t('Configured network','Настроенная сеть'),t('Added RTT is emulated locally, not geographic latency.','Добавленная RTT эмулируется локально, не географическая задержка.')],
     [t('Network verification','Проверка сетевых настроек'),networkEvidenceLabel(run,t)],
     [t('Topology observation','Наблюдение топологии'),run.topology?topologyObservationLabel(run,t):'—'],
     [t('Start topology observed (UTC)','Начальный снимок (UTC)'),run.topology_start_at],[t('End topology observed (UTC)','Конечный снимок (UTC)'),run.topology_end_at],

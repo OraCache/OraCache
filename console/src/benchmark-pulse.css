@@ -26,3 +26,43 @@
  .pulse-page .cockpit-settings .benchmark-form>.primary,.pulse-page .cockpit-settings .benchmark-form>.bench-stop{flex:1 1 135px}
  .pulse-page .cockpit-settings .benchmark-form .pulse-more{flex:1 1 100%}
 }
+
+/* The dark console uses warm charcoal and ember orange throughout the shell.
+   Keep the Pulse topology on those same surfaces; reserve cyan for reads,
+   orange for writes/cold phase, and green for the warm phase. */
+:root:not([data-theme="light"]) .pulse-board {
+  --aqua: #60c5e1;
+  --violet: var(--accent);
+  --bg: var(--canvas);
+  --plate: var(--panel);
+  --fg: var(--text);
+  --sub: var(--muted);
+  --edge: var(--line);
+}
+:root:not([data-theme="light"]) .pulse-board .phase-direct { --line-color: #60c5e1; }
+:root:not([data-theme="light"]) .pulse-board .phase-cold { --line-color: var(--accent); }
+:root:not([data-theme="light"]) .pulse-board .phase-warm { --line-color: var(--green); }
+:root:not([data-theme="light"]) .pulse-map {
+  background: radial-gradient(ellipse at 12% 45%,color-mix(in srgb,var(--aqua) 5%,transparent),transparent 40%),
+              radial-gradient(ellipse at 94% 74%,var(--accent-wash),transparent 42%),var(--canvas);
+  border-color:var(--line);
+}
+:root:not([data-theme="light"]) .pulse-node,
+:root:not([data-theme="light"]) .pulse-service {
+  background:var(--panel);
+  border-color:var(--line);
+  box-shadow:0 6px 14px var(--shadow);
+}
+:root:not([data-theme="light"]) .pulse-node.generator {border-color:color-mix(in srgb,var(--aqua) 50%,var(--line));}
+:root:not([data-theme="light"]) .pulse-node.cache-node {border-color:var(--accent-line);}
+:root:not([data-theme="light"]) .pulse-node.cache-node h3 svg {color:var(--accent);}
+:root:not([data-theme="light"]) .pulse-service svg {color:var(--muted);}
+:root:not([data-theme="light"]) .pulse-link {background:var(--panel);border-color:var(--line);}
+:root:not([data-theme="light"]) .pulse-wires {stroke:var(--control-line);filter:none;opacity:.8;}
+:root:not([data-theme="light"]) .pulse-map[data-live=true] .pulse-wires path[data-traffic=true] {stroke:var(--accent);opacity:1;}
+:root:not([data-theme="light"]) .pulse-dial {--dial-ink:#60c5e1;--dial-edge:#a4ddeb;}
+:root:not([data-theme="light"]) .pulse-dial.write {--dial-ink:var(--accent);--dial-edge:var(--accent-hover);}
+:root:not([data-theme="light"]) .pulse-dial .track {stroke:var(--line);}
+:root:not([data-theme="light"]) .pulse-filters button[aria-pressed=true] {background:var(--accent-wash);border-color:var(--accent-line);}
+:root:not([data-theme="light"]) .pulse-results>header h3 svg,
+:root:not([data-theme="light"]) .pulse-mark svg {color:var(--accent);}

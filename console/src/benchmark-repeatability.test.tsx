@@ -87,3 +87,15 @@ it('classifies native stress separately and excludes it from relative comparison
   expect(repetitionCohort(native,[base,native])).toEqual([]);
   expect(repeatedMetrics([native,native],english)).toEqual([]);
 });
+
+it('does not pool latency measurements with different database buffer configurations',()=>{
+  const d={profile_count:10000,database_bytes:126*1048576,shared_buffers_bytes:128*1048576,buffers_to_database_ratio:128/126};
+  const known:Run={...base,settings:{...base.settings,profile_count:10000},database:d};
+  const smaller:Run={...known,database:{...d,shared_buffers_bytes:32*1048576,buffers_to_database_ratio:32/126}};
+  const larger:Run={...known,settings:{...known.settings,profile_count:100000},database:{...d,profile_count:100000}};
+  expect(sameRequestPlan(known,smaller)).toBe(true);
+  expect(sameRecordedConditions(known,smaller)).toBe(false);
+  expect(sameRecordedConditions(known,known)).toBe(true);
+  expect(sameRecordedConditions(known,base)).toBe(false);
+  expect(sameRequestPlan(known,larger)).toBe(false);
+});

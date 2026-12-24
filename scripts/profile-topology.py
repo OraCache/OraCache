@@ -2,6 +2,7 @@
 """Cold-start an isolated, bounded OraCache profile benchmark topology."""
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -28,7 +29,12 @@ def gateway(region, i):
     name = f"gw-{region}-{i}"
     return {"id": name, "address": f"{name}:28080", "routes": f"http://{name}:9466/routes"}
 
-def config(regions, partitions, replicas, gateways, port=4089, state=STATE):
+def config(regions, partitions, replicas, gateways, port=4089, state=STATE, *, project=PROJECT, profile_count=10000, shared_buffers_mb=None):
+    if profile_count not in (10000,100000,1000000) or shared_buffers_mb not in (None,16,32,64,128,256):
+        raise ValueError("unsupported dataset size or shared_buffers")
+    cache_image = project + "-cache:local"
+    profile_image = project + "-demo:local"
+    db_volume = "profiles-db" if project == PROJECT and profile_count == 10000 else f"profiles-db-{profile_count}"
     validate(regions, partitions, replicas, gateways, port)
     names = [f"region-{chr(97+i)}" for i in range(regions)]
     regional = {r: [gateway(r,k+1) for k in range(gateways)] for r in names}
@@ -41,7 +47,7 @@ def config(regions, partitions, replicas, gateways, port=4089, state=STATE):
     def mount(file, target):
         return f"{state / file}:{target}:ro"
     def app(command, nets):
-        return {"image": CACHE_IMAGE, "pull_policy":"never", "command": command,
+        return {"image": cache_image, "pull_policy":"never", "command": command,
                 "networks":nets, "depends_on":["cp-api"]}
     cp_service = app(["/cp-api","--config=/fixture.json","--listen=0.0.0.0:28081",
                       "--metrics-listen=0.0.0.0:9464"], ["control","receiver"])
@@ -91,27 +97,27 @@ def config(regions, partitions, replicas, gateways, port=4089, state=STATE):
         {"name":"cache","listen":"0.0.0.0:28080","upstream":primary["address"],"enabled":True},
         {"name":"db","listen":"0.0.0.0:15432","upstream":"postgres:5432","enabled":True},
     ]
-    services["postgres"] = {"image":"postgres:16-alpine","environment":{"POSTGRES_USER":"profiles","POSTGRES_PASSWORD":"profiles","POSTGRES_DB":"profiles"},
-      "command":["postgres","-c","shared_preload_libraries=pg_stat_statements"],
-      "volumes":["profiles-db:/var/lib/postgresql/data",str(ROOT/"configs/profile-demo/init.sql")+":/docker-entrypoint-initdb.d/10-profiles.sql:ro"],
+    services["postgres"] = {"image":"postgres:16-alpine","environment":{"POSTGRES_USER":"profiles","POSTGRES_PASSWORD":"profiles","POSTGRES_DB":"profiles","PROFILE_COUNT":str(profile_count)},
+      "command":["postgres","-c","shared_preload_libraries=pg_stat_statements"] + (["-c",f"shared_buffers={shared_buffers_mb}MB"] if shared_buffers_mb is not None else []),
+      "volumes":[f"{db_volume}:/var/lib/postgresql/data",str(ROOT/"configs/profile-demo/init.sql")+":/docker-entrypoint-initdb.d/10-profiles.sql:ro"],
       "networks":["control"],"healthcheck":{"test":["CMD-SHELL","pg_isready -U profiles -d profiles -h 127.0.0.1"],"interval":"2s","timeout":"2s","retries":45}}
     services["oracache-network"] = proxy("toxiproxy.json",["control"])
     def demo(binary, env, deps, listen, nets):
-        return {"image":PROFILE_IMAGE,"build":{"context":str(ROOT),"dockerfile":"Dockerfile.profiles"},
+        return {"image":profile_image,"build":{"context":str(ROOT),"dockerfile":"Dockerfile.profiles"},
                 "command":[binary],"environment":env,"depends_on":deps, "networks":nets,"read_only":True,
                 "cap_drop":["ALL"],"security_opt":["no-new-privileges:true"],"healthcheck":{
                   "test":["CMD","wget","-q","-O","/dev/null",f"http://127.0.0.1:{listen}/healthz"],
                   "interval":"2s","timeout":"3s","retries":45}}
     services["oracache-profiles"] = demo("/oracache-profiles",
         {"DB_DSN":"postgres://profiles:profiles@oracache-network:15432/profiles?sslmode=disable",
-         "GATEWAY_ADDR":"oracache-network:28080","GATEWAY_ROUTES":primary["routes"],"LISTEN":":8080"},
+         "GATEWAY_ADDR":"oracache-network:28080","GATEWAY_ROUTES":primary["routes"],"LISTEN":":8080","PROFILE_COUNT":str(profile_count)},
         {"postgres":{"condition":"service_healthy"},"oracache-network":{"condition":"service_healthy"},primary["id"]:{"condition":"service_started"}},
          8080,["control"])
     deps = {"oracache-profiles":{"condition":"service_healthy"}}
     deps.update({n:{"condition":"service_healthy"} for n in services if n.startswith("repl-proxy-")})
     services["oracache-load"] = demo("/oracache-load",
         {"PROFILE_URL":"http://oracache-network:18080","PROFILE_CONTROL_URL":"http://oracache-profiles:8080",
-         "TOXIPROXY_URL":"http://oracache-network:8474","LISTEN":":8081",
+         "TOXIPROXY_URL":"http://oracache-network:8474","LISTEN":":8081","PROFILE_COUNT":str(profile_count),
          "BENCHMARK_REGIONAL_GATEWAYS":json.dumps(regional,separators=(",",":")),
          "BENCHMARK_REPLICATION_PROXIES":json.dumps(proxies,separators=(",",":")),
          "BENCHMARK_CP_ADDR":"cp-api:28081","BENCHMARK_JOURNAL_PATH":"/journal/runs.json"},deps,8081,["control","receiver"])
@@ -126,19 +132,24 @@ def config(regions, partitions, replicas, gateways, port=4089, state=STATE):
         "depends_on":{"oracache-load":{"condition":"service_healthy"}},"networks":["control","receiver"],"ports":[f"127.0.0.1:{port}:4080"],
         "read_only":True,"cap_drop":["ALL"],"security_opt":["no-new-privileges:true"],"tmpfs":["/state:uid=65532,gid=65532,mode=0700"],
         "healthcheck":{"test":["CMD","wget","-q","-O","/dev/null","http://127.0.0.1:4080/healthz"],"interval":"2s","timeout":"3s","retries":30}}
-    manifest = {"name":PROJECT,"services":services,"networks":{"control":{},"sender":{},"receiver":{}},
-                "volumes":{"profiles-db":{},"benchmark-journal":{}}}
+    manifest = {"name":project,"services":services,"networks":{"control":{},"sender":{},"receiver":{}},
+                "volumes":{db_volume:{},"benchmark-journal":{}}}
     return manifest,files,regional
 
 def shell(cmd, **kw):
     return subprocess.run(cmd, check=True, text=True, **kw)
 
-def write_files(manifest, files, state):
+def write_files(manifest, files, state, *, private=False):
     state.mkdir(parents=True,exist_ok=True)
     for name,value in {**files,"compose.json":manifest}.items():
         target = state/name
         temporary = target.with_suffix(".tmp")
-        temporary.write_text(json.dumps(value,indent=2)+"\n")
+        if private:
+            fd=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o600)
+            with os.fdopen(fd,"w") as out:
+                os.fchmod(out.fileno(),0o600)
+                out.write(json.dumps(value,indent=2)+"\n")
+        else:temporary.write_text(json.dumps(value,indent=2)+"\n")
         temporary.replace(target)
 
 def matches_expected_topology(data, regional, partitions, replicas):

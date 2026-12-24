@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -39,6 +41,28 @@ func enabled(name string) bool {
 	return err == nil && value
 }
 
+// Managed stand writes must pass the host controller's admission lock. The
+// loopback backend is independently published for transport, but an ordinary
+// browser cannot bypass the controller while a topology is being changed.
+func standControl(next http.Handler, token string) http.Handler {
+	if token == "" {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			values := r.Header.Values("X-OraCache-Stand-Control")
+			if len(values) != 1 || subtle.ConstantTimeCompare([]byte(values[0]), []byte(token)) != 1 {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte("{\"error\":\"Managed stand writes must use the local controller\"}\n"))
+				return
+			}
+			r.Header.Del("X-OraCache-Stand-Control")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
 func run(ctx context.Context) error {
 	mode := getenv("CONSOLE_MODE", "console")
 	token := os.Getenv("CONSOLE_PROVISIONER_TOKEN")
@@ -85,6 +109,13 @@ func run(ctx context.Context) error {
 		handler, err = server.Handler(console.Assets(getenv("CONSOLE_ASSETS", "console/dist")))
 		if err != nil {
 			return err
+		}
+		if controlToken := os.Getenv("CONSOLE_STAND_CONTROL_TOKEN"); controlToken != "" {
+			decoded, err := hex.DecodeString(controlToken)
+			if err != nil || len(decoded) != 32 {
+				return errors.New("invalid stand control token")
+			}
+			handler = standControl(handler, controlToken)
 		}
 		workerCtx, stopWorker := context.WithCancel(ctx)
 		done := make(chan struct{})

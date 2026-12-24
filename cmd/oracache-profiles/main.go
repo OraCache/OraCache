@@ -42,7 +42,11 @@ func run() error {
 		return errors.New("invalid Gateway configuration")
 	}
 	defer conn.Close()
-	h := profiledemo.Handler(db, pb.NewCacheGatewayClient(conn), getenv("GATEWAY_ROUTES", "http://api-gateway:9466/routes"))
+	count, err := profiledemo.ParseProfileCount(os.Getenv("PROFILE_COUNT"))
+	if err != nil {
+		return err
+	}
+	h := profiledemo.HandlerWithProfileCount(db, pb.NewCacheGatewayClient(conn), getenv("GATEWAY_ROUTES", "http://api-gateway:9466/routes"), count)
 	srv := http.Server{Addr: getenv("LISTEN", ":8080"), Handler: h, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 8 * time.Second, WriteTimeout: 8 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

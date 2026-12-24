@@ -5,6 +5,7 @@ import type {Run,PhaseWindow} from './benchmark';
 import {phaseLabel} from './benchmark-chart-utils';
 import {useI18n} from './i18n';
 import './benchmark-pulse.css';
+import {StandManager,DatabaseFacts,type HTTPBenchmarkRequest} from './benchmark-stand';
 
 export interface PulseOp{sent:number;success:number;errors:number;late:number;capacity:number;p50_ms?:number;p95_ms?:number;p99_ms?:number}
 export interface PulseCounts{select:number;update:number;get:number;fill:number;invalidate:number}
@@ -20,7 +21,7 @@ function Dial({label,n,unit,limit,target,write=false}:{label:string;n?:number;un
  <path className="track" d="M22 82 A46 46 0 1 1 102 82"/><path className="arc" d="M22 82 A46 46 0 1 1 102 82" pathLength="100" stroke={'url(#'+id+')'} strokeDasharray={fill*100+' 101'} opacity={fill>0?1:0}/></svg>
  <div className="pulse-reading"><b>{value}</b><small>{unit}</small></div><strong>{label}</strong>{target!==undefined&&<span className="pulse-target">{t('target','цель')} {target.toLocaleString(locale)}</span>}</div>
 }
-function Node({kind,title,icon,children}:{kind:string;title:string;icon:ReactNode;children:ReactNode}){return <article className={'pulse-node '+kind}><h3>{icon}{title}</h3><div className="pulse-pair">{children}</div></article>}
+function Node({kind,title,icon,children,action}:{kind:string;title:string;icon:ReactNode;children:ReactNode;action?:ReactNode}){return <article className={'pulse-node '+kind}><h3>{icon}{title}{action}</h3><div className="pulse-pair">{children}</div></article>}
 function dataset(w:PhaseWindow,key:'read'|'write',q:Quant,source?:Source):number|undefined{
  const p=w.pulse;if(!source)return p?p[key][q]:key==='read'?w[q]:undefined;
  if(source==='gen')return p?rate(p[key].sent,seconds(w)):undefined;
@@ -36,8 +37,8 @@ function Chart({run,filter,op,q,source,title,unit}:{run?:Run;filter:Filter;op:'r
  <path className="grid" d="M1 1H319M1 48H319M1 95H319M80 1V95M160 1V95M240 1V95"/>
  {lines.map(l=>{let broken=true;const d=l.points.map(p=>{if(p.y===undefined){broken=true;return ''}const cmd=broken?'M':'L';broken=false;return cmd+(2+p.x/mx*316)+' '+(94-p.y/my*92)}).join(' ');return <g className={'phase-'+l.mode} data-series={l.mode} key={l.mode+l.key}><path d={d} strokeDasharray={source&&l.key==='write'?'5 3':undefined}/>{l.points.map((p,i)=>p.y===undefined?null:<circle key={i} cx={2+p.x/mx*316} cy={94-p.y/my*92} r={l.points.length<3?2.7:1.5}><title>{phaseLabel(l.mode,t)+' · '+l.key+' · '+fmt(p.x)+' s · '+fmt(p.y)+' '+unit}</title></circle>)}</g>})}</svg>{!has&&<span className="pulse-blank">{t('No samples','Нет замеров')}</span>}</div><div className="pulse-x"><span>0</span><span>{fmt(mx)} {t('s','с')}</span></div></section>
 }
-export function PulseDashboard({run,draft,settingsLink}:{run?:Run;draft?:Run;settingsLink?:()=>void}){
- const {t,locale}=useI18n();const [filter,setFilter]=useState<Filter>('all');const [q,setQ]=useState<Quant>('p95_ms');const [source,setSource]=useState<Source>('sql');
+export function PulseDashboard({run,draft,settingsLink,standLocked=false,benchmarkRequest}:{run?:Run;draft?:Run;settingsLink?:()=>void;standLocked?:boolean;benchmarkRequest?:HTTPBenchmarkRequest}){
+ const {t,locale}=useI18n();const [filter,setFilter]=useState<Filter>('all');const [q,setQ]=useState<Quant>('p95_ms');const [source,setSource]=useState<Source>('sql');const [standOpen,setStandOpen]=useState(false);
  const shown=filter==='all'?run?.series?.at(-1)?.mode:filter;const result=run?.results?.find(r=>r.mode===shown);const series=run?.series?.find(s=>s.mode===shown);const live=!!series?.partial&&run?.state==='running'&&run.phase===shown;
  // Prefer the last sealed interval over a 1 ms polling sliver.
  const last=series?.windows.at(live&&series.windows.length>1?-2:-1);
@@ -54,7 +55,8 @@ export function PulseDashboard({run,draft,settingsLink}:{run?:Run;draft?:Run;set
  <div className="pulse-link client">+{net?.client_rtt_ms??'—'} {t('ms','мс')} RTT <ArrowRight/></div><div className="pulse-service"><Database/><b>{t('Profile service','Сервис профилей')}</b></div>
  <div className="pulse-link db">+{net?.db_rtt_ms??'—'} {t('ms','мс')} RTT <ArrowRight/></div><div className="pulse-link cache">+{net?.cache_rtt_ms??'—'} {t('ms','мс')} RTT <ArrowRight/></div>
  <Node kind="pg" title="PostgreSQL" icon={<Database/>}><Dial label="SELECT" n={dbRead} unit="QPS" limit={max}/><Dial label="UPDATE" n={dbWrite} unit="QPS" limit={max} write/></Node>
- <Node kind="cache-node" title="OraCache" icon={<Layers3/>}><Dial label="GET" n={cacheRead} unit="RPC/s" limit={max}/><Dial label="PUT + DELETE" n={cacheWrite} unit="RPC/s" limit={max} write/></Node></div>
+ <Node kind="cache-node" title="OraCache" icon={<Layers3/>} action={settingsLink&&<button className="stand-open" type="button" aria-label={t("Manage demo stand","Управление демостендом")} aria-expanded={standOpen} onClick={()=>setStandOpen(v=>!v)}><SlidersHorizontal/><span className="stand-open-label">{t("Stand","Стенд")}</span></button>}><Dial label="GET" n={cacheRead} unit="RPC/s" limit={max}/><Dial label="PUT + DELETE" n={cacheWrite} unit="RPC/s" limit={max} write/></Node></div>
+ {standOpen&&<StandManager locked={standLocked} benchmarkRequest={benchmarkRequest}/>}{run?.database&&<DatabaseFacts data={run.database} recorded/>}
  <div className="pulse-foot"><span>{t('Configured RTT · not ping','Заданная RTT · не пинг')}</span>{stat&&<span>{t('Peak in flight','Пик в работе')}: {stat.peak_in_flight}/{stat.limit} · {t('Skipped','Пропущено')}: {stat.read.late+stat.read.capacity+stat.write.late+stat.write.capacity} · {t('Errors','Ошибки')}: {stat.read.errors+stat.write.errors}</span>}</div>
  <section className="pulse-results"><header><h3><Activity/>{t('Benchmark results','Результаты бенчмарка')}</h3><div className="pulse-filters" role="group" aria-label={t('Chart phase','Этап графиков')}>{(['all',...phases] as const).map(f=><button type="button" aria-pressed={filter===f} onClick={()=>setFilter(f)} className={'phase-'+f} key={f}>{f==='all'?t('All stages','Все этапы'):phaseLabel(f,t)}</button>)}</div></header>
  <div className="pulse-chart-tools"><label>{t('Latency','Задержка')} <select value={q} onChange={e=>setQ(e.target.value as Quant)}>{(['p50_ms','p95_ms','p99_ms'] as const).map(k=><option key={k} value={k}>{k.slice(0,3)}</option>)}</select></label><label>{t('Throughput','Нагрузка')} <select value={source} onChange={e=>setSource(e.target.value as Source)}><option value="sql">PostgreSQL · QPS</option><option value="gen">{t('Generator','Генератор')} · RPS</option><option value="cache">OraCache · RPC/s</option></select></label><small>{t('Solid: read · dashed: write','Сплошная: чтение · пунктир: запись')}</small></div>

@@ -13,8 +13,8 @@ export function patternName(pattern:AccessPattern|undefined,t:Translate):string 
   return ({hot:t('Hot set 80/20','Горячие 80/20'), uniform:t('Uniform','Равномерно'), distinct:t('Distinct IDs','Без повторов')})[pattern??'hot'];
 }
 export function patternRule(pattern:AccessPattern|undefined,t:Translate):string {
-  return ({hot:t('80% of draws from 100 popular profiles, 20% from the remaining 9,899.','80% выборов из 100 горячих профилей; 20% из остальных 9 899.'),
-    uniform:t('Equal probability for each of the 9,999 eligible profiles.','Каждый из 9 999 профилей равновероятен.'),
+  return ({hot:t('80% of draws from 100 popular profiles, 20% from the remaining seeded profiles.','80% выборов из 100 горячих профилей; 20% из остальных профилей датасета.'),
+    uniform:t('Equal probability for all seeded profiles except the manual profile.','Равная вероятность для всех профилей датасета, кроме ручного профиля.'),
     distinct:t('No repeated profile within a phase; every phase replays the same IDs.','Без повторов внутри этапа; каждый этап повторяет те же ID.')})[pattern??'hot'];
 }
 /** This describes planned profile IDs, not observed cache hits. */

@@ -39,6 +39,12 @@ func run(ctx context.Context) error {
 		return err
 	}
 	defer func() { cancel(); svc.Wait(); svc.CloseTopology() }()
+	if err := svc.ConfigureProfileCount(os.Getenv("PROFILE_COUNT")); err != nil {
+		return err
+	}
+	if err := svc.ConfigureDeployment(os.Getenv("BENCHMARK_DEPLOYMENT")); err != nil {
+		return err
+	}
 	if err := svc.ConfigureTopology(os.Getenv("BENCHMARK_CP_ADDR"), os.Getenv("BENCHMARK_REGIONAL_GATEWAYS"), os.Getenv("BENCHMARK_REPLICATION_PROXIES")); err != nil {
 		return err
 	}
