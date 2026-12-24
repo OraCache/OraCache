@@ -48,7 +48,7 @@ const statsSQL = `SELECT coalesce(sum(calls),0)::bigint,
 FROM pg_stat_statements
 WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database())
   AND (query LIKE 'SELECT json_build_object(%FROM profiles WHERE id=$1'
-    OR query LIKE 'SELECT json_build_object(%FROM profiles p WHERE p.id=$1')`
+    OR query LIKE 'SELECT json_build_object(%FROM profiles p WHERE p.id=$1' OR query LIKE 'SELECT json_build_object(%FROM pulse_profiles WHERE id=$1' OR query LIKE 'SELECT json_build_object(%FROM pulse_profiles p WHERE p.id=$1')`
 
 type postgresWork struct {
 	ExecutionMS float64 `json:"execution_ms"`
@@ -89,6 +89,9 @@ func (p *postgres) read(ctx context.Context, id int, v view) ([]byte, error) {
 	query := ReadSQL
 	if v == overviewView {
 		query = OverviewSQL
+	}
+	if ctx.Value(pulseKey{}) != nil {
+		query = pulseSQL(query)
 	}
 	var payload []byte
 	err := p.db.QueryRowContext(ctx, query, id).Scan(&payload)
@@ -144,6 +147,7 @@ type gateway interface {
 }
 
 type service struct {
+	pulse   pulseState
 	repo    repository
 	cache   gateway
 	routes  string
@@ -161,6 +165,9 @@ func Handler(db *sql.DB, cache pb.CacheGatewayClient, routes string) http.Handle
 }
 func (s *service) handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /pulse/prepare", s.preparePulse)
+	mux.HandleFunc("GET /pulse/profiles/{id}", s.pulseProfile)
+	mux.HandleFunc("PUT /pulse/profiles/{id}", s.pulseProfile)
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /stats", s.stats)
 	mux.HandleFunc("GET /profiles/{id}", s.profile)
@@ -214,7 +221,21 @@ func (s *service) stats(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503, "PostgreSQL statistics unavailable")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"app_selects": s.selects.Load(), "pg_selects": pg.Calls, "pg_work": pg.Work})
+	out := map[string]any{"app_selects": s.selects.Load(), "pg_selects": pg.Calls, "pg_work": pg.Work}
+	if r.URL.Query().Get("pulse") == "1" {
+		repo, ok := s.repo.(pulseRepository)
+		if !ok {
+			fail(w, 503, "No benchmark counters")
+			return
+		}
+		writes, e := repo.pulseWrites(r.Context())
+		if e != nil {
+			fail(w, 503, "Benchmark counters unavailable")
+			return
+		}
+		out["pg_updates"] = writes
+	}
+	writeJSON(w, 200, out)
 }
 func cacheKey(namespace string, id int, v view) string {
 	if v == basicView {
@@ -272,12 +293,18 @@ func (s *service) profile(w http.ResponseWriter, r *http.Request) {
 func (s *service) read(ctx context.Context, id int, mode, ns string, v view) ([]byte, string, int, error) {
 	if mode == "direct" {
 		data, err := s.readDB(ctx, id, v)
+		if m := pulseMeter(ctx); m != nil && err == nil {
+			m.Select++
+		}
 		return data, "direct", 1, err
 	}
 	key := cacheKey(ns, id, v)
 	hit, err := s.cache.Get(ctx, &pb.GetRequest{Key: key})
 	if err != nil {
 		return nil, "", 0, fmt.Errorf("cache get: %w", err)
+	}
+	if m := pulseMeter(ctx); m != nil {
+		m.Get++
 	}
 	switch hit.GetStatus() {
 	case pb.GetStatus_GET_STATUS_HIT:
@@ -293,11 +320,16 @@ func (s *service) read(ctx context.Context, id int, mode, ns string, v view) ([]
 	if err != nil {
 		return nil, "", 1, err
 	}
-	// A concurrent fill can win between the MISS and this conditional PUT.
+	if m := pulseMeter(ctx); m != nil {
+		m.Select++
+	} // A concurrent fill can win between the MISS and this conditional PUT.
 	// Re-read the winning value; never overwrite it with an unconditional PUT.
 	written, err := s.cache.Put(ctx, &pb.PutRequest{Key: key, Data: data, ExpectedRev: proto.Uint64(0)})
 	if err != nil {
 		return nil, "", 1, fmt.Errorf("cache put: %w", err)
+	}
+	if m := pulseMeter(ctx); m != nil {
+		m.Fill++
 	}
 	switch written.GetStatus() {
 	case pb.PutStatus_PUT_STATUS_OK:
@@ -306,6 +338,9 @@ func (s *service) read(ctx context.Context, id int, mode, ns string, v view) ([]
 		winner, err := s.cache.Get(ctx, &pb.GetRequest{Key: key})
 		if err != nil {
 			return nil, "", 1, fmt.Errorf("cache conflict re-read: %w", err)
+		}
+		if m := pulseMeter(ctx); m != nil {
+			m.Get++
 		}
 		if winner.GetStatus() != pb.GetStatus_GET_STATUS_HIT || !json.Valid(winner.GetData()) {
 			return nil, "", 1, errors.New("cache conflict not resolved")

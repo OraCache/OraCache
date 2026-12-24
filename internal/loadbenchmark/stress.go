@@ -36,6 +36,7 @@ const (
 
 // StressSettings describes independent bounded native GET and PUT streams.
 type StressSettings struct {
+	AutoConcurrency  bool     `json:"auto_concurrency,omitempty"`
 	ReadRPS          int      `json:"read_rps"`
 	WriteRPS         int      `json:"write_rps"`
 	DurationSec      int      `json:"duration_sec"`
@@ -53,6 +54,14 @@ func normalizeStress(s Settings) (Settings, error) {
 	v := *s.Stress
 	if v.ReadRPS < 0 || v.ReadRPS > stressReadMax || v.WriteRPS < 0 || v.WriteRPS > stressWriteMax || v.ReadRPS+v.WriteRPS == 0 || v.DurationSec < 1 || v.DurationSec > stressMaxDuration || v.planned() > stressMaxOffers || v.PayloadBytes < 64 || v.PayloadBytes > 4096 {
 		return Settings{}, errors.New("stress rates, duration, payload or total offers outside bounds")
+	}
+	if v.AutoConcurrency {
+		if v.ReadRPS > 0 {
+			v.ReadConcurrency = stressReadConcurrency
+		}
+		if v.WriteRPS > 0 {
+			v.WriteConcurrency = stressWriteConcurrency
+		}
 	}
 	if v.ReadConcurrency < 0 || v.ReadConcurrency > stressReadConcurrency || v.WriteConcurrency < 0 || v.WriteConcurrency > stressWriteConcurrency || (v.ReadRPS > 0 && v.ReadConcurrency == 0) || (v.WriteRPS > 0 && v.WriteConcurrency == 0) {
 		return Settings{}, errors.New("stress concurrency outside bounds")
@@ -362,6 +371,8 @@ func (s *Service) stress(ctx context.Context, v StressSettings, ns string) error
 }
 
 type stressSeries struct {
+	workers      int
+	spawn        func()
 	stats        StressOpStats
 	values       []float64
 	windows      [stressMaxWindows]StressWindowOp
@@ -419,6 +430,10 @@ func (c *stressCollector) offer(series *stressSeries, due, eligible int, elapsed
 			w.Dropped++
 			w.CapacityDropped++
 			continue
+		}
+		if series.spawn != nil && a.Started-a.Success-a.Errors-a.Cancelled >= series.workers && series.workers < series.capacity {
+			series.workers++
+			series.spawn()
 		}
 		series.jobs <- stressJob{i, index}
 		a.Started++
@@ -523,11 +538,16 @@ func (c *stressCollector) snapshot(base StressSummary, v StressSettings, elapsed
 func runStress(ctx context.Context, v StressSettings, base StressSummary, read, write stressRPC, publish func(*StressSummary)) error {
 	c := &stressCollector{read: stressSeries{stats: base.Read, jobs: make(chan stressJob, v.ReadConcurrency), capacity: v.ReadConcurrency}, write: stressSeries{stats: base.Write, jobs: make(chan stressJob, v.WriteConcurrency), capacity: v.WriteConcurrency}}
 	var wg sync.WaitGroup
-	for range v.ReadConcurrency {
-		wg.Go(func() { c.worker(ctx, &c.read, read) })
-	}
-	for range v.WriteConcurrency {
-		wg.Go(func() { c.worker(ctx, &c.write, write) })
+	if v.AutoConcurrency {
+		c.read.spawn = func() { wg.Go(func() { c.worker(ctx, &c.read, read) }) }
+		c.write.spawn = func() { wg.Go(func() { c.worker(ctx, &c.write, write) }) }
+	} else {
+		for range v.ReadConcurrency {
+			wg.Go(func() { c.worker(ctx, &c.read, read) })
+		}
+		for range v.WriteConcurrency {
+			wg.Go(func() { c.worker(ctx, &c.write, write) })
+		}
 	}
 	c.start = time.Now()
 	duration := time.Duration(v.DurationSec) * time.Second

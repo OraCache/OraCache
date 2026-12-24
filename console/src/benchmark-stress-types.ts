@@ -1,5 +1,6 @@
 /** Native Gateway RPC workload; HTTP profile comparisons keep their own settings. */
 export interface StressSettings {
+  auto_concurrency?:boolean;
   read_rps:number;
   write_rps:number;
   duration_sec:number;
@@ -42,7 +43,7 @@ export interface StressResult {
   windows:StressWindow[];
 }
 export const maxStressRequests=315_000;
-export const defaultStressSettings:StressSettings={read_rps:10_000,write_rps:500,duration_sec:10,read_concurrency:128,write_concurrency:16,read_regions:[],payload_bytes:128};
+export const defaultStressSettings:StressSettings={auto_concurrency:true,read_rps:10_000,write_rps:500,duration_sec:10,read_concurrency:128,write_concurrency:16,read_regions:[],payload_bytes:128};
 export const stressPlanned=(s:StressSettings)=>(s.read_rps+s.write_rps)*s.duration_sec;
 const bounded=(n:number,min:number,max:number)=>Number.isInteger(n)&&n>=min&&n<=max;
 /** Mirror API bounds, preserving a zero target for explicitly disabled streams. */

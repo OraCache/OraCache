@@ -75,3 +75,28 @@ describe('native gRPC stress reporting',()=>{
     expect(benchmarkReport(run,'en')).toContain('<th scope="row">p95 ms</th><td>3.765432</td><td>—</td>');
   });
 });
+
+describe('Pulse mixed HTTP reports',()=>{
+  it('distinguishes planned, sent, successes, skips, PG UPDATE and cache fills/invalidation',()=>{
+    const result:Result={...phase('direct',75,38),requests:70,success:70,pulse:{
+      read:{sent:38,success:38,errors:0,late:5,capacity:7,p95_ms:1.75},
+      write:{sent:32,success:32,errors:0,late:9,capacity:9,p95_ms:12.5},
+      ops:{select:38,update:32,get:0,fill:0,invalidate:0},missing:0,
+      peak_in_flight:15,limit:256,verified_writes:29,pg_updates:32
+    }};
+    const run:Run={...read,settings:{...read.settings,pulse:{auto_concurrency:true,write_rps:100}},
+      results:[result,{...result,mode:'cold',pulse:{...result.pulse!,ops:{select:38,update:32,get:38,fill:12,invalidate:32}}},{...result,mode:'warm'}]};
+    const html=benchmarkReport(run,'en');
+    expect(html).toContain('HTTP GET / PUT');
+    expect(html).toContain('Successful / planned');
+    expect(html).toContain('70 / 100');
+    expect(html).toContain('GET sent');
+    expect(html).toContain('PUT skipped: capacity');
+    expect(html).toContain('PostgreSQL UPDATE');
+    expect(html).toContain('Cache fill RPC');
+    expect(html).toContain('Cache invalidation RPC');
+    expect(html).toContain('No valid relative comparison');
+    expect(html).toContain('Automatic · up to 256');
+    expect(benchmarkReport(run,'ru')).toContain('Успешные / по плану');
+  });
+});

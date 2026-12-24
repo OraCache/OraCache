@@ -267,6 +267,9 @@ func (s *Service) executeScenario(ctx context.Context, settings Settings, ids, w
 	if settings.Scenario == "stress" {
 		return s.stress(ctx, *settings.Stress, ns)
 	}
+	if settings.Pulse != nil {
+		return s.executePulse(ctx, settings, ids, ns)
+	}
 	return s.execute(ctx, settings, ids, warmIDs, ns)
 }
 func (s *Service) replicationNetwork(ctx context.Context, n Network, clear, apply bool) error {

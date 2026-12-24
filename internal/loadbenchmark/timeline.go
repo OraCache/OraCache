@@ -12,17 +12,18 @@ const maxTimelineWindows = 1080 // bounds the response even if a run times out
 // interval relative to the measured phase start. Latency is absent without
 // a successful response; a completed interval may legitimately contain 0 RPS.
 type PhaseWindow struct {
-	StartMS   float64  `json:"start_ms"`
-	EndMS     float64  `json:"end_ms"`
-	Completed int      `json:"completed"`
-	Success   int      `json:"success"`
-	Errors    int      `json:"errors"`
-	RPS       float64  `json:"rps"`
-	P50MS     *float64 `json:"p50_ms,omitempty"`
-	P95MS     *float64 `json:"p95_ms,omitempty"`
-	P99MS     *float64 `json:"p99_ms,omitempty"`
-	Hits      int      `json:"hits"`
-	Misses    int      `json:"misses"`
+	Pulse     *PulseWindow `json:"pulse,omitempty"`
+	StartMS   float64      `json:"start_ms"`
+	EndMS     float64      `json:"end_ms"`
+	Completed int          `json:"completed"`
+	Success   int          `json:"success"`
+	Errors    int          `json:"errors"`
+	RPS       float64      `json:"rps"`
+	P50MS     *float64     `json:"p50_ms,omitempty"`
+	P95MS     *float64     `json:"p95_ms,omitempty"`
+	P99MS     *float64     `json:"p99_ms,omitempty"`
+	Hits      int          `json:"hits"`
+	Misses    int          `json:"misses"`
 	// SELECT counts come from successful response headers, not a live PostgreSQL query.
 	ResponseSelects int64 `json:"response_selects"`
 }

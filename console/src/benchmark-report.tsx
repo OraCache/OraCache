@@ -45,6 +45,53 @@ function chart(title:string,values:readonly {label:string;value:number|undefined
 function kpis(values:readonly (readonly [string,string,string])[]):string {
   return `<div class="kpis">${values.map(([label,value,description])=>`<div><small>${escapeHTML(label)}</small><b>${escapeHTML(value)}</b><span>${escapeHTML(description)}</span></div>`).join('')}</div>`;
 }
+function pulseReport(run:Run,f:Formats):string {
+  const {t,number:n}=f,p=run.settings.pulse;
+  if(!p)return '';
+  const row=(mode:Result['mode'])=>run.results?.find(r=>r.mode===mode);
+  const target=(kind:'read'|'write')=>run.settings.rate_mode==='unlimited'?undefined:kind==='read'?run.settings.rps:p.write_rps;
+  const perSecond=(r:Result,value:number|undefined)=>r.duration_ms>0&&value!==undefined?value*1000/r.duration_ms:undefined;
+  const metricRows: [string,(r:Result)=>number|undefined][]=[];
+  for(const kind of ['read','write'] as const){
+    const op=kind==='read'?'GET':'PUT';
+    metricRows.push(
+      [op+' '+t('target RPS','цель RPS'),()=>target(kind)],
+      [op+' '+t('sent','отправлено'),r=>r.pulse?.[kind].sent],
+      [op+' '+t('sent RPS','отправлено RPS'),r=>perSecond(r,r.pulse?.[kind].sent)],
+      [op+' '+t('successful','успешно'),r=>r.pulse?.[kind].success],
+      [op+' '+t('errors','ошибок'),r=>r.pulse?.[kind].errors],
+      [op+' '+t('completed RPS','завершено RPS'),r=>r.pulse?perSecond(r,r.pulse[kind].success+r.pulse[kind].errors):undefined],
+      [op+' '+t('skipped: late','пропущено: опоздание'),r=>r.pulse?.[kind].late],
+      [op+' '+t('skipped: capacity','пропущено: лимит'),r=>r.pulse?.[kind].capacity],
+      ...(['p50_ms','p95_ms','p99_ms'] as const).map(key=>[op+' '+key.slice(0,3)+' '+f.ms,(r:Result)=>r.pulse?.[kind][key]] as [string,(r:Result)=>number|undefined])
+    );
+  }
+  metricRows.push(
+    [t('PostgreSQL UPDATE','UPDATE PostgreSQL'),r=>r.pulse?.pg_updates],
+    ['PostgreSQL SELECT QPS',r=>perSecond(r,r.pg_selects)],
+    ['PostgreSQL UPDATE QPS',r=>perSecond(r,r.pulse?.pg_updates)],
+    [t('Cache GET RPC','GET RPC кэша'),r=>r.pulse?.ops.get],
+    [t('Cache fill RPC','RPC заполнения кэша'),r=>r.pulse?.ops.fill],
+    [t('Cache invalidation RPC','RPC инвалидации кэша'),r=>r.pulse?.ops.invalidate],
+    ['OraCache GET RPC/s',r=>r.pulse?.missing===0?perSecond(r,r.pulse.ops.get):undefined],
+    ['OraCache PUT + DELETE RPC/s',r=>r.pulse?.missing===0?perSecond(r,r.pulse.ops.fill+r.pulse.ops.invalidate):undefined],
+    [t('Responses without operation counters','Ответы без счётчиков операций'),r=>r.pulse?.missing],
+    [t('Peak in flight','Пик одновременных запросов'),r=>r.pulse?.peak_in_flight],
+    [t('Concurrency limit','Лимит параллельности'),r=>r.pulse?.limit],
+    [t('Verified distinct updated profiles','Проверено уникальных изменённых профилей'),r=>r.pulse?.verified_writes]
+  );
+  const intervals=(run.series??[]).filter(s=>s.windows.some(w=>w.pulse)).map(s=>details(phaseLabel(s.mode,t)+(s.partial?' · '+t('partial','неполный'):''),table([
+    t('Interval (ms)','Интервал (мс)'),t('Operation','Операция'),t('Sent','Отправлено'),t('Success','Успешно'),t('Errors','Ошибки'),t('Late','Опоздание'),t('Capacity','Лимит'),'p50','p95','p99','SQL SELECT','SQL UPDATE','Cache GET','Cache fill','Cache invalidate',t('Unknown counters','Неизвестные счётчики')
+  ],s.windows.flatMap(w=>(['read','write'] as const).map(key=>{
+    const pw=w.pulse,op=pw?.[key],observed=key==='read'?pw:undefined;
+    return [n(w.start_ms,6)+'–'+n(w.end_ms,6),key==='read'?'GET':'PUT',op?.sent,op?.success,op?.errors,op?.late,op?.capacity,n(op?.p50_ms,6),n(op?.p95_ms,6),n(op?.p99_ms,6),observed?.ops.select,observed?.ops.update,observed?.ops.get,observed?.ops.fill,observed?.ops.invalidate,observed?.missing];
+  }))))).join('');
+  return section(t('Pulse Flow · HTTP GET / PUT','Pulse Flow · HTTP GET / PUT'),
+    note(t('Configured targets differ from sent and completed rates. Requests skipped before dispatch are not successful HTTP responses. The SQL/RPC counts are confirmed operations; if some response counters are missing, cache totals are observed subtotals only and aggregate RPC/s is unavailable. SQL/RPC interval totals are shared by GET and PUT and shown once per interval. Cache writes comprise fill and invalidation, not user PUTs alone.','Заданные цели, отправленные и завершённые RPS различаются. Пропущенные перед отправкой запросы не являются успешными ответами HTTP. SQL/RPC учитывают подтверждённые операции; при отсутствии части счётчиков итоги кэша отражают лишь наблюдаемую часть, общий RPC/с недоступен. SQL/RPC за интервал общие для GET и PUT и показаны один раз. Запись кэша включает заполнение и инвалидацию, а не только пользовательские PUT.'))+
+    table([t('Metric','Метрика'),...modes.map(m=>phaseLabel(m,t))],metricRows.map(([label,get])=>[label,...modes.map(m=>{const r=row(m);return r?n(get(r),6):'—'})]))+
+    (intervals?details(t('Recorded Pulse intervals','Записанные интервалы Pulse'),intervals):''));
+}
+
 function readBody(run:Run,f:Formats):string {
   const {t,ms,number:n}=f;
   const results=run.results??[];
@@ -54,11 +101,11 @@ function readBody(run:Run,f:Formats):string {
   const p95=(r:Result|undefined)=>r?.success?r.p95_ms:undefined;
   const arrow=(a:number|undefined,b:number|undefined,digits=2,unit='')=>`${n(a,digits)} → ${n(b,digits)}${unit?' '+unit:''}`;
   const delta=valid&&direct&&warm&&direct.p95_ms>0?(warm.p95_ms/direct.p95_ms-1)*100:undefined;
-  const change=delta===undefined?t('No valid relative comparison','Нет валидного относительного сравнения'):`${delta>0?'+':''}${n(delta,1)}% ${t('warm vs direct','к прямому чтению')}`;
+  const change=delta===undefined?t('No valid relative comparison','Нет валидного относительного сравнения'):`${delta>0?'+':''}${n(delta,1)}% ${(run.settings.pulse?t('warm vs direct, all completed methods','прогретый к прямому, все завершённые методы'):t('warm vs direct','к прямому чтению'))}`;
   const values=(get:(r:Result)=>number|undefined)=>modes.map(mode=>{const r=byMode(mode);return {label:phaseLabel(mode,t),value:r?get(r):undefined,color:mode};});
   const pg=(r:Result,key:keyof NonNullable<Result['pg_work']>)=>r.pg_work?n(r.pg_work[key],key==='execution_ms'?6:0):'—';
   const metricRows:readonly (readonly [string,(r:Result)=>string])[]=[
-    [t('Successful / requested','Успешные / запрошено'),r=>`${r.success} / ${r.requests}`],
+    [run.settings.pulse?t('Successful / planned','Успешные / по плану'):t('Successful / requested','Успешные / запрошено'),r=>`${r.success} / ${run.settings.pulse?run.settings.requests:r.requests}`],
     ['HTTP p50 ('+ms+')',r=>n(r.success?r.p50_ms:undefined,6)],['HTTP p95 ('+ms+')',r=>n(p95(r),6)],['HTTP p99 ('+ms+')',r=>n(r.success?r.p99_ms:undefined,6)],
     [t('Phase duration (ms)','Длительность этапа (мс)'),r=>n(r.duration_ms,6)],[t('Actual HTTP requests/s','Фактические HTTP запросы/с'),r=>n(r.rps,6)],
     ['PostgreSQL SELECT',r=>n(r.pg_selects,0)],[t('Application SELECT','SELECT приложения'),r=>n(r.db_selects,0)],[t('PostgreSQL SELECT/s','SELECT PostgreSQL/с'),r=>n(r.duration_ms>0?r.pg_selects*1000/r.duration_ms:undefined,6)],
@@ -121,7 +168,7 @@ function runContext(run:Run,f:Formats):string {
       [t('GET concurrency','Параллельность GET'),stress?.read_concurrency],[t('PUT concurrency','Параллельность PUT'),stress?.write_concurrency],[t('Configured read regions','Заданные регионы чтения'),stress?.read_regions?.join(', ')],[t('Payload bytes','Размер значения (байт)'),stress?.payload_bytes],
       ] as const:[[replication?t('Writes requested','Запрошено записей'):t('Requests per phase','Запросов за этап'),s.requests]] as const),[native?t('Scheduled / planned operations','Наступило по плану / всего операций'):t('Completed work steps','Завершено шагов'),`${run.completed}/${run.total}`],
     ...(!native?[
-    [t('Concurrent requests','Параллельных запросов'),s.concurrency],[t('Rate mode','Режим нагрузки'),replication?t('Sequential writes','Последовательные записи'):s.rate_mode==='unlimited'?t('Unlimited, bounded concurrency','Без лимита RPS, ограничение параллельностью'):`${s.rps} RPS · ${t('dispatch cap','предел отправки')}`],['Seed',s.seed],
+    [t('Concurrent requests','Параллельных запросов'),s.pulse?.auto_concurrency?t('Automatic · up to 256','Авто · до 256'):s.concurrency],[t('Rate mode','Режим нагрузки'),replication?t('Sequential writes','Последовательные записи'):s.rate_mode==='unlimited'?t('Unlimited, bounded concurrency','Без лимита RPS, ограничение параллельностью'):`${s.rps} RPS · ${t('dispatch cap','предел отправки')}`],['Seed',s.seed],
         ] as const:[]),
     [t('Network verification','Проверка сетевых настроек'),networkEvidenceLabel(run,t)],
     [t('Topology observation','Наблюдение топологии'),run.topology?topologyObservationLabel(run,t):'—'],
@@ -141,8 +188,9 @@ export function benchmarkReport(run:Run,lang:Language,rawJSON:string):string {
   const native=run.settings.scenario==='stress',replication=run.settings.scenario==='replication';
   const title=native?t('Native gRPC stress report','Отчёт о нагрузке gRPC'):replication?t('Regional delivery report','Отчёт о межрегиональной доставке'):t('Cache performance report','Отчёт о производительности кэша');
   const method=native?t('Native gRPC GET and PUT use independent bounded operation pools and configured offered rates. Preparation is outside the measurement interval; the measured elapsed duration is recorded separately from the offering interval. Successful latency percentiles describe observed RPCs, not dropped or unscheduled operations. This is not a profile HTTP / PostgreSQL comparison or a standalone replication delivery probe.','Независимые пулы операций GET и PUT по gRPC имеют заданные темп подачи и параллельность. Подготовка вынесена за пределы замера; измеренная длительность записана отдельно от интервала подачи. Перцентили успешных RPC описывают наблюдаемые вызовы, не пропущенные и незапланированные операции. Это не сравнение HTTP / PostgreSQL и не отдельная проверка доставки репликации.'):replication?t('One synthetic write at a time, direct gRPC Put to master, independent local-only reads in slave regions. No PostgreSQL or profile HTTP traffic. The resulting latency is measured observation, not direct network RTT.','По одной синтетической записи, прямой gRPC Put в master и независимые local-only чтения в slave. Без PostgreSQL и HTTP-сервиса профилей. Задержка — наблюдаемый результат, не сетевой RTT.'):
+    run.settings.pulse?t('Pulse Flow replays the same ordered synthetic profile IDs, GET/PUT methods and target schedule with a freshly restored fixture and namespace for each phase. Preparation, warm prefills and verification are outside the timed interval. GET and PUT percentiles use successful full HTTP responses. Fixed mode has bounded in-flight concurrency; late/capacity skips are never queued. A partial or differently executed workload cannot support a relative latency or SQL comparison. SQL totals are checked against pg_stat_statements. RTT is configured, not measured ping.','Pulse Flow воспроизводит одну последовательность синтетических ID, методы GET/PUT и расписание целей с отдельным восстановлением данных и пространства имён для каждой фазы. Подготовка, прогрев и проверка вне замера. Перцентили GET и PUT только по полным успешным HTTP-ответам. Фиксированный режим ограничивает параллельность; пропуски не накапливаются в очереди. Неполные или различно исполненные нагрузки не допускают относительного сравнения задержек или SQL. Итоги SQL сверяются с pg_stat_statements. RTT заданная, а не измеренный ping.'):
     t('The same ordered profile IDs and HTTP endpoint are replayed: direct PostgreSQL, empty cache namespace, warmed cache. HTTP percentiles include successful full responses only. PostgreSQL counters come from pg_stat_statements at phase boundaries; application SELECTs are an independent check. Fixed mode caps dispatch rate; unlimited mode is bounded by the configured concurrent requests. Added RTT is split across directions by TCP proxies and is configuration, not measured ping. Work-step progress includes database preparation. A single run does not prove a universal speedup.','Повторяется одна последовательность ID профилей и HTTP-метод: напрямую PostgreSQL, пустое пространство кэша, прогретый кэш. В HTTP-перцентили входят только полные успешные ответы. Счётчики PostgreSQL — pg_stat_statements на границах этапов; счётчик SELECT приложения даёт независимую проверку. Фиксированный режим ограничивает частоту отправки; без лимита — ограничение параллельными запросами. Добавленная RTT распределяется TCP-прокси между направлениями и является настройкой, не измеренным ping. Прогресс включает подготовку БД. Один прогон не доказывает универсальное ускорение.');
-  return `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>${escapeHTML('OraCache · '+title)}</title><style>${stylesheet}</style></head><body><main><header class="cover"><div class="brand">Ora<span>Cache</span></div><div class="eyebrow">${escapeHTML(t('Recorded experiment · offline report','Записанный эксперимент · автономный отчёт'))}</div><h1>${escapeHTML(title)}</h1><p>${escapeHTML(t('Run ID','ID прогона')+': '+(run.id??'—'))}</p><div class="state">${escapeHTML(statusText(run.state,lang))}</div></header><div class="content">${run.error?`<p class="warning">${escapeHTML(run.error)}</p>`:''}${native?stressBody(run,f):replication?replicationBody(run,f):readBody(run,f)}${runContext(run,f)}${section(t('Measurement boundaries','Границы измерения'),paragraph(method))}<section class="raw-data">${heading(t('Reproducible source record','Воспроизводимый исходный протокол'))}${note(t('Full exact run JSON is embedded below. Open it for all unrounded measurements and recorded observations. Ctrl/Cmd+P prints the formatted report; raw JSON remains in the HTML.','Ниже встроен полный JSON прогона без округления. Откройте его для точных значений и всех наблюдений. Ctrl/Cmd+P печатает оформленный отчёт; исходный JSON остаётся в HTML.'))}${details(t('Full original run JSON','Полный исходный JSON прогона'),`<pre id="raw-record" tabindex="0">${escapeHTML(rawJSON)}</pre>`)}</section></div><footer>${escapeHTML(t('Generated locally from recorded OraCache telemetry. Full exact JSON and interval/write detail remain in the HTML edition. No external resources or scripts.','Создан локально из записанной телеметрии OraCache. Полный точный JSON и детали интервалов/записей остаются в HTML-версии. Без внешних ресурсов и скриптов.'))}</footer></main></body></html>`;
+  return `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>${escapeHTML('OraCache · '+title)}</title><style>${stylesheet}</style></head><body><main><header class="cover"><div class="brand">Ora<span>Cache</span></div><div class="eyebrow">${escapeHTML(t('Recorded experiment · offline report','Записанный эксперимент · автономный отчёт'))}</div><h1>${escapeHTML(title)}</h1><p>${escapeHTML(t('Run ID','ID прогона')+': '+(run.id??'—'))}</p><div class="state">${escapeHTML(statusText(run.state,lang))}</div></header><div class="content">${run.error?`<p class="warning">${escapeHTML(run.error)}</p>`:''}${native?stressBody(run,f):replication?replicationBody(run,f):readBody(run,f)+pulseReport(run,f)}${runContext(run,f)}${section(t('Measurement boundaries','Границы измерения'),paragraph(method))}<section class="raw-data">${heading(t('Reproducible source record','Воспроизводимый исходный протокол'))}${note(t('Full exact run JSON is embedded below. Open it for all unrounded measurements and recorded observations. Ctrl/Cmd+P prints the formatted report; raw JSON remains in the HTML.','Ниже встроен полный JSON прогона без округления. Откройте его для точных значений и всех наблюдений. Ctrl/Cmd+P печатает оформленный отчёт; исходный JSON остаётся в HTML.'))}${details(t('Full original run JSON','Полный исходный JSON прогона'),`<pre id="raw-record" tabindex="0">${escapeHTML(rawJSON)}</pre>`)}</section></div><footer>${escapeHTML(t('Generated locally from recorded OraCache telemetry. Full exact JSON and interval/write detail remain in the HTML edition. No external resources or scripts.','Создан локально из записанной телеметрии OraCache. Полный точный JSON и детали интервалов/записей остаются в HTML-версии. Без внешних ресурсов и скриптов.'))}</footer></main></body></html>`;
 }
 export function ReportButton({run}:{run?:Run}) {
   const {t,lang}=useI18n();

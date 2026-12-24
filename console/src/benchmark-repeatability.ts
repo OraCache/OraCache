@@ -32,7 +32,7 @@ export function sameRequestPlan(a:Run,b:Run):boolean {
   }
   const x=a.settings,y=b.settings;
   return readPlanProven(a)&&readPlanProven(b)&&a.workload_plan!.trace_version===b.workload_plan!.trace_version&&a.workload_plan!.trace_sha256===b.workload_plan!.trace_sha256&&
-    x.view===y.view&&(x.access_pattern??'hot')===(y.access_pattern??'hot')&&x.seed===y.seed&&x.concurrency===y.concurrency&&
+    !!x.pulse===!!y.pulse && x.pulse?.write_rps===y.pulse?.write_rps && x.pulse?.auto_concurrency===y.pulse?.auto_concurrency && x.view===y.view&&(x.access_pattern??'hot')===(y.access_pattern??'hot')&&x.seed===y.seed&&x.concurrency===y.concurrency&&
     (x.rate_mode??'fixed')===(y.rate_mode??'fixed')&&x.rps===y.rps;
 }
 

@@ -1,3 +1,4 @@
+import {PulseDashboard} from './benchmark-pulse';
 import {StressResults} from './benchmark-stress';
 import {NetworkObservations} from './benchmark-network-observations';
 import {ComparisonChart,ComparisonConditions} from './benchmark-comparison-chart';
@@ -58,14 +59,14 @@ function RunFacts({run,slot}:{run:Run;slot:"A"|"B"}) {
     <header><div><h3><span className="archive-slot" data-slot={slot}>{slot}</span>{experimentName(run,t)}</h3><span><CalendarClock size={13} aria-hidden="true"/>{dateLabel(run,locale)} · #{shortID(run)}</span></div><Badge label={run.state} tone={statusTone(run)}/></header>
     <div className="archive-facts-strip">
       <span><small>{native?t('Duration','Длительность'):scenario(run)==='read'?t('Requests / phase','Запросов за этап'):t('Writes','Записей')}</small><b>{native?stress?stress.duration_sec+' '+t('s','с'):'—':settings.requests}{scenario(run)==='read'?' × 3':''}</b></span>
-      <span><small>{t('Rate','Нагрузка')}</small><b>{native?stress?`GET ${stress.read_rps} / PUT ${stress.write_rps} RPS`:'—':scenario(run)==='replication'?t('Sequential','Последовательно'):settings.rate_mode==='unlimited'?t('Unlimited','Без лимита'):`${settings.rps} RPS`}</b></span>
+      <span><small>{t('Rate','Нагрузка')}</small><b>{native?stress?`GET ${stress.read_rps} / PUT ${stress.write_rps} RPS`:'—':scenario(run)==='replication'?t('Sequential','Последовательно'):settings.rate_mode==='unlimited'?t('Unlimited','Без лимита'):settings.pulse?`${settings.rps} GET/s · ${settings.pulse.write_rps} PUT/s`:`${settings.rps} RPS`}</b></span>
       <span><small>{t('Topology','Топология')}</small><b>{topology?`${regional.length} × ${topology.partition_count}`:'—'}</b></span>
       <span className="archive-facts-network"><small>{native?t('Transport','Транспорт'):scenario(run)==='read'?t('RTT client/cache/DB','RTT клиент/кэш/БД'):t('Replication RTT','RTT репликации')}</small><b>{networkCaption(run,t)}</b></span>
     </div>
     <details className="archive-full-config"><summary><ChevronRight size={14} aria-hidden="true"/>{t('Full recorded configuration','Полная зафиксированная конфигурация')}</summary>
     <dl><div><dt>{native?t('Scheduled / planned','Наступило по плану / всего'):t('Completed','Завершено')}</dt><dd>{run.completed} / {run.total}</dd></div><div><dt>{t('Finished at','Время окончания')}</dt><dd>{finished}</dd></div>
       {native?<><div><dt>{t('Duration (s)','Длительность (с)')}</dt><dd>{stress?.duration_sec??'—'}</dd></div><div><dt>{t('GET target RPS','Целевой GET RPS')}</dt><dd>{stress?.read_rps??'—'}</dd></div><div><dt>{t('PUT target RPS','Целевой PUT RPS')}</dt><dd>{stress?.write_rps??'—'}</dd></div><div><dt>{t('GET / PUT concurrency','Параллельность GET / PUT')}</dt><dd>{stress?stress.read_concurrency+' / '+stress.write_concurrency:'—'}</dd></div><div><dt>{t('Read regions requested','Регионы чтения в настройках')}</dt><dd>{stress?.read_regions?.join(', ')||'—'}</dd></div><div><dt>{t('Payload bytes','Размер значения (байт)')}</dt><dd>{stress?.payload_bytes??'—'}</dd></div><div><dt>{t('Write target region','Целевой регион записи')}</dt><dd>{run.stress?.write_region??'—'}</dd></div><div><dt>{t('Read targets in result','Регионы чтения в результате')}</dt><dd>{run.stress?.read_regions?.join(', ')||'—'}</dd></div></>:<div><dt>{scenario(run)==='read'?t('Requests / phase','Запросов за этап'):t('Writes','Записей')}</dt><dd>{settings.requests}</dd></div>}
-      {scenario(run)==='read'&&<><div><dt>{t('Rate','Нагрузка')}</dt><dd>{settings.rate_mode==='unlimited'?t('Unlimited','Без лимита'):`${settings.rps} RPS`}</dd></div><div><dt>{t('Concurrent','Параллельных')}</dt><dd>{settings.concurrency}</dd></div><div><dt>Seed</dt><dd>{settings.seed}</dd></div><div><dt>{t('Key access','Доступ к ключам')}</dt><dd>{patternName(settings.access_pattern,t)}</dd></div></>}
+      {scenario(run)==='read'&&<><div><dt>{t('Rate','Нагрузка')}</dt><dd>{settings.rate_mode==='unlimited'?t('Unlimited','Без лимита'):settings.pulse?`${settings.rps} GET/s · ${settings.pulse.write_rps} PUT/s`:`${settings.rps} RPS`}</dd></div><div><dt>{t('Concurrent','Параллельных')}</dt><dd>{settings.pulse?.auto_concurrency?t("Auto · up to 256","Авто · до 256"):settings.concurrency}</dd></div><div><dt>Seed</dt><dd>{settings.seed}</dd></div><div><dt>{t('Key access','Доступ к ключам')}</dt><dd>{patternName(settings.access_pattern,t)}</dd></div></>}
       {run.workload_plan&&<><div><dt>{t('Unique / repeated IDs','Уникальные / повторные ID')}</dt><dd>{run.workload_plan.unique_profiles} / {run.workload_plan.repeat_requests}</dd></div><div><dt>{t('Trace fingerprint','Отпечаток последовательности')}</dt><dd><code title={run.workload_plan.trace_sha256}>#{run.workload_plan.trace_sha256.slice(0,10)}</code></dd></div></>}
       {run.replication_plan&&<><div><dt>{t('Probe protocol','Протокол измерения')}</dt><dd>{run.replication_plan.protocol}</dd></div><div><dt>{t('Connection outside timing','Подключение вне замера')}</dt><dd>{run.replication_plan.connect_ms===undefined?'—':num(locale,run.replication_plan.connect_ms)+' '+t('ms','мс')}</dd></div></>}
       <div><dt>{t('Topology','Топология')}</dt><dd>{topology?`${regional.length} × ${topology.partition_count}`:'—'}</dd></div>
@@ -114,7 +115,7 @@ function ArchivedDetail({run}:{run:Run}) {
   const ms=t('ms','мс');
   const value=(n:number|undefined)=>n===undefined?'—':num(locale,n)+` ${ms}`;
   if(scenario(run)==='stress')return <><div className="row"><ReportButton run={run}/></div>{run.error&&<Problem>{problemText(run.error,lang)}</Problem>}<StressResults run={run} compact/><RawRunDownload run={run}/></>;
-  if(scenario(run)==='read')return <>
+  if(scenario(run)==='read')return <><PulseDashboard run={run}/>
     <div className="row"><ReportButton run={run}/></div>
     {run.error&&<Problem>{problemText(run.error,lang)}</Problem>}
     {run.workload_plan&&<WorkloadPlanSummary plan={run.workload_plan}/>}

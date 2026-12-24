@@ -42,6 +42,7 @@ const (
 
 // Settings specifies a bounded, reproducible workload.
 type Settings struct {
+	Pulse         *PulseSettings  `json:"pulse,omitempty"`
 	Scenario      string          `json:"scenario"`
 	Requests      int             `json:"requests"`
 	Concurrency   int             `json:"concurrency"`
@@ -57,6 +58,9 @@ type Settings struct {
 func (s Settings) defaults() (Settings, error) {
 	if s.Scenario == "" {
 		s.Scenario = "read"
+	}
+	if s.Pulse != nil && (s.Scenario != "read" || s.Pulse.WriteRPS < 0 || s.Pulse.WriteRPS > 2000 || (s.RateMode == rateUnlimited && (s.Pulse.WriteRPS != 0 || s.Pulse.Auto))) {
+		return Settings{}, errors.New("pulse requires HTTP mode and write RPS 0–2000; unlimited is read-only with explicit concurrency")
 	}
 	if s.Scenario == "stress" {
 		return normalizeStress(s)
@@ -84,10 +88,13 @@ func (s Settings) defaults() (Settings, error) {
 	}
 	switch s.RateMode {
 	case rateFixed:
-		if s.RPS == 0 {
+		if s.Pulse != nil && s.RPS == 0 && s.Pulse.WriteRPS == 0 {
+			return Settings{}, errors.New("set a positive read or write target for fixed-rate mode")
+		}
+		if s.RPS == 0 && s.Pulse == nil {
 			s.RPS = 200
 		}
-		if s.RPS < 20 || s.RPS > 10000 {
+		if (s.Pulse == nil && s.RPS < 20) || s.RPS < 0 || s.RPS > 10000 {
 			return Settings{}, errors.New("fixed rps must be 20–10000")
 		}
 	case rateUnlimited:
@@ -126,6 +133,9 @@ func (s Settings) defaults() (Settings, error) {
 	if s.Scenario == "read" && (s.Requests < 100 || s.Requests > 5000) {
 		return Settings{}, errors.New("read requests must be 100–5000")
 	}
+	if s.Pulse != nil && s.RateMode != rateUnlimited && s.Requests > 300*(s.RPS+s.Pulse.WriteRPS) {
+		return Settings{}, errors.New("maximum pulse offer duration is 300 seconds per phase")
+	}
 	return s, nil
 }
 
@@ -161,6 +171,9 @@ func trace(s Settings) []int {
 // The ordered sequence digest excludes the random cache namespace so the
 // same seed and pattern can be compared without claiming identical shard placement.
 type WorkloadPlan struct {
+	PlanSHA256     string        `json:"operation_plan_sha256,omitempty"`
+	PlannedReads   int           `json:"planned_reads,omitempty"`
+	PlannedWrites  int           `json:"planned_writes,omitempty"`
 	TraceVersion   string        `json:"trace_version"`
 	AccessPattern  AccessPattern `json:"access_pattern"`
 	Requests       int           `json:"requests"`
@@ -198,6 +211,7 @@ func unique(ids []int) []int {
 
 // Result is an observed phase. Percentiles use successful full HTTP responses.
 type Result struct {
+	Pulse               *PulseResult         `json:"pulse,omitempty"`
 	Mode                string               `json:"mode"`
 	Requests            int                  `json:"requests"`
 	Success             int                  `json:"success"`
@@ -219,16 +233,17 @@ type Result struct {
 
 // Live is the cumulative measured progress of the active HTTP phase.
 type Live struct {
-	Mode      string  `json:"mode"`
-	Completed int     `json:"completed"`
-	Success   int     `json:"success"`
-	Errors    int     `json:"errors"`
-	ElapsedMS float64 `json:"elapsed_ms"`
-	RPS       float64 `json:"rps"`
-	P95MS     float64 `json:"p95_ms"`
-	Hits      int     `json:"hits"`
-	Misses    int     `json:"misses"`
-	DBSelects int64   `json:"db_selects"`
+	Pulse     *PulseResult `json:"pulse,omitempty"`
+	Mode      string       `json:"mode"`
+	Completed int          `json:"completed"`
+	Success   int          `json:"success"`
+	Errors    int          `json:"errors"`
+	ElapsedMS float64      `json:"elapsed_ms"`
+	RPS       float64      `json:"rps"`
+	P95MS     float64      `json:"p95_ms"`
+	Hits      int          `json:"hits"`
+	Misses    int          `json:"misses"`
+	DBSelects int64        `json:"db_selects"`
 }
 
 type livePhase struct {
@@ -273,6 +288,7 @@ type Run struct {
 }
 
 type stats struct {
+	PGUpdates  *int64          `json:"pg_updates,omitempty"`
 	AppSelects *int64          `json:"app_selects"`
 	PGSelects  *int64          `json:"pg_selects"`
 	PGWork     *pgWorkSnapshot `json:"pg_work"`
@@ -289,6 +305,7 @@ type sample struct {
 
 // Service owns the run lifecycle and only accesses the profile service over HTTP.
 type Service struct {
+	pulse              *pulseRecorder
 	cpConn             *grpc.ClientConn
 	cp                 cp.ControlPlaneAPIClient
 	gateways           map[string][]regionalGateway
@@ -331,8 +348,8 @@ func NewWithNetwork(base, control, toxi string) (*Service, error) {
 		return nil, errors.New("missing profile endpoint")
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.MaxIdleConnsPerHost = 32
-	transport.MaxConnsPerHost = 32
+	transport.MaxIdleConnsPerHost = pulseMax
+	transport.MaxConnsPerHost = pulseMax
 	client := &http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return &Service{base: strings.TrimRight(base, "/"), control: strings.TrimRight(control, "/"), toxi: strings.TrimRight(toxi, "/"), client: client, run: Run{State: "idle", Results: []Result{}}}, nil
 }
@@ -362,9 +379,24 @@ func (s *Service) current() Run {
 			out.Live.RPS = float64(completed) / elapsed.Seconds()
 		}
 	}
+	var capture *pulseRecorder
+	if p := s.pulse; p != nil {
+		c := *p
+		c.events = append([]pulseEvent(nil), p.events...)
+		if c.end.IsZero() {
+			c.end = time.Now()
+		}
+		capture = &c
+	}
 	s.mu.Unlock()
+	if capture != nil {
+		live, series, _, _ := capture.snapshot()
+		series.Partial = true
+		out.Live = &live
+		out.Series = append(out.Series, series)
+	}
 	// Sorting outside the mutex prevents UI reads from delaying measured requests.
-	if out.Live != nil {
+	if out.Live != nil && out.Live.Pulse == nil {
 		sort.Float64s(values)
 		out.Live.P95MS = percentile(values, 95)
 		out.Series = append(out.Series, phaseSeries(out.Live.Mode, observations, liveElapsed, true))
@@ -435,6 +467,10 @@ func (s *Service) finish(err error) {
 		}
 		s.run.Series = append(s.run.Series, phaseSeries(p.mode, p.observations, end.Sub(p.started), true))
 	}
+	if s.pulse != nil {
+		_, s.run.Series = s.pulse.live(s.run.Series)
+		s.pulse = nil
+	}
 	s.run.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	s.live = nil
 	s.cancel = nil
@@ -454,6 +490,23 @@ func (s *Service) start(ctx context.Context, settings Settings) (Run, bool) {
 		ids = trace(settings)
 		warmIDs = unique(ids)
 		summary := workloadPlan(settings.AccessPattern, ids, warmIDs)
+		if settings.Pulse != nil {
+			h := sha256.New()
+			var raw [13]byte
+			for _, o := range pulsePlan(settings, ids) {
+				if o.write {
+					raw[0] = 1
+					summary.PlannedWrites++
+				} else {
+					raw[0] = 0
+					summary.PlannedReads++
+				}
+				binary.BigEndian.PutUint32(raw[1:5], uint32(o.id))
+				binary.BigEndian.PutUint64(raw[5:], uint64(o.due))
+				h.Write(raw[:])
+			}
+			summary.PlanSHA256 = hex.EncodeToString(h.Sum(nil))
+		}
 		plan = &summary
 	}
 	var nonce [16]byte
@@ -470,6 +523,9 @@ func (s *Service) start(ctx context.Context, settings Settings) (Run, bool) {
 		s.run.Phase = "preparing_stress"
 		s.run.Total = settings.Stress.planned()
 		s.run.Stress = emptyStress(*settings.Stress)
+	}
+	if settings.Pulse != nil {
+		s.run.Total = 3 * settings.Requests
 	}
 	s.done = make(chan struct{})
 	runCtx, cancel := context.WithTimeout(ctx, 18*time.Minute)
@@ -558,7 +614,7 @@ func (s *Service) request(ctx context.Context, mode, namespace, view string, id 
 }
 
 func (s *Service) stats(ctx context.Context) (stats, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.control+"/stats", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.control+"/stats"+statsSuffix(ctx), nil)
 	if err != nil {
 		return stats{}, err
 	}

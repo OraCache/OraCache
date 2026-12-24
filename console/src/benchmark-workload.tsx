@@ -5,7 +5,7 @@ import { useI18n, type Translate } from './i18n';
 export const patterns=['hot','uniform','distinct'] as const;
 export type AccessPattern=typeof patterns[number];
 export interface WorkloadPlan {
-  readonly trace_version:string; readonly access_pattern:AccessPattern;
+  readonly operation_plan_sha256?:string; readonly planned_reads?:number; readonly planned_writes?:number; readonly trace_version:string; readonly access_pattern:AccessPattern;
   readonly requests:number; readonly unique_profiles:number; readonly repeat_requests:number;
   readonly hot_requests:number; readonly trace_sha256:string;
 }
@@ -38,7 +38,7 @@ export function WorkloadPlanSummary({plan,active=false}:{plan:WorkloadPlan;activ
         <div><dt>{t('Requests per phase','Запросов за этап')}</dt><dd>{number(plan.requests)}</dd></div>
         <div><dt>{t('Selections from IDs 2–101','Выборов ID 2–101')}</dt><dd>{number(plan.hot_requests)}</dd></div>
         <div><dt>{t('Generator protocol','Протокол генератора')}</dt><dd>{plan.trace_version}</dd></div>
-        <div><dt>SHA-256</dt><dd className="workload-copy"><code>{plan.trace_sha256}</code><button type="button" aria-label={t('Copy trace fingerprint','Копировать отпечаток')} title={t('Copy trace fingerprint','Копировать отпечаток')} onClick={()=>{void navigator.clipboard.writeText(plan.trace_sha256).then(()=>setCopy('copied'),()=>setCopy('failed'));}}>{copy==='copied'?<Check size={14} aria-hidden="true"/>:<Copy size={14} aria-hidden="true"/>}</button><small role="status">{copy==='copied'?t('Copied','Скопировано'):copy==='failed'?t('Could not copy','Не удалось скопировать'):''}</small></dd></div>
+        {plan.operation_plan_sha256&&<><div><dt>{t("Planned HTTP GET / PUT","План HTTP GET / PUT")}</dt><dd>{number(plan.planned_reads??0)} / {number(plan.planned_writes??0)}</dd></div><div><dt>{t("Method, ID and schedule","Метод, ID и расписание")}</dt><dd><code>{plan.operation_plan_sha256}</code></dd></div></>}<div><dt>SHA-256 · ID</dt><dd className="workload-copy"><code>{plan.trace_sha256}</code><button type="button" aria-label={t('Copy trace fingerprint','Копировать отпечаток')} title={t('Copy trace fingerprint','Копировать отпечаток')} onClick={()=>{void navigator.clipboard.writeText(plan.trace_sha256).then(()=>setCopy('copied'),()=>setCopy('failed'));}}>{copy==='copied'?<Check size={14} aria-hidden="true"/>:<Copy size={14} aria-hidden="true"/>}</button><small role="status">{copy==='copied'?t('Copied','Скопировано'):copy==='failed'?t('Could not copy','Не удалось скопировать'):''}</small></dd></div>
       </dl>
       <p>{patternRule(plan.access_pattern,t)} {t('All three paths replay the exact ordered IDs. A new random cache namespace keeps the cold phase empty and can change shard placement between runs.','Все три пути повторяют точную последовательность ID. Новое случайное пространство ключей обеспечивает холодный кэш и может изменить размещение по шардам между прогонами.')}</p>
     </div>
