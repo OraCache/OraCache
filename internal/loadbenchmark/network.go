@@ -186,6 +186,46 @@ func (s *Service) applyNetwork(ctx context.Context, n Network) error {
 	return s.verifyNetwork(ctx, n)
 }
 
+// NetworkCheck records a control-plane observation of every configured TCP
+// proxy at a run boundary. A match verifies the expected toxic definitions,
+// not physical ping or continuous stability between observations.
+type NetworkCheck struct {
+	Stage           string `json:"stage"`
+	ObservedAt      string `json:"observed_at"`
+	Status          string `json:"status"`
+	VerifiedProxies int    `json:"verified_proxies,omitempty"`
+	Error           string `json:"error,omitempty"`
+}
+
+func (s *Service) recordNetworkCheck(stage string, err error) {
+	check := NetworkCheck{Stage: stage, ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Status: "matched"}
+	if err != nil {
+		check.Status, check.Error = "failed", err.Error()
+	} else {
+		check.VerifiedProxies = len((Network{}).delays())
+		for _, proxies := range s.replicationProxies {
+			check.VerifiedProxies += len(proxies)
+		}
+	}
+	s.mu.Lock()
+	s.run.NetworkChecks = append(s.run.NetworkChecks, check)
+	s.mu.Unlock()
+}
+
+func (s *Service) verifyMeasuredNetwork(ctx context.Context, stage string, n Network) error {
+	if s.toxi == "" {
+		return nil
+	}
+	bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	err := s.verifyNetwork(bounded, n)
+	s.recordNetworkCheck(stage, err)
+	if err != nil {
+		return fmt.Errorf("network verification failed at %s: %w", stage, err)
+	}
+	return nil
+}
+
 var errNetworkCleanup = errors.New("network cleanup failed")
 
 func (s *Service) runWithNetwork(ctx context.Context, settings Settings, ids, warmIDs []int, namespace string) (err error) {
@@ -199,17 +239,25 @@ func (s *Service) runWithNetwork(ctx context.Context, settings Settings, ids, wa
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if resetErr := s.resetNetwork(cleanup); resetErr != nil {
+		resetErr := s.resetNetwork(cleanup)
+		s.recordNetworkCheck("cleared", resetErr)
+		if resetErr != nil {
 			err = errors.Join(err, fmt.Errorf("%w: %w", errNetworkCleanup, resetErr))
 		}
 	}()
 	applyCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	err = s.applyNetwork(applyCtx, settings.Network)
 	cancel()
+	s.recordNetworkCheck("applied", err)
 	if err != nil {
 		return fmt.Errorf("network setup failed: %w", err)
 	}
-	return s.executeScenario(ctx, settings, ids, warmIDs, namespace)
+	if err = s.executeScenario(ctx, settings, ids, warmIDs, namespace); err != nil {
+		return err
+	}
+	// A restart/reset between setup and cleanup must not make successful
+	// HTTP responses appear to have been measured under the requested WAN.
+	return s.verifyMeasuredNetwork(ctx, "before_cleanup", settings.Network)
 }
 
 func (s *Service) executeScenario(ctx context.Context, settings Settings, ids, warmIDs []int, ns string) error {

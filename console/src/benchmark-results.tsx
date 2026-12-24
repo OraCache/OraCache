@@ -1,3 +1,4 @@
+import {completeEvidence} from './benchmark-repeatability';
 import { RawRunDownload } from './benchmark-export-controls';
 import type { Result, Run } from './benchmark';
 import { Empty, Problem, Table } from './ui';
@@ -13,13 +14,13 @@ const phases = [
 ] as const;
 const format = (locale: string) => (n: number, precision = 0) => n.toLocaleString(locale, { maximumFractionDigits: precision, minimumFractionDigits: precision });
 const qps = (r: Result) => r.duration_ms > 0 ? r.pg_selects * 1000 / r.duration_ms : 0;
-export function resultWarnings(results: Result[], t: Translate = english): string[] {
+export function resultWarnings(results: Result[], t: Translate = english, relative=true): string[] {
   const warnings: string[] = [];
   if (results.some(r => r.errors > 0)) warnings.push(t('Some requests failed or returned mismatching data. Latency percentiles cover successful requests only.', 'Часть запросов завершилась ошибкой или вернула несовпадающие данные. Перцентили задержки рассчитаны только по успешным запросам.'));
   if (results.some(r => r.db_selects !== r.pg_selects)) warnings.push(t('Application SELECT count differs from PostgreSQL observations. Other database traffic or measurement errors may affect this run.', 'Число SELECT в приложении отличается от наблюдений PostgreSQL. На результаты могли повлиять другие обращения к БД или ошибки измерения.'));
   const direct = results.find(r => r.mode === 'direct');
   const warm = results.find(r => r.mode === 'warm');
-  if (direct && warm && direct.success && warm.success && warm.p95_ms >= direct.p95_ms)
+  if (relative && direct && warm && direct.success && warm.success && warm.p95_ms >= direct.p95_ms)
     warnings.push(t('Warm cache was not faster at p95 in this run. Local indexed PostgreSQL reads may be faster than a distributed Raft read; compare database load separately.', 'Прогретый кэш не быстрее по p95 в этом прогоне. Чтение по индексу в локальном PostgreSQL может быть быстрее распределённого чтения Raft; сравнивайте нагрузку на БД отдельно.'));
   return warnings;
 }
@@ -40,7 +41,7 @@ export function BenchmarkResults({results,run}:{results:Result[];run?:Run}) {
     [t('PG work counter status','Статус счётчиков работы БД'),r=>r.pg_work_issue?pgWorkIssueText(r.pg_work_issue,t):r.pg_work?t('Observed','Измерено'):'—'],
   ]:[];
   return <section className="bench-record">
-    {resultWarnings(results,t).map(warning=><Problem key={warning}>{warning}</Problem>)}
+    {resultWarnings(results,t,!run||completeEvidence(run)).map(warning=><Problem key={warning}>{warning}</Problem>)}
     <details className="bench-disclosure"><summary><span>{t('Measured results','Результаты измерений')}</span><small>{t('Exact values','Точные значения')} · {results.length} / 3</small></summary>
       {!results.length ? <Empty>{t('No completed phases yet.', 'Пока нет завершённых этапов.')}</Empty> : <div className="benchmark-result-body">
         <Table heads={[t('Metric','Метрика'), ...phases.map(p => p.number + ' · ' + phaseLabel(p.mode, t))]}>

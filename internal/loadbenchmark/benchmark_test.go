@@ -66,19 +66,26 @@ type fakeProfiles struct {
 	wrongCounter  bool
 	wantView      string
 	includePGWork bool
+	resetPGWorkAt int
+	statsCalls    int
 }
 
 func (f *fakeProfiles) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if r.URL.Path == "/stats" {
+		f.statsCalls++
 		pg := f.selects
 		if f.wrongCounter {
 			pg = f.selects * 2
 		}
 		result := map[string]any{"app_selects": f.selects, "pg_selects": pg}
 		if f.includePGWork {
-			result["pg_work"] = map[string]any{"execution_ms": float64(pg) * .5, "shared_blks_hit": pg * 4, "shared_blks_read": pg, "rows": pg, "temp_blks_read": 0, "temp_blks_written": 0, "stats_reset": "epoch", "dealloc": 0}
+			epoch := "epoch"
+			if f.resetPGWorkAt > 0 && f.statsCalls >= f.resetPGWorkAt {
+				epoch = "reset"
+			}
+			result["pg_work"] = map[string]any{"execution_ms": float64(pg) * .5, "shared_blks_hit": pg * 4, "shared_blks_read": pg, "rows": pg, "temp_blks_read": 0, "temp_blks_written": 0, "stats_reset": epoch, "dealloc": 0}
 		}
 		_ = json.NewEncoder(w).Encode(result)
 		return
@@ -475,5 +482,18 @@ func TestProfileRunRecordsPGWorkOnlyAtPhaseBoundaries(t *testing.T) {
 	}
 	if *run.Results[2].PGWork != (PGWork{}) {
 		t.Fatal("warm no-SELECT work must be measured zero")
+	}
+}
+
+func TestKnownPostgreSQLStatsResetInvalidatesOtherwiseMatchingCounts(t *testing.T) {
+	// All three HTTP phases and application/PG counts still agree; only the
+	// reported statistics epoch changes during the final zero-SELECT phase.
+	run := sampleRun(t, &fakeProfiles{cache: map[string]bool{}, includePGWork: true, resetPGWorkAt: 6})
+	if run.State != "error" || len(run.Results) != 3 || !strings.Contains(run.Error, "reset_or_eviction") {
+		t.Fatalf("reset must invalidate measurement: %+v", run)
+	}
+	warm := run.Results[2]
+	if warm.Success != 100 || warm.DBSelects != 0 || warm.PGSelects != 0 || warm.PGWork != nil || warm.PGWorkIssue != "reset_or_eviction" {
+		t.Fatalf("absolute measurements not preserved: %+v", warm)
 	}
 }

@@ -1,4 +1,5 @@
-import type { Run } from './benchmark';
+import type { Run,Result } from './benchmark';
+import {networkEvidence} from './benchmark-network-evidence';
 import type { BenchmarkTopology } from './benchmark-topology';
 import { modes, phaseLabel, type Phase } from './benchmark-chart-utils';
 import type { Translate } from './i18n';
@@ -35,8 +36,15 @@ export function sameRequestPlan(a:Run,b:Run):boolean {
     (x.rate_mode??'fixed')===(y.rate_mode??'fixed')&&x.rps===y.rps;
 }
 
+/** A complete phase has all requested successful responses, matched SQL
+ * counters and no known statistics reset/inconsistency. */
+export function completeReadPhase(r:Result|undefined,n:number):boolean {
+  return !!r&&r.requests===n&&r.success===n&&r.errors===0&&validMS(r.p50_ms)&&validMS(r.p95_ms)&&validMS(r.p99_ms)&&r.p50_ms<=r.p95_ms&&r.p95_ms<=r.p99_ms&&validMS(r.rps)&&
+    validCount(r.db_selects)&&r.db_selects===r.pg_selects&&!['reset_or_eviction','counter_decreased','counter_inconsistent'].includes(r.pg_work_issue??'');
+}
 export function completeEvidence(run:Run):boolean {
-  if((run.topology_status!==undefined&&run.topology_status!=='matched')||run.state!=='done'||run.completed!==run.total||!validCount(run.settings.requests)||run.settings.requests===0)return false;
+  const network=networkEvidence(run);
+  if((network!=='legacy'&&network!=='verified')||(run.topology_status!==undefined&&run.topology_status!=='matched')||run.state!=='done'||run.completed!==run.total||!validCount(run.settings.requests)||run.settings.requests===0)return false;
   const n=run.settings.requests;
   if(experimentScenario(run)==='replication'){
     const a=run.write_ack,targets=regionTargets(run),rows=run.replication_results??[];
@@ -46,8 +54,7 @@ export function completeEvidence(run:Run):boolean {
   }
   return run.results?.length===3&&modes.every(mode=>{
     const r=run.results?.find(item=>item.mode===mode);
-    return !!r&&r.requests===n&&r.success===n&&r.errors===0&&validMS(r.p95_ms)&&validMS(r.rps)&&
-      validCount(r.db_selects)&&r.db_selects===r.pg_selects;
+    return completeReadPhase(r,n);
   })===true;
 }
 
@@ -82,7 +89,7 @@ function networkKey(run:Run):string|undefined {
 }
 
 export function sameRecordedConditions(a:Run,b:Run):boolean {
-  if(!sameRequestPlan(a,b)||!completeEvidence(a)||!completeEvidence(b))return false;
+  if(!sameRequestPlan(a,b)||!completeEvidence(a)||!completeEvidence(b)||networkEvidence(a)!==networkEvidence(b))return false;
   const topology=recordedTopologyKey(a.topology),network=networkKey(a);
   return topology!==undefined&&network!==undefined&&topology===recordedTopologyKey(b.topology)&&network===networkKey(b);
 }

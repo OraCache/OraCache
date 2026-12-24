@@ -56,7 +56,7 @@ it('shows observed live metrics, then signed changes even when latency gets wors
   expect(html).toContain('100.0');
   expect(html).toContain('2.45 ms');
   expect(html).not.toContain('class="band-mark p99"');
-  const final = renderToStaticMarkup(<BenchmarkMonitor run={{ state: 'done', phase: 'done', settings, completed: 330, total: 330, results: [direct, warm] }} />);
+  const final = renderToStaticMarkup(<BenchmarkMonitor run={{ state: 'done', phase: 'done', settings, completed: 330, total: 330, results: [direct,{...direct,mode:'cold'},warm] }} />);
   expect(final).toContain('Comparison complete');
   expect(final).toContain('+33.3%');
   expect(final).toContain('−100.0%');
@@ -356,7 +356,7 @@ it('distinguishes measured database effort from missing, reset, and invalid SQL 
   const exact=renderToStaticMarkup(<BenchmarkResults results={[a,b]}/>);
   expect(exact).toContain('PG SQL execution (total ms)');
   expect(exact).toContain('PG shared buffer hits');
-  const instrument=renderToStaticMarkup(<BenchmarkMonitor run={{state:'done',phase:'done',settings,completed:330,total:330,results:[a,b]}}/>);
+  const instrument=renderToStaticMarkup(<BenchmarkMonitor run={{state:'done',phase:'done',settings,completed:330,total:330,results:[a,{...a,mode:'cold'},b]}}/>);
   expect(instrument).toContain('PG exec ms / 100');
   expect(instrument).toContain('−100.0%');
 });

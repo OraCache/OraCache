@@ -45,7 +45,7 @@ export function SourceNotice({ source, state, children }: { source: string; stat
 export function Details({ rows }: { rows: readonly (readonly [string, ReactNode])[] }) {
   return <dl className="details">{rows.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value ?? '—'}</dd></div>)}</dl>;
 }
-export function Table({ heads, children }: { heads: readonly string[]; children: ReactNode }) {
+export function Table({ heads, children, label }: { heads: readonly string[]; children: ReactNode; label?:string }) {
   const { t } = useI18n();
   const container = useRef<HTMLDivElement>(null);
   const [overflow, setOverflow] = useState(false);
@@ -62,8 +62,8 @@ export function Table({ heads, children }: { heads: readonly string[]; children:
   }, []);
   return <>{overflow && <div className="table-scroll-hint"><ArrowRight size={13} aria-hidden="true"/>{t("Scroll for more columns", "Прокрутите для остальных столбцов")}</div>}
     <div className="table-wrap" ref={container} data-columns={heads.length} tabIndex={overflow ? 0 : undefined}
-      role={overflow ? "region" : undefined} aria-label={overflow ? t("Scrollable data table", "Прокручиваемая таблица данных") : undefined}>
-      <table><thead><tr>{heads.map(item => <th key={item} scope="col">{item}</th>)}</tr></thead><tbody>{children}</tbody></table>
+      role={overflow ? "region" : undefined} aria-label={overflow ? label??t("Scrollable data table", "Прокручиваемая таблица данных") : undefined}>
+      <table aria-label={label}><thead><tr>{heads.map(item => <th key={item} scope="col">{item}</th>)}</tr></thead><tbody>{children}</tbody></table>
     </div></>;
 }
 export function Activity({ events, compact = false }: { events: readonly ObservedEvent[]; compact?: boolean }) {

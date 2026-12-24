@@ -1,3 +1,5 @@
+import type {NetworkCheck} from './benchmark-network-evidence';
+import {NetworkObservations} from './benchmark-network-observations';
 import {QuickExperiments,experimentSettings,type ExperimentPreset} from './benchmark-experiments';
 import { TopologyObservation } from './benchmark-topology-observation';
 import { ProfileFreshness } from './benchmark-freshness';
@@ -65,7 +67,7 @@ export interface PhaseWindow { readonly start_ms:number; readonly end_ms:number;
 export interface PhaseSeries { readonly mode:Mode; readonly interval_ms:number; readonly partial:boolean; readonly windows:readonly PhaseWindow[] }
 export interface Run {
   readonly id?:string; readonly started_at?:string; readonly finished_at?:string; readonly series?:readonly PhaseSeries[];
-  readonly cancel_requested?:boolean;
+  readonly cancel_requested?:boolean; readonly network_checks?:readonly NetworkCheck[];
   state: 'idle' | 'running' | 'done' | 'error' | 'cancelled'; phase: string; completed: number; total: number;
   settings: Settings; results: Result[] | null; error?: string; live?: LiveMeasurement;
   topology?:BenchmarkTopology; readonly topology_start_at?:string; readonly topology_end?:BenchmarkTopology; readonly topology_end_at?:string; readonly topology_status?:'start_only'|'matched'|'changed'|'unavailable'; readonly workload_plan?:WorkloadPlan; readonly replication_plan?:ReplicationPlan; replication_results?:ReplicationResult[]; write_ack?:WriteAck; readonly write_observations?:readonly WriteObservation[];
@@ -395,12 +397,17 @@ export function BenchmarkPage({ config }: { config?: Config }) {
       <details className="bench-disclosure"><summary><span>{t('Run methodology','Методика прогона')}</span></summary>
       <div className="bench-method">
         <p>{t('Added RTT is split across both directions by a network proxy. The values are configured, not measured ping.','Добавленная задержка RTT разделяется сетевым прокси между направлениями. Это заданные значения, а не измеренный ping.')}</p>
+        {scenario==='replication'?<>
+          <p>{t('The generator sends sequential gRPC writes through the master Gateway. Each acknowledged value and revision is checked independently via local-only reads through slave Gateways.','Нагрузчик последовательно выполняет записи gRPC через Gateway master. Подтверждённое значение и ревизия независимо проверяются локальными чтениями через Gateway каждого slave.')}</p>
+          <p>{t('ACK latency and observed delivery after ACK are separate measurements. Delivery includes polling and the local reply; no HTTP profile or PostgreSQL traffic is generated.','Задержка ACK и наблюдаемая доставка после ACK — отдельные измерения. Доставка включает опрос и локальный ответ; запросы к сервису профилей и PostgreSQL не выполняются.')}</p>
+        </>:<>
         <p>{t('The generator replays the same profile IDs, seed and HTTP endpoint: first PostgreSQL, then an empty cache namespace, then the same warmed keys.','Генератор повторяет те же ID, seed и HTTP-метод: сначала PostgreSQL, затем пустой кэш, затем те же прогретые ключи.')}</p>
         <p className="benchmark-note">{t("Basic profile: one indexed lookup. Profile overview: profile plus related indexed social connections and activity data. Both use real SQL without artificial delays.", "Базовый профиль: один индексный поиск. Расширенный: профиль, связи и активность по индексам. Оба используют реальные SQL-запросы без искусственной задержки.")}</p>
+        </>}
         {observedRun?.topology&&<p>{t('Measured topology','Топология замера')}: {observedRun.topology.regions.length} {t('regions','регионов')} · {observedRun.topology.partition_count} {t('shards per region','шардов на регион')} · rev {safeRevision(observedRun.topology.revision)??t('see source','см. JSON')}</p>}
-        {observedRun&&<TopologyObservation run={observedRun}/>}
-        {observedRun && <><p>{observedRun.settings.scenario==='replication'?t('Sequential write replication probe','Проверка репликации последовательных записей'):viewName(observedRun.settings.view,t)} · {observedRun.settings.requests} {observedRun.settings.scenario==='replication'?t('writes','записей'):t('requests per phase','запросов за этап')} · {observedRun.settings.concurrency} {t('concurrent requests','параллельных запросов')} · {observedRun.settings.rate_mode==='unlimited'?t('Unlimited RPS','Без ограничения RPS'):`${t('target','цель')} ${observedRun.settings.rps} RPS`} · seed {observedRun.settings.seed}</p><AppliedNetwork run={observedRun}/></>}
-        <p>{t('Progress includes database preparation. The comparison chart shows cumulative phase aggregates; the timeline uses real completion windows recorded by the generator. Only successful full HTTP responses enter latency percentiles.','Общий прогресс включает подготовку БД. Сравнение показывает накопленные показатели этапов; динамика строится по реальным интервалам завершения запросов, записанным генератором. В перцентили входят только полные успешные HTTP-ответы.')}</p>
+        {observedRun&&<><TopologyObservation run={observedRun}/><NetworkObservations run={observedRun}/></>}
+        {observedRun && <><p>{observedRun.settings.scenario==='replication'?<>{observedRun.settings.requests} {t('sequential writes','записей последовательно')}{observedRun.replication_plan&&` · ${observedRun.replication_plan.protocol} · ${t('poll','опрос')} ${observedRun.replication_plan.poll_interval_ms} ${t('ms','мс')} · ${t('deadline','таймаут')} ${observedRun.replication_plan.slave_deadline_ms} ${t('ms','мс')}`}</>:<>{viewName(observedRun.settings.view,t)} · {observedRun.settings.requests} {t('requests per phase','запросов за этап')} · {observedRun.settings.concurrency} {t('concurrent requests','параллельных запросов')} · {observedRun.settings.rate_mode==='unlimited'?t('Unlimited RPS','Без ограничения RPS'):`${t('target','цель')} ${observedRun.settings.rps} RPS`} · seed {observedRun.settings.seed}</>}</p><AppliedNetwork run={observedRun}/></>}
+        <p>{scenario==='replication'?t('Progress counts completed write probes. Delivery percentiles contain only acknowledged, matching local observations; mismatches, timeouts and cancellations are shown separately.','Прогресс — завершённые пробы записи. Перцентили доставки учитывают только подтверждённые совпадающие локальные наблюдения; расхождения, таймауты и отмены отображаются отдельно.'):t('Progress includes database preparation. The comparison chart shows cumulative phase aggregates; the timeline uses real completion windows recorded by the generator. Only successful full HTTP responses enter latency percentiles.','Общий прогресс включает подготовку БД. Сравнение показывает накопленные показатели этапов; динамика строится по реальным интервалам завершения запросов, записанным генератором. В перцентили входят только полные успешные HTTP-ответы.')}</p>
       </div></details>
       <details className="bench-disclosure"><summary><span>{t('Inspect a profile','Просмотр профиля')}</span><small>{t('Manual HTTP request','Ручной HTTP-запрос')}</small></summary>
         <form className="benchmark-profile" onSubmit={e => { e.preventDefault(); void inspect(); }}>

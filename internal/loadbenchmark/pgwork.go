@@ -43,7 +43,8 @@ func (s *pgWorkSnapshot) complete() bool {
 
 // pgWorkDelta conservatively rejects a reset/entry eviction or a decreasing
 // counter rather than fabricating a reduction. The legacy SQL count check
-// remains independent and still determines whether the benchmark is valid.
+// remains independent. Known resets, eviction and inconsistent counters also
+// invalidate the comparison; missing optional work counters stay unavailable.
 func pgWorkDelta(before, after *pgWorkSnapshot, selects int64) (*PGWork, string) {
 	if before == nil && after == nil {
 		return nil, ""

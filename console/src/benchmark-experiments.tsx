@@ -3,8 +3,8 @@ import type { Run } from './benchmark';
 import {useI18n} from './i18n';
 
 export const experimentPresets=[
-  {id:'local_overview',view:'overview',dbRTT:0,en:'Local baseline',ru:'Локальный замер',detail:'Overview · 0 / 0 / 0',detailRU:'Обзор · 0 / 0 / 0',icon:Network},
-  {id:'database_wan',view:'overview',dbRTT:60,en:'Database only +60 ms',ru:'Только БД +60 мс',detail:'Overview · 0 / 0 / 60',detailRU:'Обзор · 0 / 0 / 60',icon:Database},
+  {id:'local_overview',view:'overview',dbRTT:0,en:'Local baseline',ru:'Локальный замер',detail:'Overview · 0 / 0 / 0',detailRU:'Расширенный · 0 / 0 / 0',icon:Network},
+  {id:'database_wan',view:'overview',dbRTT:60,en:'Database only +60 ms',ru:'Только БД +60 мс',detail:'Overview · 0 / 0 / 60',detailRU:'Расширенный · 0 / 0 / 60',icon:Database},
   {id:'indexed_local',view:'basic',dbRTT:0,en:'Indexed lookup',ru:'Индексный поиск',detail:'Basic · 0 / 0 / 0',detailRU:'Базовый · 0 / 0 / 0',icon:ScanLine},
 ] as const;
 export type ExperimentPreset=typeof experimentPresets[number]['id'];

@@ -485,3 +485,28 @@ varying one factor cannot reveal interactions. Repeat each condition and vary
 order for stronger evidence. Background scheduling, cache placement and
 host load remain uncontrolled; neither a measured speedup nor a slowdown is
 hidden or guaranteed.
+
+### WAN and PostgreSQL boundary validity
+
+For a configured Toxiproxy experiment, the generator verifies the exact
+active latency toxic definitions on every configured HTTP and replication
+proxy after applying settings. Read experiments recheck after database
+preparation and after the direct and cold phases; both read and replication
+experiments check again before removing configured delays. Finally, a cleanup
+check verifies the zero-added-delay configuration. All management requests
+occur outside the timed read intervals. The record includes UTC check times,
+the stage, matching/failing result, number of fully verified proxies and any
+failure. These observations verify configurations at boundaries, not measured
+RTT or continuous stability. Historical records without check evidence remain
+unchanged and do not join a stricter new repeatability cohort. Cancelling
+still attempts cleanup; a failed check invalidates the run without deleting
+its measured observations.
+
+A known pg_stat_statements reset, statement eviction, decreasing or
+inconsistent work counter invalidates the comparison even when app and
+PostgreSQL SELECT deltas happen to agree. Missing optional work counters stay
+unknown; legacy application/PostgreSQL count validation remains mandatory.
+The live hero allows only provisional relative differences with valid
+observed samples and a complete direct baseline. A failed, cancelled or
+unverified terminal run keeps absolute data and exact exports, but never
+shows a colored relative performance conclusion.

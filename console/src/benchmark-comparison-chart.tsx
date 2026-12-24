@@ -1,3 +1,4 @@
+import {networkEvidenceLabel} from './benchmark-network-evidence';
 import {useState} from 'react';
 import {axisLimit} from './benchmark-chart-utils';
 import {comparisonNetworkChanges,comparisonSeries,type ComparisonMetric} from './benchmark-comparison';
@@ -14,6 +15,7 @@ export function ComparisonConditions({a,b}:{a:Run;b:Run}) {
   return <div className="comparison-conditions">
     <strong>{t('Recorded conditions','Зафиксированные условия')}</strong>
     <div>{confirmed?t('Matching boundary topology','Снимки топологии обоих прогонов совпадают'):matching?t('Initial topology matches; end not proven','Начальные снимки топологии совпадают; конец не подтверждён'):t('Topology differs or is unverified','Топология различается или не подтверждена')}</div>
+    <small>A: {networkEvidenceLabel(a,t)} · B: {networkEvidenceLabel(b,t)}</small>
     {changes===undefined?<small>{t('WAN settings unavailable','Настройки WAN недоступны')}</small>:changes.length===0?<small>{t('No recorded RTT differences','Зафиксированные RTT одинаковы')}</small>:<ul>
       {changes.map(change=><li key={change.label}><span>{change.label}</span><b>A {change.a??'—'} · B {change.b??'—'} {t('ms RTT','мс RTT')}</b></li>)}
     </ul>}

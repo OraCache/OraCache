@@ -890,3 +890,8 @@
 .comparison-chart>p {font-size:11px;color:var(--muted);line-height:1.4;margin-top:3px;}
 @media(max-width:500px){.comparison-chart {padding:8px;margin:0 8px 8px;}.comparison-chart-row {grid-template-columns:1fr;gap:5px;}.comparison-chart-legend small{margin-left:0;}}
 @media(prefers-reduced-motion:reduce){.comparison-chart-track i {transition:none;}}
+.topology-observation>summary>strong {display:flex;align-items:center;gap:6px;min-width:0;}
+.topology-observation>summary>strong>svg {flex:none;color:var(--muted);transition:transform 150ms ease-out;}
+.topology-observation[open]>summary>strong>svg {transform:rotate(90deg);}
+.topology-observation h4 {font-size:12px;margin:12px 0 4px;font-weight:650;}
+@media(prefers-reduced-motion:reduce){.topology-observation>summary>strong>svg {transition:none;}}

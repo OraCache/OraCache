@@ -237,15 +237,16 @@ type livePhase struct {
 
 // Run is the published snapshot of the current or most recent experiment.
 type Run struct {
-	ID              string        `json:"id,omitempty"`
-	StartedAt       string        `json:"started_at,omitempty"`
-	FinishedAt      string        `json:"finished_at,omitempty"`
-	Series          []PhaseSeries `json:"series,omitempty"`
-	Topology        *Topology     `json:"topology,omitempty"`
-	TopologyStartAt string        `json:"topology_start_at,omitempty"`
-	TopologyEnd     *Topology     `json:"topology_end,omitempty"`
-	TopologyEndAt   string        `json:"topology_end_at,omitempty"`
-	TopologyStatus  string        `json:"topology_status,omitempty"`
+	ID              string         `json:"id,omitempty"`
+	StartedAt       string         `json:"started_at,omitempty"`
+	FinishedAt      string         `json:"finished_at,omitempty"`
+	Series          []PhaseSeries  `json:"series,omitempty"`
+	Topology        *Topology      `json:"topology,omitempty"`
+	TopologyStartAt string         `json:"topology_start_at,omitempty"`
+	TopologyEnd     *Topology      `json:"topology_end,omitempty"`
+	TopologyEndAt   string         `json:"topology_end_at,omitempty"`
+	TopologyStatus  string         `json:"topology_status,omitempty"`
+	NetworkChecks   []NetworkCheck `json:"network_checks,omitempty"`
 
 	WorkloadPlan       *WorkloadPlan      `json:"workload_plan,omitempty"`
 	ReplicationPlan    *ReplicationPlan   `json:"replication_plan,omitempty"`
@@ -334,6 +335,7 @@ func (s *Service) current() Run {
 	out.Results = append([]Result{}, out.Results...)
 	out.Series = append([]PhaseSeries{}, out.Series...)
 	out.WriteObservations = append([]WriteObservation(nil), out.WriteObservations...)
+	out.NetworkChecks = append([]NetworkCheck(nil), out.NetworkChecks...)
 	var values []float64
 	var observations []phaseObservation
 	var liveElapsed time.Duration
@@ -648,6 +650,9 @@ func (s *Service) execute(ctx context.Context, settings Settings, ids, warmIDs [
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := s.verifyMeasuredNetwork(ctx, "prepared", settings.Network); err != nil {
+		return err
+	}
 	reference := make(map[int][sha256.Size]byte)
 	for _, phase := range []string{"direct", "cold", "warm"} {
 		s.phase(phase)
@@ -730,6 +735,19 @@ func (s *Service) execute(ctx context.Context, settings Settings, ids, warmIDs [
 		}
 		if result.DBSelects != headerSelects || result.PGSelects != headerSelects {
 			return fmt.Errorf("%s: SQL counters disagree (HTTP=%d app=%d PostgreSQL=%d); another request or counter reset may have contaminated the run", phase, headerSelects, result.DBSelects, result.PGSelects)
+		}
+		// Count agreement alone cannot establish trustworthy PostgreSQL
+		// observations after a known stats reset or statement eviction.
+		switch result.PGWorkIssue {
+		case "reset_or_eviction", "counter_decreased", "counter_inconsistent":
+			return fmt.Errorf("%s: PostgreSQL observations invalid (%s)", phase, result.PGWorkIssue)
+		}
+		// Verify active toxics outside the timed interval, before the next
+		// phase. The final warm boundary is checked before cleanup.
+		if phase != "warm" {
+			if err := s.verifyMeasuredNetwork(ctx, "after_"+phase, settings.Network); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

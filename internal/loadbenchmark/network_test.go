@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -189,5 +191,80 @@ func TestRegionalProxyDelaysAndCleanup(t *testing.T) {
 	}
 	if err := svc.verifyNetwork(ctx, Network{}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestNetworkChecksAtBoundariesDetectChangedToxicsAndStillClean(t *testing.T) {
+	for _, tc := range []struct {
+		name, stage         string
+		resetAt, wantPhases int
+	}{
+		{"unchanged", "", 0, 3},
+		{"reset between read phases", "after_direct", 2, 1},
+		{"reset after warm measurement", "before_cleanup", 6, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := makeFakeToxi()
+			admin := httptest.NewServer(f)
+			defer admin.Close()
+			profiles := &fakeProfiles{cache: map[string]bool{}}
+			var statsCalls atomic.Int32
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/stats" && int(statsCalls.Add(1)) == tc.resetAt {
+					f.mu.Lock()
+					clear(f.values["db"])
+					f.mu.Unlock()
+				}
+				profiles.ServeHTTP(w, r)
+			}))
+			defer target.Close()
+			svc, err := NewWithNetwork(target.URL, target.URL, admin.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			settings, err := (Settings{Requests: 100, RateMode: rateUnlimited, Network: Network{DBRTTMS: 60}}).defaults()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if _, ok := svc.start(ctx, settings); !ok {
+				t.Fatal("start rejected")
+			}
+			svc.Wait()
+			run := svc.current()
+			if len(run.Results) != tc.wantPhases {
+				t.Fatalf("wrong retained measurements: %+v", run)
+			}
+			if len(run.NetworkChecks) < 2 || run.NetworkChecks[0].Stage != "applied" || run.NetworkChecks[0].Status != "matched" {
+				t.Fatalf("missing initial check: %+v", run.NetworkChecks)
+			}
+			last := run.NetworkChecks[len(run.NetworkChecks)-1]
+			if last.Stage != "cleared" || last.Status != "matched" || last.VerifiedProxies != 3 {
+				t.Fatalf("cleanup not verified: %+v", run.NetworkChecks)
+			}
+			if tc.stage == "" {
+				if run.State != "done" || len(run.NetworkChecks) != 6 {
+					t.Fatalf("wrong success evidence: %+v", run)
+				}
+				for _, check := range run.NetworkChecks {
+					if check.Status != "matched" || check.VerifiedProxies != 3 || check.ObservedAt == "" {
+						t.Fatalf("bad observation: %+v", check)
+					}
+				}
+			} else {
+				failed := run.NetworkChecks[len(run.NetworkChecks)-2]
+				if run.State != "error" || !strings.Contains(run.Error, tc.stage) || failed.Stage != tc.stage || failed.Status != "failed" || failed.VerifiedProxies != 0 {
+					t.Fatalf("changed WAN accepted or evidence lost: %+v", run)
+				}
+			}
+			if err := svc.verifyNetwork(ctx, Network{}); err != nil {
+				t.Fatalf("toxics remained after run: %v", err)
+			}
+			saved, ok := svc.archivedRun(run.ID)
+			if !ok || !reflect.DeepEqual(saved.NetworkChecks, run.NetworkChecks) {
+				t.Fatal("boundary evidence not archived")
+			}
+		})
 	}
 }

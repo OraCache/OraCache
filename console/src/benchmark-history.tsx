@@ -1,3 +1,4 @@
+import {NetworkObservations} from './benchmark-network-observations';
 import {ComparisonChart,ComparisonConditions} from './benchmark-comparison-chart';
 import { TopologyObservation } from './benchmark-topology-observation';
 import { RawRunDownload } from './benchmark-export-controls';
@@ -58,6 +59,7 @@ function RunFacts({run}:{run:Run}) {
       {regional.map(r=><div key={r.id}><strong>{r.id}</strong><small>{r.role} · {r.gateways.length} GW · {r.partitions.length} {t('shards','шард.')}</small><span>{r.partitions.map(p=>`P${p.id}: ${p.replicas.length} ${t('replicas','репл.')}`).join(' · ')}</span></div>)}
     </details>}
     <TopologyObservation run={run}/>
+    <NetworkObservations run={run}/>
   </section>;
 }
 
