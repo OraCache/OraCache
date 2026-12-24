@@ -2,6 +2,7 @@ import type { Result, Run } from './benchmark';
 import { Empty, Problem, Table } from './ui';
 import { useI18n, type Translate } from './i18n';
 import { phaseLabel } from './benchmark-chart-utils';
+import { pgWorkIssueText } from './benchmark-pgwork';
 const english: Translate = (en) => en;
 
 const phases = [
@@ -26,6 +27,17 @@ export function BenchmarkResults({results,run}:{results:Result[];run?:Run}) {
   const {t,locale}=useI18n();
   const fmt=format(locale);
   const rate=(r:Result)=>r.mode==='direct'?'—':`${fmt(r.hit_rate*100,1)}%`;
+  const hasPG=results.some(r=>r.pg_work||r.pg_work_issue);
+  const pg=(r:Result,field:'execution_ms'|'shared_blks_hit'|'shared_blks_read'|'rows'|'temp_blks_read'|'temp_blks_written')=>r.pg_work?fmt(r.pg_work[field],field==='execution_ms'?3:0):'—';
+  const workRows:readonly (readonly [string,(r:Result)=>string])[]=hasPG?[
+    [t('PG SQL execution (total ms)','Выполнение SQL (мс всего)'),r=>pg(r,'execution_ms')],
+    [t('PG shared buffer hits','Попадания в shared buffers'),r=>pg(r,'shared_blks_hit')],
+    [t('PG shared buffer reads','Чтения shared buffers'),r=>pg(r,'shared_blks_read')],
+    [t('PG rows returned','Строки, возвращённые SQL'),r=>pg(r,'rows')],
+    [t('PG temp blocks read','Прочитано temp blocks'),r=>pg(r,'temp_blks_read')],
+    [t('PG temp blocks written','Записано temp blocks'),r=>pg(r,'temp_blks_written')],
+    [t('PG work counter status','Статус счётчиков работы БД'),r=>r.pg_work_issue?pgWorkIssueText(r.pg_work_issue,t):r.pg_work?t('Observed','Измерено'):'—'],
+  ]:[];
   return <section className="bench-record">
     {resultWarnings(results,t).map(warning=><Problem key={warning}>{warning}</Problem>)}
     <details className="bench-disclosure"><summary><span>{t('Measured results','Результаты измерений')}</span><small>{t('Exact values','Точные значения')} · {results.length} / 3</small></summary>
@@ -41,6 +53,7 @@ export function BenchmarkResults({results,run}:{results:Result[];run?:Run}) {
             [t('PostgreSQL SELECTs', 'SELECT в PostgreSQL'), (r: Result) => fmt(r.pg_selects)],
             [t('App SELECTs', 'SELECT приложения'), (r: Result) => fmt(r.db_selects)],
             [t('PostgreSQL SELECTs/s', 'SELECT в PostgreSQL/с'), (r: Result) => fmt(qps(r), 1)],
+            ...workRows,
             [t('Cache hit rate', 'Доля попаданий в кэш'), rate],
             [t('Cache hits / misses', 'Попадания / промахи'), (r: Result) => r.mode === 'direct' ? '—' : `${fmt(r.hits)} / ${fmt(r.misses)}`],
             [t('Errors / mismatches', 'Ошибки / расхождения'), (r: Result) => fmt(r.errors)],

@@ -4,6 +4,7 @@ import { useI18n, type Translate } from './i18n';
 import { axisLimit, modes, phaseLabel, type Phase } from './benchmark-chart-utils';
 import { PhaseTimeline } from './benchmark-timeline';
 import { patternName } from './benchmark-workload';
+import { PGWorkPanel, pgWorkValue } from './benchmark-pgwork';
 export { axisLimit, phaseLabel, type Phase } from './benchmark-chart-utils';
 
 const metrics = ['latency', 'rps', 'sql', 'qps', 'hits', 'errors'] as const;
@@ -101,6 +102,9 @@ export function PhasePlot({run,starting=false,network}:{run?:Run;starting?:boole
     return a != null && a > 0 && b != null ? (b/a-1)*100 : undefined;
   };
   const deltaP95 = change('latency'), deltaSQL = change('sql');
+  const pgA=pgWorkValue(baseline.final,'execution'),pgB=pgWorkValue(comparing?.final,'execution');
+  const deltaPG=pgA!==undefined&&pgA>0&&pgB!==undefined?(pgB/pgA-1)*100:undefined;
+  const hasPG=!!run?.results?.some(result=>result.pg_work||result.pg_work_issue);
   const values = rows.map(r=>plottedValue(metric,r));
   const ceiling = metric === 'hits' ? 100 : axisLimit(Math.max(0,...values.map(v=>v??0),...rows.map(r=>metric==='latency' && r.final?.success ? r.final.p99_ms : 0)));
   const phaseProgress = run?.total ? Math.min(100,100*run.completed/run.total) : undefined;
@@ -119,6 +123,7 @@ export function PhasePlot({run,starting=false,network}:{run?:Run;starting?:boole
       <h3>{comparing ? `${phaseLabel(comparing.mode,t)} ${t('vs direct','/ напрямую')}` : t('Compared with direct reads','Сравнение с прямым чтением')}</h3>
       <div className="instrument-delta"><span>HTTP p95</span><strong data-direction={deltaP95==null?'':deltaP95<0?'lower':deltaP95>0?'higher':''}>{deltaP95==null?'—':signature(deltaP95,locale)}</strong></div>
       <div className="instrument-delta"><span>{'SQL / 100'}</span><strong data-direction={deltaSQL==null?'':deltaSQL<0?'lower':deltaSQL>0?'higher':''}>{deltaSQL==null?'—':signature(deltaSQL,locale)}</strong></div>
+      {hasPG&&<div className="instrument-delta pg-live-delta"><span>{t('PG exec ms / 100','PG SQL мс / 100')}</span><strong data-direction={deltaPG==null?'':deltaPG<0?'lower':deltaPG>0?'higher':''}>{deltaPG==null?'—':signature(deltaPG,locale)}</strong></div>}
       <small>{!comparing ? t('Available from the second phase.','Появится со второго этапа.') : isLive ? t('Preliminary: current sample vs the completed baseline.','Предварительно: текущая выборка и полный прямой этап.') : t('Measured phases. Lower is better.','Завершённые этапы. Меньше — лучше.')}</small></div>
     </aside>
     </div></div>
@@ -138,6 +143,7 @@ export function PhasePlot({run,starting=false,network}:{run?:Run;starting?:boole
       </div>
       <p className="plot-caption">{metric==='latency' ? t('Bar: p95. End marks: p50 and p99 once a phase finishes.', 'Полоса: p95. Засечки: p50 и p99 завершённого этапа.') : metric==='sql' ? t('Live: response counters. Final: application and PostgreSQL counts must agree.', 'В процессе: счётчики ответов. Итог: сверка приложения с PostgreSQL.') : metric==='qps' ? t('PostgreSQL counters from pg_stat_statements, available after each phase.', 'Счётчики pg_stat_statements доступны после каждого завершённого этапа.') : metric==='hits' ? t('HIT / (HIT + MISS). Direct reads bypass the cache.', 'HIT / (HIT + MISS). При прямом чтении кэш не участвует.') : metric==='rps' ? t('Completed HTTP requests per second, including errors.', 'Завершённые HTTP-запросы в секунду, включая ошибки.') : t('Failed HTTP requests or responses that differ from the baseline.', 'Ошибки HTTP или несовпадения с эталонным ответом.')}</p>
     </div></div>
+    {!starting&&hasPG&&<PGWorkPanel results={run?.results??[]}/>}
     {!starting && !!run?.series?.length && <PhaseTimeline series={run.series} metric={metric}/>}
     {run && run.state!=='idle' && <div className="instrument-config">{run.settings.view==='basic'?t('Basic profile','Базовый профиль'):t('Profile overview','Расширенный профиль')} · {number(locale,run.settings.requests)} {t('requests per phase','запросов за этап')} · {patternName(run.settings.access_pattern,t)} · {run.settings.rate_mode==='unlimited'?t('Unlimited RPS','Без ограничения RPS'):`${t('Target','Цель')} ${number(locale,run.settings.rps)} RPS`} · {number(locale,run.settings.concurrency)} {t('in flight max.','макс. параллельно')} · seed {run.settings.seed} · RTT {Object.values({client:run.settings.network?.client_rtt_ms??0,cache:run.settings.network?.cache_rtt_ms??0,db:run.settings.network?.db_rtt_ms??0}).join(' / ')} {t('ms','мс')}{Object.keys(run.settings.network?.replication_rtt_ms??{}).length>0&&` · ${t('repl RTT','RTT репл.')} ${Object.entries(run.settings.network?.replication_rtt_ms??{}).map(([id,ms])=>id+' '+ms).join(' / ')} ${t('ms','мс')}`}{run.topology&& ` · ${run.topology.regions.length} ${t('regions','регионов')} · ${run.topology.partition_count} ${t('shards per region','шардов/регион')}`}</div>}
     <footer className="instrument-readout"><b>{current?phaseLabel(current.mode,t):t('Phase','Этап')}</b><span>{t('Requests','Запросы')} <strong>{count==null?'—':number(locale,count)}</strong></span><span>HTTP p95 <strong>{single?.success?`${number(locale,single.p95_ms,2)} ${t('ms','мс')}`:'—'}</strong></span><span>RPS <strong>{single?number(locale,single.rps,1):'—'}</strong></span><span>{t('Errors','Ошибки')} <strong>{single?number(locale,single.errors):'—'}</strong></span>{!hasData && <small>{t('No latency measured yet','Задержка ещё не измеряется')}</small>}</footer>

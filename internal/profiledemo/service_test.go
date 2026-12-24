@@ -26,8 +26,10 @@ func (r *fakeRepo) read(_ context.Context, id int, v view) ([]byte, error) {
 	return []byte(fmt.Sprintf(`{"id":%d,"city":%q}`, id, r.city)), nil
 }
 func (r *fakeRepo) update(_ context.Context, city string) error { r.city = city; return nil }
-func (r *fakeRepo) stats(context.Context) (int64, error)        { return r.reads, nil }
-func (r *fakeRepo) ready(context.Context) error                 { return nil }
+func (r *fakeRepo) stats(context.Context) (databaseStats, error) {
+	return databaseStats{Calls: r.reads, Work: postgresWork{ExecutionMS: float64(r.reads) * 0.75, SharedHits: r.reads * 3, Rows: r.reads, StatsReset: "test-epoch"}}, nil
+}
+func (r *fakeRepo) ready(context.Context) error { return nil }
 
 type fakeCache struct {
 	values       map[string][]byte
@@ -90,8 +92,12 @@ func TestProfileReadPaths(t *testing.T) {
 	}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/stats", nil))
-	var stats map[string]int64
-	if err := json.Unmarshal(w.Body.Bytes(), &stats); err != nil || stats["app_selects"] != 5 || stats["pg_selects"] != 5 {
+	var stats struct {
+		App  int64        `json:"app_selects"`
+		PG   int64        `json:"pg_selects"`
+		Work postgresWork `json:"pg_work"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &stats); err != nil || stats.App != 5 || stats.PG != 5 || stats.Work.ExecutionMS != 3.75 || stats.Work.SharedHits != 15 || stats.Work.Rows != 5 || stats.Work.StatsReset != "test-epoch" {
 		t.Fatalf("stats %s", w.Body)
 	}
 	cache.rejectGet = true

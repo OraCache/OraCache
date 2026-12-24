@@ -10,6 +10,7 @@ import { BenchmarkResults } from './benchmark-results';
 export { BenchmarkResults, resultWarnings } from './benchmark-results';
 import { RunJournal } from './benchmark-history';
 import { patterns, patternName, patternRule, WorkloadPlanSummary, type AccessPattern, type WorkloadPlan } from './benchmark-workload';
+import type { PGWork } from './benchmark-pgwork';
 import { CacheTopologyBlock, ReplicationMonitor, type BenchmarkTopology, type ReplicationResult, type WriteAck } from './benchmark-topology';
 import { ReplicationPath, type WriteObservation, type ReplicationPlan } from './benchmark-replication-trace';
 import './benchmark.css';
@@ -40,7 +41,7 @@ const sourceName = (source: string, t: Translate) => ({ direct:t('direct','на�
 export interface Result {
   mode: Mode; requests: number; success: number; errors: number;
   duration_ms: number; rps: number; p50_ms: number; p95_ms: number; p99_ms: number;
-  db_selects: number; pg_selects: number; hits: number; misses: number; hit_rate: number;
+  db_selects: number; pg_selects: number; hits: number; misses: number; hit_rate: number; pg_work?:PGWork; pg_work_issue?:string;
 }
 export interface LiveMeasurement { mode: Mode; completed: number; success: number; errors: number; elapsed_ms: number; rps: number; p95_ms: number; hits?: number; misses?: number; db_selects?: number }
 export interface PhaseWindow { readonly start_ms:number; readonly end_ms:number; readonly completed:number; readonly success:number; readonly errors:number; readonly rps:number; readonly p50_ms?:number; readonly p95_ms?:number; readonly p99_ms?:number; readonly hits:number; readonly misses:number; readonly response_selects:number }

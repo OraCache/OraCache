@@ -191,20 +191,22 @@ func unique(ids []int) []int {
 
 // Result is an observed phase. Percentiles use successful full HTTP responses.
 type Result struct {
-	Mode       string  `json:"mode"`
-	Requests   int     `json:"requests"`
-	Success    int     `json:"success"`
-	Errors     int     `json:"errors"`
-	DurationMS float64 `json:"duration_ms"`
-	RPS        float64 `json:"rps"`
-	P50MS      float64 `json:"p50_ms"`
-	P95MS      float64 `json:"p95_ms"`
-	P99MS      float64 `json:"p99_ms"`
-	DBSelects  int64   `json:"db_selects"`
-	PGSelects  int64   `json:"pg_selects"`
-	Hits       int     `json:"hits"`
-	Misses     int     `json:"misses"`
-	HitRate    float64 `json:"hit_rate"`
+	Mode        string  `json:"mode"`
+	Requests    int     `json:"requests"`
+	Success     int     `json:"success"`
+	Errors      int     `json:"errors"`
+	DurationMS  float64 `json:"duration_ms"`
+	RPS         float64 `json:"rps"`
+	P50MS       float64 `json:"p50_ms"`
+	P95MS       float64 `json:"p95_ms"`
+	P99MS       float64 `json:"p99_ms"`
+	DBSelects   int64   `json:"db_selects"`
+	PGSelects   int64   `json:"pg_selects"`
+	Hits        int     `json:"hits"`
+	Misses      int     `json:"misses"`
+	HitRate     float64 `json:"hit_rate"`
+	PGWork      *PGWork `json:"pg_work,omitempty"`
+	PGWorkIssue string  `json:"pg_work_issue,omitempty"`
 }
 
 // Live is the cumulative measured progress of the active HTTP phase.
@@ -256,8 +258,9 @@ type Run struct {
 }
 
 type stats struct {
-	AppSelects *int64 `json:"app_selects"`
-	PGSelects  *int64 `json:"pg_selects"`
+	AppSelects *int64          `json:"app_selects"`
+	PGSelects  *int64          `json:"pg_selects"`
+	PGWork     *pgWorkSnapshot `json:"pg_work"`
 }
 
 type sample struct {
@@ -645,6 +648,7 @@ func (s *Service) execute(ctx context.Context, settings Settings, ids, warmIDs [
 			return fmt.Errorf("%s after: %w", phase, err)
 		}
 		result := Result{Mode: phase, Requests: len(ids), DurationMS: float64(elapsed) / float64(time.Millisecond), DBSelects: *after.AppSelects - *before.AppSelects, PGSelects: *after.PGSelects - *before.PGSelects}
+		result.PGWork, result.PGWorkIssue = pgWorkDelta(before.PGWork, after.PGWork, result.PGSelects)
 		var values []float64
 		observations := make([]phaseObservation, 0, len(samples))
 		var headerSelects int64

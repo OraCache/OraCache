@@ -36,7 +36,37 @@ const OverviewSQL = `SELECT json_build_object(
         (SELECT kind,count(*) AS n FROM profile_activity WHERE profile_id=p.id GROUP BY kind) a)
 )::text FROM profiles p WHERE p.id=$1`
 
-const statsSQL = "SELECT coalesce(sum(calls),0)::bigint FROM pg_stat_statements WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database()) AND (query LIKE 'SELECT json_build_object(%FROM profiles WHERE id=$1' OR query LIKE 'SELECT json_build_object(%FROM profiles p WHERE p.id=$1')"
+// Only the two profile SELECT shapes are counted. The stats query itself is
+// not measured workload. Sums are cumulative, sampled at phase boundaries.
+const statsSQL = `SELECT coalesce(sum(calls),0)::bigint,
+    coalesce(sum(total_exec_time::numeric),0)::double precision,
+    coalesce(sum(shared_blks_hit),0)::bigint,
+    coalesce(sum(shared_blks_read),0)::bigint,
+    coalesce(sum(rows),0)::bigint,
+    coalesce(sum(temp_blks_read),0)::bigint,
+    coalesce(sum(temp_blks_written),0)::bigint,
+    coalesce((SELECT extract(epoch FROM stats_reset)::text FROM pg_stat_statements_info),''),
+    coalesce((SELECT dealloc FROM pg_stat_statements_info),0)::bigint
+FROM pg_stat_statements
+WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database())
+  AND (query LIKE 'SELECT json_build_object(%FROM profiles WHERE id=$1'
+    OR query LIKE 'SELECT json_build_object(%FROM profiles p WHERE p.id=$1')`
+
+type postgresWork struct {
+	ExecutionMS float64 `json:"execution_ms"`
+	SharedHits  int64   `json:"shared_blks_hit"`
+	SharedReads int64   `json:"shared_blks_read"`
+	Rows        int64   `json:"rows"`
+	TempReads   int64   `json:"temp_blks_read"`
+	TempWrites  int64   `json:"temp_blks_written"`
+	StatsReset  string  `json:"stats_reset"`
+	Dealloc     int64   `json:"dealloc"`
+}
+
+type databaseStats struct {
+	Calls int64
+	Work  postgresWork
+}
 
 type view string
 
@@ -48,7 +78,7 @@ const (
 type repository interface {
 	read(context.Context, int, view) ([]byte, error)
 	update(context.Context, string) error
-	stats(context.Context) (int64, error)
+	stats(context.Context) (databaseStats, error)
 	ready(context.Context) error
 }
 
@@ -77,10 +107,10 @@ func (p *postgres) update(ctx context.Context, city string) error {
 	}
 	return err
 }
-func (p *postgres) stats(ctx context.Context) (int64, error) {
-	var count int64
-	err := p.db.QueryRowContext(ctx, statsSQL).Scan(&count)
-	return count, err
+func (p *postgres) stats(ctx context.Context) (databaseStats, error) {
+	var v databaseStats
+	err := p.db.QueryRowContext(ctx, statsSQL).Scan(&v.Calls, &v.Work.ExecutionMS, &v.Work.SharedHits, &v.Work.SharedReads, &v.Work.Rows, &v.Work.TempReads, &v.Work.TempWrites, &v.Work.StatsReset, &v.Work.Dealloc)
+	return v, err
 }
 func (p *postgres) ready(ctx context.Context) error {
 	if p.seeded.Load() {
@@ -176,7 +206,7 @@ func (s *service) stats(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503, "PostgreSQL statistics unavailable")
 		return
 	}
-	writeJSON(w, 200, map[string]int64{"app_selects": s.selects.Load(), "pg_selects": pg})
+	writeJSON(w, 200, map[string]any{"app_selects": s.selects.Load(), "pg_selects": pg.Calls, "pg_work": pg.Work})
 }
 func cacheKey(namespace string, id int, v view) string {
 	if v == basicView {

@@ -7,6 +7,7 @@ import { BenchmarkResults } from './benchmark-results';
 import { PhaseTimeline } from './benchmark-timeline';
 import { ReplicationTrace } from './benchmark-replication-trace';
 import { patternName, WorkloadPlanSummary } from './benchmark-workload';
+import { PGWorkPanel, pgWorkValue } from './benchmark-pgwork';
 import { modes, phaseLabel } from './benchmark-chart-utils';
 import { problemText, useI18n, type Translate } from './i18n';
 import { Badge, Empty, Problem, Table } from './ui';
@@ -78,6 +79,10 @@ function comparisonRows(a:Run,b:Run,t:Translate):CompareRow[] {
     {label:`${phaseLabel(mode,t)} · HTTP p95`,unit:ms,a:latency(a,mode),b:latency(b,mode),lower:true},
     {label:`${phaseLabel(mode,t)} · RPS`,unit:'RPS',a:findPhase(a,mode)?.rps,b:findPhase(b,mode)?.rps,lower:false},
     {label:`${phaseLabel(mode,t)} · SQL SELECT`,unit:'',a:findPhase(a,mode)?.pg_selects,b:findPhase(b,mode)?.pg_selects,lower:true},
+    ...(a.results?.some(r=>r.pg_work)||b.results?.some(r=>r.pg_work)?[
+      {label:`${phaseLabel(mode,t)} · PG exec / 100`,unit:ms,a:pgWorkValue(findPhase(a,mode),'execution'),b:pgWorkValue(findPhase(b,mode),'execution'),lower:true},
+      {label:`${phaseLabel(mode,t)} · ${t('PG buffers / 100','PG буферы / 100')}`,unit:'',a:pgWorkValue(findPhase(a,mode),'buffers'),b:pgWorkValue(findPhase(b,mode),'buffers'),lower:true},
+    ]:[]),
   ]);
 }
 
@@ -112,6 +117,7 @@ function ArchivedDetail({run}:{run:Run}) {
     {run.series&&run.series.length>0&&<section className="archive-chart"><label>{t('Timeline metric','Показатель динамики')}<select value={metric} onChange={event=>setMetric(event.target.value as Metric)}>
       <option value="latency">HTTP p95</option><option value="rps">RPS</option><option value="sql">SQL / 100</option><option value="hits">{t('Hit rate','Попадания')}</option><option value="errors">{t('Errors','Ошибки')}</option>
     </select></label><PhaseTimeline series={run.series} metric={metric}/></section>}
+    <PGWorkPanel results={run.results??[]}/>
     <BenchmarkResults results={run.results??[]} run={run}/>
   </>;
   const ack=run.write_ack;

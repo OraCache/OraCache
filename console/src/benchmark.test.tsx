@@ -321,3 +321,30 @@ it('displays the exact planned trace without claiming cache hits, and protects c
   expect(sameRequestPlan(run,{...run,workload_plan:{...plan,trace_sha256:'f'.repeat(64)}})).toBe(false);
   expect(sameRequestPlan(run,{...run,workload_plan:undefined})).toBe(false);
 });
+
+it('distinguishes measured database effort from missing, reset, and invalid SQL counters',async()=>{
+  const {PGWorkPanel,pgWorkValue}=await import('./benchmark-pgwork');
+  const work={execution_ms:75,shared_blks_hit:1200,shared_blks_read:20,rows:100,temp_blks_read:0,temp_blks_written:0};
+  const zero={execution_ms:0,shared_blks_hit:0,shared_blks_read:0,rows:0,temp_blks_read:0,temp_blks_written:0};
+  const a={...direct,pg_work:work};
+  const b={...warm,pg_work:zero};
+  expect(pgWorkValue(a,'execution')).toBe(75);
+  expect(pgWorkValue(a,'buffers')).toBe(1220);
+  expect(pgWorkValue(b,'execution')).toBe(0);
+  expect(pgWorkValue(direct,'execution')).toBeUndefined();
+  expect(pgWorkValue({...a,success:99,errors:1},'execution')).toBeUndefined();
+  expect(pgWorkValue({...a,pg_work_issue:'reset_or_eviction'},'execution')).toBeUndefined();
+  expect(pgWorkValue({...a,db_selects:99},'buffers')).toBeUndefined();
+  const panel=renderToStaticMarkup(<PGWorkPanel results={[a,{...direct,mode:'cold',pg_work_issue:'reset_or_eviction'},b]}/>);
+  expect(panel).toContain('Shared buffer accesses');
+  expect(panel).toContain('Statistics reset or statement eviction');
+  expect(panel).toContain('not CPU or HTTP latency');
+  expect(panel).toContain('data-measured="false"');
+  expect(renderToStaticMarkup(<PGWorkPanel results={[direct,warm]}/>)).toBe('');
+  const exact=renderToStaticMarkup(<BenchmarkResults results={[a,b]}/>);
+  expect(exact).toContain('PG SQL execution (total ms)');
+  expect(exact).toContain('PG shared buffer hits');
+  const instrument=renderToStaticMarkup(<BenchmarkMonitor run={{state:'done',phase:'done',settings,completed:330,total:330,results:[a,b]}}/>);
+  expect(instrument).toContain('PG exec ms / 100');
+  expect(instrument).toContain('−100.0%');
+});

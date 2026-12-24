@@ -59,12 +59,13 @@ func TestSettingsBounds(t *testing.T) {
 }
 
 type fakeProfiles struct {
-	mu           sync.Mutex
-	cache        map[string]bool
-	selects      int
-	wrongData    bool
-	wrongCounter bool
-	wantView     string
+	mu            sync.Mutex
+	cache         map[string]bool
+	selects       int
+	wrongData     bool
+	wrongCounter  bool
+	wantView      string
+	includePGWork bool
 }
 
 func (f *fakeProfiles) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -75,7 +76,11 @@ func (f *fakeProfiles) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if f.wrongCounter {
 			pg = f.selects * 2
 		}
-		_ = json.NewEncoder(w).Encode(map[string]int{"app_selects": f.selects, "pg_selects": pg})
+		result := map[string]any{"app_selects": f.selects, "pg_selects": pg}
+		if f.includePGWork {
+			result["pg_work"] = map[string]any{"execution_ms": float64(pg) * .5, "shared_blks_hit": pg * 4, "shared_blks_read": pg, "rows": pg, "temp_blks_read": 0, "temp_blks_written": 0, "stats_reset": "epoch", "dealloc": 0}
+		}
+		_ = json.NewEncoder(w).Encode(result)
 		return
 	}
 	expected := f.wantView
@@ -445,5 +450,22 @@ func TestDistinctProfileWorkloadReusesExactTraceAcrossPhases(t *testing.T) {
 	archive, ok := svc.archivedRun(run.ID)
 	if !ok || archive.WorkloadPlan == nil || *archive.WorkloadPlan != *run.WorkloadPlan {
 		t.Fatal("workload plan missing from archive")
+	}
+}
+
+func TestProfileRunRecordsPGWorkOnlyAtPhaseBoundaries(t *testing.T) {
+	profiles := &fakeProfiles{cache: map[string]bool{}, includePGWork: true}
+	run := sampleRun(t, profiles)
+	if run.State != "done" || len(run.Results) != 3 {
+		t.Fatalf("unexpected run: %+v", run)
+	}
+	for _, phase := range run.Results {
+		work := phase.PGWork
+		if work == nil || phase.PGWorkIssue != "" || work.ExecutionMS != float64(phase.PGSelects)*.5 || work.SharedHits != phase.PGSelects*4 || work.SharedReads != phase.PGSelects || work.Rows != phase.PGSelects {
+			t.Fatalf("wrong phase work: %+v %+v", phase, work)
+		}
+	}
+	if *run.Results[2].PGWork != (PGWork{}) {
+		t.Fatal("warm no-SELECT work must be measured zero")
 	}
 }
