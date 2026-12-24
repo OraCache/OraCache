@@ -40,3 +40,44 @@ export function comparisonDelta(row:CompareRow,comparable:boolean):number|undefi
   if(!comparable||row.lower===undefined||row.a===undefined||row.b===undefined||!Number.isFinite(row.a)||!Number.isFinite(row.b)||row.b<=0)return undefined;
   return (row.a/row.b-1)*100;
 }
+
+export type ComparisonMetric='latency'|'throughput'|'sql';
+export interface ComparisonSeries {
+  label:string;unit:string;rows:readonly {label:string;a:number|undefined;b:number|undefined}[];
+}
+const observed=(value:number|undefined):number|undefined=>value!==undefined&&Number.isFinite(value)&&value>=0?value:undefined;
+
+/** The visual summary is always absolute; the precise table retains every
+ * metric and controls whether a relative delta is meaningful. */
+export function comparisonSeries(a:Run,b:Run,metric:ComparisonMetric,t:Translate):ComparisonSeries {
+  const ms=t('ms','мс');
+  if(experimentScenario(a)==='replication'){
+    const targets=[...new Set([...(a.replication_results??[]).map(r=>r.region),...(b.replication_results??[]).map(r=>r.region)])].sort();
+    const delivered=(run:Run,id:string)=>{const r=run.replication_results?.find(x=>x.region===id);return r?.delivered?observed(r.p95_ms):undefined;};
+    return {label:t('ACK / delivery p95','p95 ACK / доставки'),unit:ms,rows:[
+      {label:t('Master ACK','ACK master'),a:a.write_ack?.success?observed(a.write_ack.p95_ms):undefined,b:b.write_ack?.success?observed(b.write_ack.p95_ms):undefined},
+      ...targets.map(id=>({label:id,a:delivered(a,id),b:delivered(b,id)})),
+    ]};
+  }
+  const get=(r:Run,mode:Result['mode'])=>{
+    const p=findPhase(r,mode);
+    return p?observed(metric==='latency'?(p.success?p.p95_ms:undefined):metric==='throughput'?p.rps:p.pg_selects):undefined;
+  };
+  return {label:metric==='latency'?'HTTP p95':metric==='throughput'?'HTTP RPS':'PostgreSQL SELECT',unit:metric==='latency'?ms:metric==='throughput'?'RPS':'',
+    rows:modes.map(mode=>({label:phaseLabel(mode,t),a:get(a,mode),b:get(b,mode)}))};
+}
+export function comparisonNetworkChanges(a:Run,b:Run,t:Translate) {
+  const x=a.settings.network,y=b.settings.network;
+  if(!x||!y)return undefined;
+  const keys=['client_rtt_ms','cache_rtt_ms','db_rtt_ms'] as const;
+  const labels=[t('Client ↔ profiles','Клиент ↔ профили'),t('Profiles ↔ cache','Профили ↔ кэш'),t('Profiles ↔ PostgreSQL','Профили ↔ PostgreSQL')];
+  const changes:{label:string;a:number|undefined;b:number|undefined}[]=keys.flatMap((key,index)=>x[key]!==y[key]?[{label:labels[index]!,a:x[key],b:y[key]}]:[]);
+  const known=(run:Run)=>new Set([...(run.topology?.replication_targets??[]),...Object.keys(run.settings.network?.replication_rtt_ms??{})]);
+  const aTargets=known(a),bTargets=known(b);
+  const targets=[...new Set([...aTargets,...bTargets])].sort();
+  for(const id of targets){
+    const first=aTargets.has(id)?x.replication_rtt_ms?.[id]??0:undefined,second=bTargets.has(id)?y.replication_rtt_ms?.[id]??0:undefined;
+    if(first!==second)changes.push({label:t('Replication → ','Репликация → ')+id,a:first,b:second});
+  }
+  return changes;
+}

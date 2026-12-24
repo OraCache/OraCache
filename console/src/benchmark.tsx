@@ -1,3 +1,4 @@
+import {QuickExperiments,experimentSettings,type ExperimentPreset} from './benchmark-experiments';
 import { TopologyObservation } from './benchmark-topology-observation';
 import { ProfileFreshness } from './benchmark-freshness';
 import { experimentScenario, recordedTopologyKey, safeRevision } from './benchmark-repeatability';
@@ -32,10 +33,11 @@ export const networkPresets = {
   local: localNetwork,
   regional: {client_rtt_ms:20,cache_rtt_ms:4,db_rtt_ms:40},
   remote_db: {client_rtt_ms:4,cache_rtt_ms:4,db_rtt_ms:60},
+  db_only: {client_rtt_ms:0,cache_rtt_ms:0,db_rtt_ms:60},
   cross_region: {client_rtt_ms:40,cache_rtt_ms:80,db_rtt_ms:120},
 } as const;
 type NetworkPreset = keyof typeof networkPresets;
-const replicationPresets:Record<NetworkPreset,number>={local:0,regional:40,remote_db:0,cross_region:120};
+const replicationPresets:Record<NetworkPreset,number>={local:0,regional:40,remote_db:0,db_only:0,cross_region:120};
 export function selectedPreset(network: NetworkSettings): NetworkPreset | 'custom' {
   return (Object.keys(networkPresets) as NetworkPreset[]).find(key=>Object.entries(networkPresets[key]).every(([k,v])=>network[k as keyof NetworkSettings]===v)&&Object.values(network.replication_rtt_ms??{}).every(v=>v===replicationPresets[key])) ?? 'custom';
 }
@@ -83,34 +85,35 @@ export const BenchmarkMonitor=PhasePlot;
 export function NetworkDiagram({network, change, disabled = false, run,topology,scenario='read'}: {network:NetworkSettings; change:(value:NetworkSettings)=>void; disabled?:boolean; run?:Run;topology?:BenchmarkTopology;scenario?:Scenario}) {
   const {t, locale} = useI18n();
   const fmt = format(locale);
-  const [custom, setCustom] = useState(false);
-  const [replicationCustom,setReplicationCustom]=useState(false);
+  const [custom, setCustom] = useState<NetworkSettings>();
+  const [replicationCustom,setReplicationCustom]=useState<NetworkSettings>();
   const [motion, setMotion] = useState(true);
   const live = run?.state === 'running' && scenario==='read' ? run.live : undefined;
   const applied = run?.state === 'running' ? run.settings.network ?? localNetwork : network;
   const replicaMode=scenario==='replication';
   const targets=topology?.replication_targets??[];
   const frozen=disabled&&run?.state==='running';
-  const preset=replicaMode?(replicationCustom&&!frozen?'custom':selectedReplicationPreset(applied,targets)):(custom&&!frozen?'custom':selectedPreset(applied));
+  const preset=replicaMode?(replicationCustom===network&&!frozen?'custom':selectedReplicationPreset(applied,targets)):(custom===network&&!frozen?'custom':selectedPreset(applied));
   const applyPreset=(key:NetworkPreset)=>replicaMode?{...network,replication_rtt_ms:Object.fromEntries(targets.map(id=>[id,replicationPresets[key]]))}:{...networkPresets[key], ...(targets.length ? {replication_rtt_ms:Object.fromEntries(targets.map(id=>[id,replicationPresets[key]]))}: {})};
-  const choosePreset=(key:NetworkPreset|'custom')=>{if(replicaMode)setReplicationCustom(key==='custom');else setCustom(key==='custom');if(key!=='custom')change(applyPreset(key));};
+  const choosePreset=(key:NetworkPreset|'custom')=>{if(replicaMode)setReplicationCustom(key==='custom'?network:undefined);else setCustom(key==='custom'?network:undefined);if(key!=='custom')change(applyPreset(key));};
   const activeTraffic = (kind:keyof NetworkSettings) => kind==='client_rtt_ms' ? (live?.completed ?? 0) : kind==='cache_rtt_ms' ? (live?.mode === 'direct' ? 0 : (live?.hits ?? 0)+(live?.misses ?? 0)) : (live?.db_selects ?? 0);
   const link = (kind:'client_rtt_ms'|'cache_rtt_ms'|'db_rtt_ms', label:string, countLabel:string) => {
     const count=activeTraffic(kind);
     return <div className={`benchmark-net-link ${kind}`} key={kind}>
       <label>{label}<input type="number" min={0} max={200} required step={1} value={Number.isNaN(applied[kind]) ? '' : applied[kind]} disabled={disabled}
-        onChange={event=>{setCustom(true);change({...network,[kind]:event.target.valueAsNumber});}}/><span>{t('ms RTT','мс RTT')}</span></label>
+        onChange={event=>{const updated={...network,[kind]:event.target.valueAsNumber};setCustom(updated);change(updated);}}/><span>{t('ms RTT','мс RTT')}</span></label>
       <div className={`benchmark-link-rail ${live && count>0?'traffic':''}`} data-link={kind} aria-hidden="true"><div className="benchmark-link-spine"/><ArrowRight size={17} aria-hidden="true"/>{live && count>0 && motion && <span className="benchmark-packet-track"><span className="benchmark-packet"/></span>}</div>
       <small>{live ? `${fmt(count)} ${countLabel}` : '—'}</small>
     </div>;
   };
-  const cache=<CacheTopologyBlock topology={topology} frozen={run?.state==='running'&&!!run.topology} delays={applied.replication_rtt_ms??{}} change={next=>{const updated={...network,replication_rtt_ms:next};if(replicaMode)setReplicationCustom(selectedReplicationPreset(updated,targets)==='custom');else setCustom(selectedPreset(updated)==='custom');change(updated);}} disabled={disabled} motion={motion} replicationResults={run?.state==='running'&&run.settings.scenario==='replication'?run.replication_results:[]}/>;
+  const cache=<CacheTopologyBlock topology={topology} frozen={run?.state==='running'&&!!run.topology} delays={applied.replication_rtt_ms??{}} change={next=>{const updated={...network,replication_rtt_ms:next};if(replicaMode)setReplicationCustom(selectedReplicationPreset(updated,targets)==='custom'?updated:undefined);else setCustom(selectedPreset(updated)==='custom'?updated:undefined);change(updated);}} disabled={disabled} motion={motion} replicationResults={run?.state==='running'&&run.settings.scenario==='replication'?run.replication_results:[]}/>;
   return <section className="benchmark-network" data-scenario={scenario}>
     <div className="benchmark-network-head"><div><h3>{t('Network topology & RTT','Схема сети и RTT')}</h3><p>{t('Added round-trip delays, not measured ping.','Добавленные задержки, не измеренный ping.')}</p></div>
       <label>{replicaMode?t('Replication network scenario','Сетевой сценарий репликации'):t('Network scenario','Сетевой сценарий')}<select aria-label={replicaMode?t('Replication network scenario','Сетевой сценарий репликации'):t('Network scenario','Сетевой сценарий')} value={preset} disabled={disabled||(replicaMode&&!targets.length)} onChange={e=>choosePreset(e.target.value as NetworkPreset|'custom')}>
         <option value="local">{replicaMode?t('Local · 0 ms','Локальный · 0 мс'):t('Local · 0 / 0 / 0','Локальный · 0 / 0 / 0')}</option>
         <option value="regional">{replicaMode?t('Regional · 40 ms per slave','Региональный · 40 мс на slave'):t('Regional example · 20 / 4 / 40','Пример региона · 20 / 4 / 40')+(targets.length?' · repl 40':'')}</option>
         {!replicaMode&&<option value="remote_db">{t('Remote database · 4 / 4 / 60','Удалённая БД · 4 / 4 / 60')}</option>}
+        {!replicaMode&&<option value="db_only">{t('Database-only WAN · 0 / 0 / 60','Только задержка БД · 0 / 0 / 60')}</option>}
         <option value="cross_region">{replicaMode?t('Cross-region · 120 ms per slave','Межрегиональный · 120 мс на slave'):t('Cross-region example · 40 / 80 / 120','Межрегиональный пример · 40 / 80 / 120')+(targets.length?' · repl 120':'')}</option>
         <option value="custom">{t('Custom','Вручную')}</option>
       </select></label><button type="button" disabled={disabled||preset==='local'||(replicaMode&&!targets.length)} onClick={()=>choosePreset('local')}>{replicaMode?t('Reset replication RTT','Сбросить RTT репликации'):t('Reset to zero','Сбросить задержки')}</button>
@@ -267,6 +270,12 @@ export function BenchmarkPage({ config }: { config?: Config }) {
     void discover();
     return ()=>{disposed=true;controller.abort();clearTimeout(timer);};
   },[enabled,active]);
+  function prepareExperiment(id:ExperimentPreset) {
+    if(settingsLocked||reading||freshnessBusy||!topology)return;
+    setSettings(experimentSettings(id,topology.replication_targets??[]));
+    setPrepared(undefined);
+    setStartError('');
+  }
   function reuseSettings(record:Run) {
     if(settingsLocked||reading||freshnessBusy||!topology)return;
     const saved=record.settings.network??localNetwork;
@@ -352,6 +361,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
           <button type="button" aria-pressed={scenario==='replication'} disabled={active||!canReplicate} onClick={()=>setScenario('replication')} title={!canReplicate?t('Requires at least two ready regions','Нужны минимум два готовых региона'):undefined}>{t('Write & replicate','Записи и репликация')}</button>
           {!canReplicate&&<small>{t('Replication requires 2+ ready regions','Репликация: нужны 2+ готовых региона')}</small>}
         </div>
+        {scenario==='read'&&<QuickExperiments settings={settings} disabled={settingsLocked||reading||freshnessBusy||!topology} prepare={prepareExperiment}/>}
         <form className={scenario==='read'?'benchmark-form':'benchmark-form replication-form'} onSubmit={e => { e.preventDefault(); void start(); }}>
           {scenario==='read'?<>
           <label className="benchmark-view-control">{t("Workload", "Сценарий нагрузки")}<select value={settings.view} disabled={settingsLocked} onChange={e => setSettings(s => ({ ...s, view: e.target.value as View }))}><option value="overview">{t("Profile overview", "Расширенный профиль")}</option><option value="basic">{t("Basic profile", "Базовый профиль")}</option></select></label>

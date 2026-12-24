@@ -846,3 +846,47 @@
 .topology-observation summary {cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;}
 .topology-observation p {font-size:11px;color:var(--muted);line-height:1.5;margin:7px 0;}
 .topology-observation .table-wrap {max-width:100%;margin-top:7px;}
+
+/* Explicit, reproducible drafts. The chips communicate the controlled
+   variable without turning the launch controls into another dashboard. */
+.quick-experiments {display:grid;grid-template-columns: minmax(110px,auto) minmax(0,1fr);align-items:center;gap:8px 13px;padding:10px 12px 9px;border-bottom:1px solid var(--line);min-width:0;}
+.quick-experiments-title {display:grid;gap:4px;}
+.quick-experiments-title strong {font-size:12px;font-weight:650;}
+.quick-experiments-title small,.quick-experiment-settings {color:var(--muted);font-size:11px;line-height:1.45;}
+.quick-experiment-choices {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;min-width:0;}
+.quick-experiment-choices button {display:flex;align-items:center;text-align:left;white-space:normal;gap:8px;padding:8px 10px;justify-content:flex-start;min-width:0;min-height:44px;background:var(--canvas);border:1px solid var(--control-line);border-radius:8px;}
+.quick-experiment-choices button>svg {flex:none;color:var(--muted);}
+.quick-experiment-choices button>span {min-width:0;display:grid;gap:3px;flex:1;}
+.quick-experiment-choices button b {font-weight:620;font-size:12px;line-height:1.3;}
+.quick-experiment-choices button small {font-size:10px;line-height:1.3;color:var(--muted);white-space:normal;}
+.quick-experiment-choices button[aria-pressed="true"] {border-color:var(--accent);background:var(--accent-wash);}
+.quick-experiment-choices button[aria-pressed="true"]>svg {color:var(--accent);}
+.quick-experiment-settings {grid-column:2;}
+@media(max-width:900px){.quick-experiments {grid-template-columns:1fr;gap:7px;}.quick-experiments-title {display:flex;justify-content:space-between;align-items:center;gap:8px;}.quick-experiment-settings {grid-column:1;}}
+@media(max-width:520px){.quick-experiment-choices {grid-template-columns:1fr;gap:5px;}.quick-experiment-choices button {min-height:36px;padding:6px 9px;}.quick-experiment-choices button>span {display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;}}
+
+.comparison-conditions {margin:3px 12px 10px;padding:10px 11px;background:var(--canvas);border:1px solid var(--line);border-radius:8px;display:grid;gap:5px;font-size:12px;line-height:1.45;}
+.comparison-conditions>div,.comparison-conditions>small {color:var(--muted);}
+.comparison-conditions ul {list-style:none;padding:0;display:grid;gap:3px;}
+.comparison-conditions li {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}
+.comparison-conditions li b {font-weight:620;font-variant-numeric:tabular-nums;}
+.comparison-chart {margin:0 12px 12px;padding:10px 12px;background:var(--canvas);border:1px solid var(--line);border-radius:8px;min-width:0;}
+.comparison-chart header,.comparison-chart-legend {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}
+.comparison-chart header>strong {font-size:13px;font-weight:650;}
+.comparison-chart-legend {margin:9px 0;color:var(--muted);font-size:11px;justify-content:flex-start;}
+.comparison-chart-legend span {display:flex;align-items:center;gap:5px;white-space:nowrap;}
+.comparison-chart-legend small {margin-left:auto;font-size:10px;}
+.comparison-chart-legend i {width:9px;height:9px;border-radius:2px;background:var(--accent);}
+.comparison-chart-legend i[data-series=b] {background:var(--muted);}
+.comparison-chart-row {display:grid;grid-template-columns:minmax(76px,.7fr) minmax(0,2fr);gap:8px;align-items:center;border-top:1px solid var(--line);padding:9px 0;}
+.comparison-chart-row>strong {font-size:12px;line-height:1.35;}
+.comparison-chart-pair {display:grid;gap:6px;min-width:0;}
+.comparison-chart-band {display:grid;grid-template-columns:14px minmax(0,1fr) minmax(54px,auto);gap:6px;align-items:center;font-size:11px;}
+.comparison-chart-band>span {color:var(--muted);}
+.comparison-chart-track {height:9px;background:var(--line-soft);border-radius:2px;overflow:hidden;}
+.comparison-chart-track i {display:block;height:100%;background:var(--accent);border-radius:2px;transition:width 180ms ease-out;}
+.comparison-chart-band[data-series=b] .comparison-chart-track i {background:var(--muted);}
+.comparison-chart-band b {text-align:right;font-size:11px;line-height:1.2;font-weight:650;font-variant-numeric:tabular-nums;white-space:nowrap;}
+.comparison-chart>p {font-size:11px;color:var(--muted);line-height:1.4;margin-top:3px;}
+@media(max-width:500px){.comparison-chart {padding:8px;margin:0 8px 8px;}.comparison-chart-row {grid-template-columns:1fr;gap:5px;}.comparison-chart-legend small{margin-left:0;}}
+@media(prefers-reduced-motion:reduce){.comparison-chart-track i {transition:none;}}

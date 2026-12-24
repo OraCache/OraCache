@@ -1,3 +1,4 @@
+import {ComparisonChart,ComparisonConditions} from './benchmark-comparison-chart';
 import { TopologyObservation } from './benchmark-topology-observation';
 import { RawRunDownload } from './benchmark-export-controls';
 import { sameRequestPlan, safeRevision } from './benchmark-repeatability';
@@ -71,6 +72,8 @@ export function RunComparison({selected,comparison}:{selected:Run;comparison:Run
     <h3>{t('Compare recorded runs','Сравнение сохранённых прогонов')}</h3>
     <div className="archive-compare-context"><RunFacts run={comparison}/></div>
     <p className={valid?'archive-comparison-note':'archive-comparison-note warn'}>{!same?t('Different or unverified request plans: absolute values only.','Параметры нагрузки отличаются или не подтверждены: только абсолютные значения.'):!valid?t('At least one run is incomplete or invalid: no relative conclusion.','Хотя бы один прогон неполный или невалидный: без относительного вывода.'):t('Same request plan; WAN, placement and machine load may differ. Delta is selected A relative to B, not proof of causation.','План нагрузки совпадает; WAN, размещение и нагрузка машины могут отличаться. Δ — A относительно B, не доказательство причинности.')}</p>
+    <ComparisonConditions a={selected} b={comparison}/>
+    <ComparisonChart key={scenario(selected)} a={selected} b={comparison}/>
     <Table heads={[t('Metric','Метрика'),`A · #${shortID(selected)}`,`B · #${shortID(comparison)}`,'Δ A/B']}>
       {comparisonRows(selected,comparison,t).map(row=>{
         const delta=comparisonDelta(row,valid);

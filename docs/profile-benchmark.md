@@ -460,3 +460,28 @@ terminal state while preserving measurements. Failed or cancelled experiments
 retain the available initial observation; historical records lacking boundary
 evidence are labeled accordingly and are never silently enriched. Exact raw JSON
 contains both observations, their timestamps and the topology status.
+
+### Guided defense experiments
+
+The three quick experiment buttons only prepare an editable draft; the operator
+must explicitly start it. The local overview and DB-only WAN presets share
+300 requests per phase, 8 maximum in flight, 100 dispatch RPS, seed 42, hot
+80/20 access, zero replication RTT, and one identical profile overview trace.
+Only the added profile-service ↔ PostgreSQL RTT changes from 0 to 60 ms.
+The indexed local preset changes the workload to the basic profile and is a
+separate test, not a same-workload A/B. The existing remote DB preset
+(4/4/60 ms) remains available and unchanged. All settings are editable.
+
+The recorded A/B view displays the actual changed RTT settings and observed
+topology identity, grouped absolute p95, RPS or SQL SELECT bars on shared
+zero-based scales, and the complete numeric table. Missing readings remain
+missing, not zero. Replication comparisons display master ACK and each actual
+regional delivery p95. This follows the grouped categorical comparisons
+described in the [Grafana bar chart documentation](https://grafana.com/docs/grafana/latest/visualizations/panels-visualizations/visualizations/bar-chart/).
+The single-link pair is a narrow teaching experiment rather than a factorial
+or statistically controlled design: as the [NIST engineering statistics
+handbook](https://itl.nist.gov/div898/handbook/pri/section2/pri212.htm) explains,
+varying one factor cannot reveal interactions. Repeat each condition and vary
+order for stronger evidence. Background scheduling, cache placement and
+host load remain uncontrolled; neither a measured speedup nor a slowdown is
+hidden or guaranteed.
