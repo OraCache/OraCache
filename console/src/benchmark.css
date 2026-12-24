@@ -505,3 +505,78 @@
   .history-header>div {gap:7px;}
 }
 @media (prefers-reduced-motion:reduce) {.run-history-dialog[open]{animation:none;}}
+
+/* A compact two-plane instrument: control path is deliberately not animated or timed. */
+.read-live-row { grid-template-columns:minmax(0,1fr) clamp(220px,23vw,300px); }
+.instrument-live-side { display:grid; align-content:start; min-width:0; border-left:1px solid var(--line); background:var(--canvas); }
+.instrument-live-side .rps-gauge { border:0; padding:12px 14px; align-content:start; }
+.instrument-live-side .rps-gauge svg { width:min(172px,100%); }
+.instrument-live-side .instrument-comparison { border:0; border-top:1px solid var(--line); padding:11px 14px; }
+.instrument-live-side .instrument-deltas { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px 10px; }
+.instrument-live-side .instrument-deltas h3,.instrument-live-side .instrument-deltas>small { grid-column:1/-1; }
+.instrument-live-side .instrument-delta { min-width:0; align-content:start; gap:4px; }
+.instrument-live-side .instrument-delta strong { font-size:clamp(20px,2.1vw,30px); white-space:nowrap; font-variant-numeric:tabular-nums; }
+.instrument-live-side .instrument-deltas h3 { font-size:12px; }
+.instrument-live-side .instrument-deltas small { font-size:10px; line-height:1.4; }
+.instrument-grid { grid-template-columns:minmax(0,1fr); }
+.bench-control-lane { display:flex; flex-wrap:wrap; align-items:center; gap:7px 12px; padding:8px 10px; border:1px dashed var(--line); border-radius:6px; background:var(--canvas); }
+.bench-control-caption { display:grid; gap:1px; min-width:0; margin-right:auto; }
+.bench-control-caption b {font-weight:600; font-size:11px; color:var(--text);}
+.bench-control-caption small {font-size:10px;color:var(--muted);}
+.bench-control-lane ol {display:flex; align-items:center; flex-wrap:wrap; list-style:none; margin:0; padding:0; gap:6px 9px; color:var(--muted);}
+.bench-control-lane li {display:flex; align-items:center; gap:4px; font-size:11px; white-space:nowrap;}
+.bench-control-lane li svg:first-child {color:var(--muted);}
+.bench-path-caption {display:flex;justify-content:space-between;align-items:center;gap:6px; color:var(--text);font-size:11px;font-weight:650;}
+.bench-path-caption small {font-size:10px;font-weight:500;color:var(--muted);}
+.bench-path-caption small[data-frozen=true] {color:var(--accent);}
+.blueprint-presets {display:flex;flex-wrap:wrap;gap:6px;}
+.blueprint-presets button {font-size:11px;min-height:32px;white-space:normal;}
+.blueprint-presets button[aria-pressed=true] {border-color:var(--accent-line);background:var(--accent-wash);color:var(--text);}
+.topology-blueprint {display:grid;gap:10px;border:1px dashed var(--line);border-radius:8px;padding:12px;background:var(--panel);}
+.topology-blueprint>header {display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;}
+.topology-blueprint>header>span {display:flex;align-items:center;gap:6px;color:var(--text);}
+.topology-blueprint>header>span svg {color:var(--accent);}
+.topology-blueprint>header>small {font-size:10px;color:var(--muted);border:1px dashed var(--line);border-radius:3px;padding:3px 6px;}
+.blueprint-regions {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr));gap:7px;}
+.blueprint-region {display:grid;align-content:start;gap:7px;padding:8px;min-width:0;border:1px dashed var(--line);border-radius:6px;background:var(--canvas);}
+.blueprint-region[data-master=true] {border-color:var(--accent-line);}
+.blueprint-region-title {display:flex;gap:5px;align-items:center;justify-content:space-between;flex-wrap:wrap;color:var(--text);}
+.blueprint-region-title b {font-size:12px;}
+.blueprint-region-title small {font-size:10px;color:var(--muted);}
+.blueprint-region[data-master=true] .blueprint-region-title small {color:var(--accent);}
+.blueprint-replication {display:flex;align-items:center;gap:4px;color:var(--muted);font-size:10px;}
+.blueprint-gateways {display:flex;flex-wrap:wrap;gap:4px;}
+.blueprint-gateways span {display:flex;align-items:center;gap:3px;font-size:10px;border:1px solid var(--line);padding:3px 5px;border-radius:4px;color:var(--text);}
+.blueprint-shards {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(64px,100%),1fr));gap:4px;}
+.blueprint-shard {display:grid;gap:4px;border:1px dashed var(--line);border-radius:4px;padding:5px;min-width:0;}
+.blueprint-shard small {font-size:10px;color:var(--muted);}
+.blueprint-shard>div {display:flex;gap:3px;flex-wrap:wrap;}
+.blueprint-shard i {width:11px;height:11px;border:1px solid var(--muted);border-radius:2px;background:var(--raised);}
+.blueprint-summary {display:flex;flex-wrap:wrap;gap:6px 14px;font-size:11px;}
+.blueprint-summary b {color:var(--text);font-variant-numeric:tabular-nums;}
+@media(max-width:1040px){
+  .read-live-row {grid-template-columns:1fr;}
+  .instrument-live-side {border-left:0;border-top:1px solid var(--line);}
+  .instrument-live-side .instrument-comparison {padding:12px 16px;}
+  .instrument-live-side .instrument-delta strong {font-size:28px;}
+}
+@media(min-width:650px) and (max-width:1040px){
+  .instrument-live-side {grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-content:stretch;}
+  .instrument-live-side .instrument-comparison {border-top:0;border-left:1px solid var(--line);}
+}
+@media(max-width:540px){
+  .bench-control-lane {gap:6px;}
+  .bench-control-caption {display:flex;justify-content:space-between;width:100%;margin-right:0;align-items:center;}
+  .bench-control-lane ol {gap:5px;}
+  .bench-control-lane li {font-size:10px;}
+  .bench-control-lane li svg {width:13px;height:13px;}
+  .topology-blueprint {padding:8px;}
+  .blueprint-regions {grid-template-columns:repeat(auto-fit,minmax(min(125px,100%),1fr));}
+}
+
+.benchmark-network-head .benchmark-net-motion {flex:0 0 auto;align-self:end;}
+.benchmark-network-head .benchmark-net-motion button {min-width:34px;padding:4px;}
+@media(max-width:540px){
+  .topology-command {flex-direction:column;align-items:stretch;}
+  .topology-command button {align-self:end;}
+}

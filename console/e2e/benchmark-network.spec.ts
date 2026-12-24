@@ -22,7 +22,10 @@ test('configures a WAN experiment from Russian UI and displays real results', as
   expect(gaugeBox!.x).toBeGreaterThan(networkBox!.x);
   expect(gaugeBox!.y).toBe(networkBox!.y);
   const scenario=page.getByLabel('Сетевой сценарий');
+  await scenario.selectOption('local');
   await expect(scenario).toHaveValue('local');
+  await page.getByLabel('Режим нагрузки').selectOption('fixed');
+  await expect(network.locator('.bench-control-lane')).toContainText('Не измеряется');
   await scenario.selectOption('custom');
   await expect(scenario).toHaveValue('custom');
   await network.getByLabel(/Профили ↔ БД/).fill('37');
@@ -52,6 +55,11 @@ test('configures a WAN experiment from Russian UI and displays real results', as
   await page.locator('#bench-telemetry').scrollIntoViewIfNeeded();
   await expect(page.locator('.phase-band.cold[data-state="live"]')).toBeVisible();
   await expect(page.locator('.instrument-comparison')).toContainText('Предварительно');
+  const comparisonBox=await page.locator('.instrument-comparison').boundingBox();
+  const plotBox=await page.locator('.instrument-plot').boundingBox();
+  expect(comparisonBox!.x).toBeGreaterThan(networkBox!.x);
+  expect(comparisonBox!.y+comparisonBox!.height).toBeLessThanOrEqual(plotBox!.y+1);
+  await expect(network.locator('.bench-path-caption')).toContainText('Зафиксировано');
   await expect(page.locator('.rps-gauge[data-state="live"]')).toContainText('Холодный кэш');
   await expect(page.locator('.rps-gauge[data-state="live"] .rps-gauge-value strong')).not.toHaveText('—');
   if(capture) await page.screenshot({path:join(capture,'oracache-during.png')});

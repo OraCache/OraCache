@@ -160,7 +160,7 @@ it('limits the local topology and only renders actual regions from the snapshot'
   expect(validNetwork({...localNetwork,replication_rtt_ms:{'region-b':17}})).toBe(true);
 });
 
-import { CacheTopologyBlock, replicationFactor } from './benchmark-topology';
+import { CacheTopologyBlock, replicationFactor, TopologyBlueprint, liveShape } from './benchmark-topology';
 
 it('makes the cache endpoint an accessible navigator with real region counts',()=>{
   const topology={ready:true,revision:7,partition_count:1,replication_targets:['region-b'],regions:[{id:'region-a',role:'master',gateways:[{id:'gw-1',ready:true},{id:'gw-2',ready:true}],partitions:[{id:0,group_id:'a',leader:'a1',replicas:[{id:'a1',ready:true},{id:'a2',ready:true},{id:'a3',ready:true}]}]},{id:'region-b',role:'slave',gateways:[{id:'gw-b',ready:true}],partitions:[{id:0,group_id:'b',leader:'b1',replicas:[{id:'b1',ready:true}]}]}]};
@@ -241,4 +241,31 @@ describe('run journal comparison',()=>{
     expect(cancelled).toContain('incomplete or invalid');
     expect(cancelled).not.toContain('+100%');
   });
+});
+
+it('distinguishes the untimed control path from the measured HTTP path',()=>{
+  const html=renderToStaticMarkup(<NetworkDiagram network={localNetwork} change={()=>undefined}/>);
+  expect(html).toContain('Run control path');
+  expect(html).toContain('Not timed');
+  expect(html).toContain('Console API');
+  expect(html).toContain('Measured HTTP path');
+  expect(html).toContain('Load generator');
+  expect(html).not.toContain('benchmark-packet-track');
+  const write=renderToStaticMarkup(<NetworkDiagram network={localNetwork} scenario="replication" change={()=>undefined}/>);
+  expect(write).toContain('HTTP path · inactive');
+});
+it('renders a bounded draft separately from the deployed topology and calculates Raft majority',()=>{
+  const shape={regions:2,partitions:2,replicas:3,gateways:1};
+  const html=renderToStaticMarkup(<TopologyBlueprint shape={shape}/>);
+  expect(html).toContain('Not deployed');
+  expect((html.match(/class="blueprint-region"/g)??[]).length).toBe(2);
+  expect((html.match(/class="blueprint-shard"/g)??[]).length).toBe(4);
+  expect(html).toContain('Raft majority <b>2/3</b>');
+  expect(html).not.toContain('Ready');
+  const invalid=renderToStaticMarkup(<TopologyBlueprint shape={{regions:4,partitions:4,replicas:3,gateways:1}}/>);
+  expect(invalid).not.toContain('class="blueprint-region"');
+  const topo={ready:true,revision:1,partition_count:1,replication_targets:['region-b'],regions:[{id:'region-a',role:'master',gateways:[{id:'gw-a',ready:true}],partitions:[{id:0,group_id:'a',leader:'a1',replicas:[{id:'a1',ready:true}]}]},{id:'region-b',role:'slave',gateways:[{id:'gw-b',ready:true}],partitions:[{id:0,group_id:'b',leader:'b1',replicas:[{id:'b1',ready:true}]}]}]};
+  expect(liveShape(topo)).toEqual({regions:2,partitions:1,replicas:1,gateways:1});
+  expect(liveShape({...topo,regions:[...topo.regions,{...topo.regions[1]!,id:'region-c',gateways:[]}]})).toBeUndefined();
+  expect(liveShape({...topo,regions:topo.regions.map(r=>({...r,partitions:r.partitions.map(p=>({...p,replicas:p.replicas.map(rep=>({...rep,role:'learner'}))}))}))})).toBeUndefined();
 });

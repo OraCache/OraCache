@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router';
-import { ArrowRight, BarChart3, Database, Play, Search, Server, Network, Monitor, Square } from 'lucide-react';
+import { ArrowRight, BarChart3, Database, Play, Search, Server, Network, Monitor, Square, Gauge, LayoutDashboard, Pause } from 'lucide-react';
 import { api, message, send } from './api';
 import type { Config } from './api';
 import { Badge, Empty, Heading, Panel, Problem } from './ui';
@@ -91,12 +91,22 @@ export function NetworkDiagram({network, change, disabled = false, run,topology,
         <option value="cross_region">{t('Cross-region example · 40 / 80 / 120','Межрегиональный пример · 40 / 80 / 120')}{topology?.replication_targets?.length?' · repl 120':''}</option>
         <option value="custom">{t('Custom','Вручную')}</option>
       </select></label><button type="button" disabled={disabled||preset==='local'} onClick={()=>{setCustom(false);change(applyPreset('local'));}}>{t('Reset to zero','Сбросить задержки')}</button>
-    <div className="benchmark-net-motion"><button type="button" className="bare" aria-pressed={!motion} onClick={()=>setMotion(value=>!value)}>{motion ? t("Pause flow animation", "Приостановить анимацию") : t("Resume flow animation", "Возобновить анимацию")}</button></div></div><div className="benchmark-net-grid" data-disabled={scenario==='replication'}>
-      <div className="benchmark-net-node net-client"><Monitor size={21}/><strong>{t('Client / load generator','Клиент / генератор')}</strong><small>HTTP</small></div>
+    <div className="benchmark-net-motion"><button type="button" className="bare" aria-label={motion?t('Pause flow animation','Приостановить анимацию'):t('Resume flow animation','Возобновить анимацию')} title={motion?t('Pause flow animation','Приостановить анимацию'):t('Resume flow animation','Возобновить анимацию')} onClick={()=>setMotion(value=>!value)}>{motion?<Pause size={15} aria-hidden="true"/>:<Play size={15} aria-hidden="true"/>}</button></div></div>
+    <div className="bench-control-lane">
+      <div className="bench-control-caption"><b>{t('Run control','Управление прогоном')}</b><small>{t('Not timed','Не измеряется')}</small></div>
+      <ol aria-label={t('Run control path','Путь управления прогоном')}>
+        <li><Monitor size={15} aria-hidden="true"/>{t('Browser','Браузер')}</li>
+        <li><ArrowRight size={13} aria-hidden="true"/><LayoutDashboard size={15} aria-hidden="true"/>Console API</li>
+        <li><ArrowRight size={13} aria-hidden="true"/><Gauge size={15} aria-hidden="true"/>Go loadgen</li>
+      </ol>
+    </div>
+    <div className="bench-path-caption"><span>{scenario==='read'?t('Measured HTTP path','Измеряемый путь HTTP'):t('HTTP path · inactive','Путь HTTP · не активен')}</span><small data-frozen={disabled}>{disabled?t('Frozen for run','Зафиксировано'):t('Next run settings','Настройки следующего прогона')}</small></div>
+    <div className="benchmark-net-grid" data-disabled={scenario==='replication'}>
+      <div className="benchmark-net-node net-client"><Gauge size={21}/><strong>{t('Load generator','Нагрузчик')}</strong><small>Go · HTTP</small></div>
       {link('client_rtt_ms',t('Client ↔ profiles','Клиент ↔ профили'),t('completed requests','выполненных запросов'))}
       <div className="benchmark-net-node net-profiles"><Server size={21}/><strong>{t('Profile service','Сервис профилей')}</strong><small>{t('Go · HTTP API','Go · HTTP API')}</small></div>
       {link('cache_rtt_ms',t('Profiles ↔ cache','Профили ↔ кэш'),t('cache read outcomes','исходов чтения из кэша'))}
-      <CacheTopologyBlock topology={topology} delays={applied.replication_rtt_ms??{}} change={next=>{setCustom(true);change({...network,replication_rtt_ms:next});}} disabled={disabled} motion={motion} replicationResults={run?.state==='running'&&run.settings.scenario==='replication'?run.replication_results:[]}/>
+      <CacheTopologyBlock topology={topology} frozen={run?.state==='running'&&!!run.topology} delays={applied.replication_rtt_ms??{}} change={next=>{setCustom(true);change({...network,replication_rtt_ms:next});}} disabled={disabled} motion={motion} replicationResults={run?.state==='running'&&run.settings.scenario==='replication'?run.replication_results:[]}/>
       {link('db_rtt_ms',t('Profiles ↔ database','Профили ↔ БД'),t('observed SELECTs','наблюдаемых SELECT'))}
       <div className="benchmark-net-node net-db"><Database size={21}/><strong>PostgreSQL</strong><small>SQL</small></div>
     </div>

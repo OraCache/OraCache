@@ -300,3 +300,8 @@ docker compose -f compose.cp.yaml -f compose.profiles.yaml down
   конкретного активного ID (202); 409, если он больше не активен.
   `GET /runs/current` показывает фактическое состояние, в том числе
   `cancel_requested` во время остановки и `cancelled` после cleanup.
+
+### Reading the live instrument
+The browser sends run-control requests through Console API to the Go load generator. That control lane is not part of the measured HTTP latency. The read experiment measures the Go generator → profile service → PostgreSQL/OraCache path; the write/replication experiment instead uses the direct gRPC gateways and leaves the HTTP path inactive. The speedometer shows the active measured phase's average completed requests per second, and the two differences beneath the phase indicators compare measured HTTP p95 and normalized SQL per 100 successful requests with direct reads. During a phase the differences are preliminary; the full percentile/counter table and interval charts remain available.
+
+The cache dialog distinguishes the CP snapshot frozen at run start from the live topology. Its separate dashed deployment preview describes **not-yet-deployed** counts and Raft majority, not readiness or elected leaders. Presets and "Use live counts" set only the proposed configuration; the latter is offered only for uniform supported topologies. The generated start command remains the explicit bounded local fixture workflow. No browser-side Docker control or live resharding is attempted.
