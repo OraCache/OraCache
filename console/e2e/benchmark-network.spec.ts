@@ -1,3 +1,4 @@
+import {networkEvidence} from '../src/benchmark-network-evidence';
 import {downloadRawRecord} from './download-record';
 import { expect, test } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
@@ -26,6 +27,7 @@ test('configures a WAN experiment from Russian UI and displays real results', as
   await scenario.selectOption('local');
   await expect(scenario).toHaveValue('local');
   await page.getByLabel('Режим нагрузки').selectOption('fixed');
+  await page.getByLabel('Сценарий нагрузки').selectOption('overview');
   await expect(network.locator('.bench-control-lane')).toContainText('Не измеряется');
   await scenario.selectOption('custom');
   await expect(scenario).toHaveValue('custom');
@@ -69,6 +71,8 @@ test('configures a WAN experiment from Russian UI and displays real results', as
   expect(res.ok()).toBe(true);
   const run = await res.json();
   expect(run.state).toBe('done');
+  expect(networkEvidence(run)).toBe('verified');
+  expect(run.topology_status).toBe('matched');
   expect(run.settings.network).toEqual({client_rtt_ms:4,cache_rtt_ms:4,db_rtt_ms:60});
   expect(run.results.map((r:{mode:string})=>r.mode)).toEqual(['direct','cold','warm']);
   await expect(page.locator('.rps-gauge[data-state="final"] .rps-gauge-value strong')).toHaveText(run.results[2].rps.toLocaleString('ru-RU',{minimumFractionDigits:1,maximumFractionDigits:1}));

@@ -20,6 +20,7 @@ export function resultWarnings(results: Result[], t: Translate = english, relati
   if (results.some(r => r.db_selects !== r.pg_selects)) warnings.push(t('Application SELECT count differs from PostgreSQL observations. Other database traffic or measurement errors may affect this run.', 'Число SELECT в приложении отличается от наблюдений PostgreSQL. На результаты могли повлиять другие обращения к БД или ошибки измерения.'));
   const direct = results.find(r => r.mode === 'direct');
   const warm = results.find(r => r.mode === 'warm');
+  if(warm&&warm.misses>0)warnings.push(t('The warm replay still had cache misses. Identical key order does not guarantee retention; check the measured hit rate, TTL and capacity.','В прогретом этапе остались промахи. Повтор того же порядка ключей не гарантирует их сохранность; смотрите фактическую долю HIT, TTL и ёмкость кэша.'));
   if (relative && direct && warm && direct.success && warm.success && warm.p95_ms >= direct.p95_ms)
     warnings.push(t('Warm cache was not faster at p95 in this run. Local indexed PostgreSQL reads may be faster than a distributed Raft read; compare database load separately.', 'Прогретый кэш не быстрее по p95 в этом прогоне. Чтение по индексу в локальном PostgreSQL может быть быстрее распределённого чтения Raft; сравнивайте нагрузку на БД отдельно.'));
   return warnings;

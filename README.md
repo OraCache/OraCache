@@ -846,7 +846,7 @@ Control Plane, Prometheus, Grafana и региональные экземпля�
 ## Сравнение чтения из PostgreSQL с OraCache
 
 ```bash
-docker compose -f compose.cp.yaml -f compose.profiles.yaml up -d --build --wait
+docker compose -p oracache-profiles -f compose.cp.yaml -f compose.profiles.yaml up -d --build --wait
 ```
 
 На Mac с Colima используйте `docker --context colima compose` вместо `docker compose`,
@@ -885,4 +885,4 @@ RF1/RF3, 1–2 Gateway/регион, не более 12 Storage Node. Это х�
 развёртывание синтетического fixed-shard стенда, не динамическое изменение
 производственного кластера. Внутри-Raft RTT не эмулируется.
 
-См. [методику, API и остановку стенда](docs/profile-benchmark.md).
+См. [сценарий показа на защите](docs/console/demo-defense.md) и [методику, API и остановку стенда](docs/profile-benchmark.md).

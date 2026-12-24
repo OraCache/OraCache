@@ -1,3 +1,4 @@
+import {networkEvidence} from '../src/benchmark-network-evidence';
 import {downloadRawRecord} from './download-record';
 import { expect, test } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
@@ -20,6 +21,8 @@ test('switches fixed and unlimited dispatch while retaining the same workload an
   await page.getByLabel('Запросов за этап').fill('400');
   await page.getByLabel('Параллельные запросы').fill('8');
   await page.getByLabel('Сценарий нагрузки').selectOption('basic');
+  await page.getByLabel('Сетевой сценарий').selectOption('local');
+  await mode.selectOption('fixed');
   await target.fill('200');
   const results:Run[]=[];
   for(const rate of ['fixed','unlimited'] as const) {
@@ -41,6 +44,8 @@ test('switches fixed and unlimited dispatch while retaining the same workload an
     const run=await reply.json() as Run;
     results.push(run);
     expect(run.state).toBe('done');
+    expect(networkEvidence(run)).toBe('verified');
+    expect(run.topology_status).toBe('matched');
     expect(run.settings.rate_mode).toBe(rate);
     expect(run.settings.rps).toBe(rate==='unlimited'?0:200);
     expect(run.results?.map(v=>v.mode)).toEqual(['direct','cold','warm']);

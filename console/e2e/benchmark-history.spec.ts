@@ -1,3 +1,4 @@
+import {networkEvidence} from '../src/benchmark-network-evidence';
 import {downloadRawRecord} from './download-record';
 import { expect,test } from '@playwright/test';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -38,6 +39,8 @@ test('stops only the active run, resets RTT, and compares exact terminal history
   const cancelled=await current();
   expect(cancelled.id).toBe(started.id);
   expect(cancelled.cancel_requested).toBe(true);
+  expect(cancelled.network_checks?.at(-1)).toMatchObject({stage:'cleared',status:'matched',verified_proxies:3});
+  await expect(page.locator('.instrument-comparison [data-direction="lower"],.instrument-comparison [data-direction="higher"]')).toHaveCount(0);
   expect(cancelled.series?.some(s=>s.partial)).toBe(true);
   await expect(page.getByText('Прогон остановлен',{exact:true})).toBeVisible();
   await expect(start).toBeEnabled();
@@ -59,6 +62,8 @@ test('stops only the active run, resets RTT, and compares exact terminal history
     const run=await current();
     expect(run.results?.every(r=>r.requests===100&&r.success===100&&r.errors===0)).toBe(true);
     expect(run.settings.rate_mode).toBe('unlimited');
+    expect(networkEvidence(run)).toBe('verified');
+    expect(run.topology_status).toBe('matched');
     completed.push(run);
     await expect(start).toBeEnabled();
   }

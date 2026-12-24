@@ -139,3 +139,25 @@ button svg, .button svg { flex-shrink: 0; }
 .inspector-group-select {display:grid;gap:5px;font-size:12px;color:var(--muted);}
 .inspector-group-select select {max-width:100%;min-width:0;}
 .inspector-stale {display:block;color:var(--amber);line-height:1.45;font-size:12px;}
+
+/* Saved benchmark evidence is intentionally separate from live Prometheus
+   cards. Show the real last record, including failed/partial experiments. */
+.overview-lab-evidence {grid-column:1/-1;border-top:1px solid var(--line);padding-top:10px;display:grid;gap:7px;min-width:0;}
+.overview-evidence-label small {font-size:10px;font-weight:600;letter-spacing:.015em;color:var(--muted);}
+.overview-evidence-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(345px,100%),1fr));gap:10px;min-width:0;}
+.overview-evidence-card {display:grid;gap:7px;background:var(--canvas);border:1px solid var(--line);border-radius:8px;padding:10px 12px;min-width:0;}
+.overview-evidence-card header {display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;}
+.overview-evidence-card header>span:first-child {display:flex;align-items:center;gap:7px;}
+.overview-evidence-card header>span:first-child svg {color:var(--accent);flex:none;}
+.overview-evidence-card header strong {font-size:13px;font-weight:650;}
+.overview-evidence-meta {font-size:11px;color:var(--muted);overflow-wrap:anywhere;}
+.overview-evidence-metrics,.overview-evidence-replication {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;padding:6px 0;}
+.overview-evidence-replication {grid-template-columns:repeat(auto-fit,minmax(min(105px,100%),1fr));}
+.overview-evidence-metrics>div,.overview-evidence-replication>div {display:grid;gap:4px;min-width:0;}
+.overview-evidence-metrics small,.overview-evidence-replication small {font-size:11px;color:var(--muted);line-height:1.35;}
+.overview-evidence-metrics strong,.overview-evidence-replication strong {font-size:clamp(16px,1.5vw,23px);line-height:1.2;font-weight:680;letter-spacing:-.02em;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;}
+.overview-evidence-metrics strong i {font-style:normal;color:var(--muted);font-size:.8em;}
+.overview-evidence-card footer {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;padding-top:7px;border-top:1px solid var(--line);}
+.overview-evidence-card footer small {font-size:10px;color:var(--muted);line-height:1.4;}
+.overview-evidence-card footer a {display:inline-flex;align-items:center;gap:5px;font-size:12px;min-height:26px;}
+@media(max-width:600px){.overview-evidence-card {padding:9px;}.overview-evidence-metrics strong,.overview-evidence-replication strong {font-size:18px;}.overview-evidence-card footer {align-items:start;}}

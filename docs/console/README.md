@@ -183,3 +183,10 @@ race tests, vet и интеграцию основного стенда.
 - [Data Explorer, dark · 1920×1080](screenshots/data-dark.png)
 - [Topology, light · 1366×768](screenshots/topology-light.png)
 - [Data Explorer, light · 1366×768](screenshots/data-light.png)
+
+## Демо сравнения PostgreSQL и OraCache
+
+См. [короткий сценарий показа на защите](demo-defense.md) и
+[подробную методику замеров](../profile-benchmark.md).
+Обзор кластера показывает последние сохранённые результаты этого демо
+отдельно от живых RPC/Prometheus-метрик и открывает точную запись журнала.

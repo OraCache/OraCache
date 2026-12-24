@@ -21,6 +21,10 @@ describe('cache benchmark', () => {
     expect(warnings[0]).toContain('failed');
     expect(warnings[1]).toContain('differs');
   });
+  it('explains observed warm misses without asserting their cause', () => {
+    const warnings=resultWarnings([direct,{...warm,hits:90,misses:10,db_selects:10,pg_selects:10}]);
+    expect(warnings.some(w=>w.includes('warm replay still had cache misses'))).toBe(true);
+  });
   it('does not make claims before any recorded phase', () => {
     const html = renderToStaticMarkup(<BenchmarkResults results={[]} />);
     expect(html).toContain('No completed phases');

@@ -1,3 +1,4 @@
+import {OverviewBenchmarkEvidence} from './overview-benchmark-evidence';
 import { useRef, useState } from 'react';
 import type { PointerEvent } from 'react';
 import { Link, useSearchParams } from 'react-router';
@@ -89,8 +90,9 @@ export function OverviewPage({ snapshot, config }: ClusterProps) {
     </div>)}</div>
     {config?.benchmark_enabled && <section className="overview-lab">
       <div className="overview-lab-icon"><BarChart3 size={25} aria-hidden="true"/></div>
-      <div><h2>{t("Cache performance lab", "Лаборатория производительности")}</h2><p>{t("Compare PostgreSQL and cache reads, or verify cross-region delivery on this live stand.", "Сравните PostgreSQL и чтение из кэша или проверьте межрегиональную доставку на этом стенде.")}</p></div>
+      <div><h2>{t("Cache performance lab", "Лаборатория производительности")}</h2><p>{regions.length>1?t("Compare PostgreSQL and cache reads, or verify cross-region delivery on this live stand.", "Сравните PostgreSQL и чтение из кэша или проверьте межрегиональную доставку на этом стенде."):t("Compare PostgreSQL and cache reads on this stand.", "Сравните PostgreSQL и чтение из кэша на этом стенде.")}</p></div>
       <Link to="/benchmark" className="button primary">{t("Open benchmark", "Открыть тест кэша")}</Link>
+      <OverviewBenchmarkEvidence/>
     </section>}
     <div className="overview-grid">
       <div className="stack">
