@@ -24,6 +24,8 @@ func (s *Server) benchmark(w http.ResponseWriter, r *http.Request) {
 		endpoint += "/runs/current"
 	case r.URL.Path == "/api/v1/benchmark/runs/history":
 		endpoint += "/runs/history"
+	case r.URL.Path == "/api/v1/benchmark/runs/history/status":
+		endpoint += "/runs/history/status"
 	case strings.HasPrefix(r.URL.Path, "/api/v1/benchmark/runs/"):
 		id := r.PathValue("id")
 		if _, err := hex.DecodeString(id); len(id) != 32 || err != nil {

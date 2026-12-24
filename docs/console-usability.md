@@ -92,7 +92,7 @@ last terminal load-generator replication experiment. The latter shows actual
 ACK successes and post-ACK local slave verification percentiles, explicitly
 labels the configured WAN RTT separately, and deep-links to the exact archived
 write trace. This is recorded evidence, not ongoing monitoring; the journal keeps
-only the current generator session's last eight terminal runs. A missing archived
+the last eight terminal runs (now persisted in the demo's dedicated local volume). A missing archived
 run is not silently replaced by a different result.
 
 For continuous monitoring, outbox observations are keyed by source region,

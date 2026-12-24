@@ -48,6 +48,9 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := svc.ConfigureJournal(os.Getenv("BENCHMARK_JOURNAL_PATH")); err != nil {
+		return err
+	}
 	srv := &http.Server{Addr: listen, Handler: svc.Handler(ctx), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}
 	errs := make(chan error, 1)
 	go func() { errs <- srv.ListenAndServe() }()

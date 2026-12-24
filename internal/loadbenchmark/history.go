@@ -31,13 +31,14 @@ func (s *Service) cancelRun(id string) bool {
 // rememberRunLocked retains immutable terminal snapshots only. Drop the
 // oldest one explicitly so its measurement buffers can be reclaimed.
 func (s *Service) rememberRunLocked() {
-	if !validRunID(s.run.ID) || s.run.State == "running" || s.run.State == "idle" {
+	if !validRunID(s.run.ID) || !terminalRun(s.run) {
 		return
 	}
 	if len(s.history) == maxRunHistory {
 		s.history = slices.Delete(s.history, 0, 1)
 	}
 	s.history = append(s.history, s.run)
+	s.persistJournalLocked()
 }
 
 // runHistory returns recent metadata and phase summaries, newest first.

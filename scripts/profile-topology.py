@@ -114,7 +114,8 @@ def config(regions, partitions, replicas, gateways, port=4089, state=STATE):
          "TOXIPROXY_URL":"http://oracache-network:8474","LISTEN":":8081",
          "BENCHMARK_REGIONAL_GATEWAYS":json.dumps(regional,separators=(",",":")),
          "BENCHMARK_REPLICATION_PROXIES":json.dumps(proxies,separators=(",",":")),
-         "BENCHMARK_CP_ADDR":"cp-api:28081"},deps,8081,["control","receiver"])
+         "BENCHMARK_CP_ADDR":"cp-api:28081","BENCHMARK_JOURNAL_PATH":"/journal/runs.json"},deps,8081,["control","receiver"])
+    services["oracache-load"]["volumes"]=["benchmark-journal:/journal"]
     points=[[-80,37],[16,52],[103,1],[138,35]]
     endpoints=[{"id":r,"gateway":regional[r][0]["address"],"routes":regional[r][0]["routes"],"point":points[i]} for i,r in enumerate(names)]
     services["oracache-console"] = {"build":{"context":str(ROOT),"dockerfile":"Dockerfile.console","target":"console"},
@@ -126,7 +127,7 @@ def config(regions, partitions, replicas, gateways, port=4089, state=STATE):
         "read_only":True,"cap_drop":["ALL"],"security_opt":["no-new-privileges:true"],"tmpfs":["/state:uid=65532,gid=65532,mode=0700"],
         "healthcheck":{"test":["CMD","wget","-q","-O","/dev/null","http://127.0.0.1:4080/healthz"],"interval":"2s","timeout":"3s","retries":30}}
     manifest = {"name":PROJECT,"services":services,"networks":{"control":{},"sender":{},"receiver":{}},
-                "volumes":{"profiles-db":{}}}
+                "volumes":{"profiles-db":{},"benchmark-journal":{}}}
     return manifest,files,regional
 
 def shell(cmd, **kw):

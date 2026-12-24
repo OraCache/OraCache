@@ -165,6 +165,7 @@ func (s *Server) Handler(assets fs.FS) (http.Handler, error) {
 	mux.HandleFunc("GET /api/v1/snapshot", s.getSnapshot)
 	mux.HandleFunc("GET /api/v1/benchmark/runs/current", s.benchmark)
 	mux.HandleFunc("GET /api/v1/benchmark/runs/history", s.benchmark)
+	mux.HandleFunc("GET /api/v1/benchmark/runs/history/status", s.benchmark)
 	mux.HandleFunc("GET /api/v1/benchmark/runs/{id}", s.limit(s.benchmark))
 	mux.HandleFunc("POST /api/v1/benchmark/runs/{id}/cancel", s.limit(s.benchmark))
 	mux.HandleFunc("GET /api/v1/benchmark/topology", s.benchmark)

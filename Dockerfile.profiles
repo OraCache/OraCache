@@ -16,4 +16,5 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 
 FROM alpine:3.23
 COPY --from=build /out/ /
+RUN mkdir /journal && touch /journal/.keep && chown -R 65532:65532 /journal && chmod 0700 /journal
 USER 65532:65532

@@ -287,6 +287,8 @@ type Service struct {
 	done               chan struct{}
 	cancel             context.CancelFunc
 	history            []Run
+	journalPath        string
+	journalStatus      JournalStatus
 	live               *livePhase
 }
 
@@ -724,6 +726,7 @@ func (s *Service) Handler(root context.Context) http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("GET /runs/current", func(w http.ResponseWriter, _ *http.Request) { reply(w, 200, s.current()) })
 	mux.HandleFunc("GET /runs/history", func(w http.ResponseWriter, _ *http.Request) { reply(w, 200, s.runHistory()) })
+	mux.HandleFunc("GET /runs/history/status", func(w http.ResponseWriter, _ *http.Request) { reply(w, 200, s.journalStorageStatus()) })
 	mux.HandleFunc("GET /runs/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		if !validRunID(id) {

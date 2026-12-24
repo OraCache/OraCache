@@ -28,6 +28,10 @@ class Topology(unittest.TestCase):
                         self.assertEqual(sum(r["role"]=="master" for r in cp["regions"]),1)
                         self.assertEqual(sum(len(x) for x in gateways.values()),regions*gw)
                         env=services["oracache-load"]["environment"]
+                        self.assertEqual(env["BENCHMARK_JOURNAL_PATH"],"/journal/runs.json")
+                        self.assertIn("benchmark-journal",manifest["volumes"])
+                        self.assertEqual([name for name,x in services.items() if "benchmark-journal:/journal" in (x.get("volumes") or [])],["oracache-load"])
+                        self.assertTrue(services["oracache-load"]["read_only"])
                         wan=json.loads(env["BENCHMARK_REPLICATION_PROXIES"])
                         self.assertEqual(sum(len(x) for x in wan.values()),(regions-1)*partitions*replicas)
                         self.assertEqual(json.loads(env["BENCHMARK_REGIONAL_GATEWAYS"]),gateways)

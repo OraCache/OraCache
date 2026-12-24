@@ -202,8 +202,8 @@ curl -sS "$BASE/api/v1/benchmark/runs/current"
 ```
 
 Без него RTT нулевые. POST возвращает 202; опрашивайте GET до `done` или `error`. Второй запуск
-и ручные обращения во время прогона получают 409. Метрики и результаты остаются
-в памяти нагрузчика до следующего запуска. Консоль только проксирует управляющий
+и ручные обращения во время прогона получают 409. Текущий результат остаётся в состоянии нагрузчика до следующего запуска;
+последние восемь завершённых экспериментов сохраняются в локальном журнале. Консоль только проксирует управляющий
 API, нагрузчик отправляет запросы профилей через client TCP proxy, не через консоль.
 
 Можно отдельно изменить город профиля №1, проверив инвалидацию:
@@ -282,9 +282,12 @@ docker compose -f compose.cp.yaml -f compose.profiles.yaml down
 а не успешной отменой. Частичные временные интервалы и завершённые фазы можно
 экспортировать; они не представляются полностью измеренным прогоном.
 
-Журнал хранит последние восемь терминальных прогонов в памяти нагрузчика.
-Данные доступны при пересмене вкладок/перезагрузке браузера в течение жизни
-этого процесса; для сохранения после перезапуска скачайте JSON. Две записи
+Данные журнала доступны между вкладками и перезагрузками браузера. По умолчанию
+демо сохраняет последние восемь терминальных прогонов в отдельном локальном
+Docker-томе `benchmark-journal`; история доступна после перезапуска
+нагрузчика, но активный прогон не возобновляется и состояние `/runs/current`
+снова idle. JSON и HTML-отчёт можно скачать для более длительного хранения.
+Две записи
 можно сопоставить по фактическим результатам и зафиксированному RTT/топологии.
 Если план запросов (тип, число, seed, concurrency, rate mode/RPS) отличается
 или один прогон неполный, относительное сравнение не вычисляется. Смена WAN,
@@ -294,6 +297,8 @@ docker compose -f compose.cp.yaml -f compose.profiles.yaml down
 Локальные API:
 - `GET /api/v1/benchmark/runs/history` — метаданные и фазовые итоги,
   не более 8 записей, новые сначала.
+- `GET /api/v1/benchmark/runs/history/status` — доступность локального
+  сохранения, число сохранённых записей и ошибка последней записи (если есть).
 - `GET /api/v1/benchmark/runs/{id}` — полный терминальный snapshot с
   интервалами, RTT, topology и trace; ID — 32 hex-символа.
 - `POST /api/v1/benchmark/runs/{id}/cancel` — запрос отмены
@@ -322,3 +327,18 @@ Every read run saves a `workload_plan`: generator version, access pattern, numbe
 In addition to the application/PG SELECT counts, the **same boundary sample** of `pg_stat_statements` now reads the cumulative `total_exec_time`, `shared_blks_hit`, `shared_blks_read`, `rows`, `temp_blks_read` and `temp_blks_written` for exactly the two demo profile SELECT shapes in the configured database. The measured result stores their after−before difference per phase. It does not poll while HTTP requests are being measured or reset server statistics. SQL execution time is **summed statement execution**, not CPU utilization, DB wall time or HTTP latency (concurrent statement durations may overlap). Shared buffer accesses are hits+reads, not unique blocks or physical disk IO; OS caching may satisfy reads. The exact raw counters are available alongside the normalized per-100-successful-HTTP-response charts.
 
 A warm phase with zero SELECTs reports measured zero if all work counters are unchanged; missing data is not zero. A reset or entry eviction during the interval (checked with `pg_stat_statements_info`), decreasing or inconsistent counter, or missing fields suppresses the work delta with an explicit reason. Older profile services with only SELECT counts remain compatible. Relative work graphs require complete, correct and counter-consistent phases. The original latency, throughput, SQL, hit and error measurements remain unchanged. See [PostgreSQL 16 pg_stat_statements](https://www.postgresql.org/docs/16/pgstatstatements.html).
+
+### Local journal retention
+Both profile demo Compose projects mount a dedicated `benchmark-journal` volume
+only in the non-root Go load generator. `BENCHMARK_JOURNAL_PATH` configures
+a bounded, versioned JSON file. The last eight immutable terminal runs are
+written atomically after measurement and network cleanup; active runs are not
+claimed to have completed if the process dies. Normal `docker compose down`
+retains the volume; removing volumes explicitly discards the journal. Changing
+the dedicated topology retains prior run snapshots for comparison, rather
+than changing their recorded topology. Without the path the generator still
+supports an in-memory journal. A corrupt/incompatible existing file is kept
+unchanged and startup reports the problem; on a write failure the in-memory
+measurement remains usable and the journal status warns to export it. The
+file contains only bounded synthetic experiment telemetry, not profile payloads,
+credentials or individual cache keys. No Docker socket or remote storage is used.

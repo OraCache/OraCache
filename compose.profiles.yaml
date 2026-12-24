@@ -87,8 +87,10 @@ services:
       PROFILE_CONTROL_URL: http://oracache-profiles:8080
       TOXIPROXY_URL: http://oracache-network:8474
       BENCHMARK_CP_ADDR: cp-api:28081
+      BENCHMARK_JOURNAL_PATH: /journal/runs.json
       BENCHMARK_REGIONAL_GATEWAYS: '{"region-a":[{"id":"gw-local","address":"api-gateway:28080","routes":"http://api-gateway:9466/routes"}]}'
       LISTEN: :8081
+    volumes: [benchmark-journal:/journal]
     depends_on:
       oracache-profiles: {condition: service_healthy}
     healthcheck:
@@ -127,3 +129,4 @@ services:
 
 volumes:
   profiles-db:
+  benchmark-journal:

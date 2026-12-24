@@ -131,7 +131,7 @@ export function ReplicationProbeOverview({run,loading,error,regionCount}:{run?:R
         {results.some(r=>r.delivered>0&&r.delivered<100)&&<p className="probe-small-sample">{t('Percentiles are empirical over the recorded samples; a small sample does not establish a stable tail distribution.','Перцентили рассчитаны по имеющимся измерениям; малая выборка не определяет устойчивый хвост распределения.')}</p>}
       </div>}
       {run.error&&<Problem>{run.error}</Problem>}
-      <div className="probe-actions">{archive&&<Link className="button" to={archive}><Layers3 size={15} aria-hidden="true"/>{t('Open individual write evidence','Открыть детали каждой записи')}<ArrowRight size={15} aria-hidden="true"/></Link>}<span>{t('Latest terminal probe in the current generator session; measurements remain unchanged until another run.','Последний завершённый прогон текущего нагрузчика; замеры не меняются до следующего прогона.')}</span></div>
+      <div className="probe-actions">{archive&&<Link className="button" to={archive}><Layers3 size={15} aria-hidden="true"/>{t('Open individual write evidence','Открыть детали каждой записи')}<ArrowRight size={15} aria-hidden="true"/></Link>}<span>{t('Latest retained terminal probe; measurements remain unchanged until another run.','Последний сохранённый прогон; замеры не меняются до следующего прогона.')}</span></div>
     </>}
   </Panel>;
 }

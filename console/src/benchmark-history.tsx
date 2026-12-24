@@ -148,10 +148,11 @@ export function RunJournal({current}:{current?:Run}) {
   const [picked,setPicked]=useState<string>();
   const [compareID,setCompareID]=useState('');
   const history=useQuery<readonly Run[]>('/benchmark/runs/history');
-  const historyRefresh=history.refresh;
+  const storage=useQuery<{persistent:boolean;saved_runs:number;error?:string}>('/benchmark/runs/history/status');
+  const historyRefresh=history.refresh,storageRefresh=storage.refresh;
   useEffect(()=>{
-    if(current?.id&&current.state!=='idle'&&current.state!=='running')historyRefresh();
-  },[current?.id,current?.state,historyRefresh]);
+    if(current?.id&&current.state!=='idle'&&current.state!=='running'){historyRefresh();storageRefresh();}
+  },[current?.id,current?.state,historyRefresh,storageRefresh]);
   const entries=history.data??[];
   const selected=entries.find(r=>r.id===(archiveRequested??picked))??(archiveRequested?undefined:entries[0]);
   const selectedID=selected?.id;
@@ -159,11 +160,12 @@ export function RunJournal({current}:{current?:Run}) {
   const detail=useQuery<Run>((open||!!archiveRequested)&&selectedID?`/benchmark/runs/${encodeURIComponent(selectedID)}`:undefined);
   const selection=detail.data??selected;
   return <>
-    <button className="button history-trigger" type="button" onClick={()=>{dialog.current?.showModal();setOpen(true);historyRefresh();}}><History size={17} aria-hidden="true"/>{t('Run journal','Журнал прогонов')}{entries.length>0&&<span>{entries.length}</span>}</button>
+    <button className="button history-trigger" type="button" onClick={()=>{dialog.current?.showModal();setOpen(true);historyRefresh();storageRefresh();}}><History size={17} aria-hidden="true"/>{t('Run journal','Журнал прогонов')}{entries.length>0&&<span>{entries.length}</span>}</button>
     <dialog ref={dialog} className="run-history-dialog" aria-labelledby={titleID} onClose={()=>{setOpen(false);setPicked(undefined);setCompareID('');clearArchive();}} onClick={event=>{if(event.target===event.currentTarget)dialog.current?.close();}}>
       <div className="run-history-inner">
-        <header className="history-header"><div><History size={22} aria-hidden="true"/><div><h2 id={titleID}>{t('Run journal','Журнал прогонов')}</h2><p>{t('Last 8 terminal runs in this generator session. Export JSON to retain data after restart.','Последние 8 завершённых прогонов этого нагрузчика. Для сохранения после перезапуска скачайте JSON.')}</p></div></div><button type="button" className="icon-button" aria-label={t('Close journal','Закрыть журнал')} onClick={()=>dialog.current?.close()}><X size={20} aria-hidden="true"/></button></header>
-        {history.error?<div className="panel-body"><Problem>{history.error}</Problem><button type="button" onClick={historyRefresh}>{t('Retry','Повторить')}</button></div>:!history.data?<Empty>{t('Loading journal…','Загрузка журнала…')}</Empty>:entries.length===0?<Empty>{archiveRequested?t('This recorded run is no longer available in the generator session.','Этот сохранённый прогон больше недоступен в текущем сеансе нагрузчика.'):t('No completed experiments yet. Close the journal and run a test to record the first result.','Пока нет прогонов. Закройте журнал и выполните тест, чтобы получить первую запись.')}</Empty>:
+        <header className="history-header"><div><History size={22} aria-hidden="true"/><div><h2 id={titleID}>{t('Run journal','Журнал прогонов')}</h2><p>{storage.data?.persistent?t('Last 8 terminal runs, stored locally across generator restarts.','Последние 8 завершённых прогонов сохраняются локально после перезапуска нагрузчика.'):storage.data?t('Last 8 terminal runs in memory. Export JSON to retain data after restart.','Последние 8 завершённых прогонов в памяти. Скачайте JSON для сохранения после перезапуска.'):t('Last 8 terminal runs. Storage status is not yet confirmed.','Последние 8 завершённых прогонов. Статус хранения пока не подтверждён.')}</p></div></div><button type="button" className="icon-button" aria-label={t('Close journal','Закрыть журнал')} onClick={()=>dialog.current?.close()}><X size={20} aria-hidden="true"/></button></header>
+        {storage.data?.error?<div className="history-storage-warning"><Problem>{t('The latest journal save failed. Measurements remain in memory; download their JSON or HTML before restarting.','Последнее сохранение журнала не удалось. Замеры остаются в памяти: скачайте JSON или HTML до перезапуска.')}</Problem></div>:storage.data?.persistent?<div className="history-storage-status"><Badge label={t('Local journal','Локальный журнал')} tone="good"/><small>{storage.data.saved_runs}/8 {t('saved on disk','сохранено на диске')}</small></div>:storage.error?<div className="history-storage-status"><small>{t('Storage status unavailable; export important records.','Статус хранения недоступен; экспортируйте важные прогоны.')}</small></div>:null}
+        {history.error?<div className="panel-body"><Problem>{history.error}</Problem><button type="button" onClick={historyRefresh}>{t('Retry','Повторить')}</button></div>:!history.data?<Empty>{t('Loading journal…','Загрузка журнала…')}</Empty>:entries.length===0?<Empty>{archiveRequested?t('This recorded run is no longer available in the retained journal.','Этот сохранённый прогон больше недоступен в текущем журнале.'):t('No completed experiments yet. Close the journal and run a test to record the first result.','Пока нет прогонов. Закройте журнал и выполните тест, чтобы получить первую запись.')}</Empty>:
           <div className="history-layout">
             <aside className="history-list" aria-label={t('Recorded runs','Список прогонов')}>{entries.map(run=><button type="button" key={run.id} className="history-item" aria-pressed={run.id===selectedID} onClick={()=>{setOpen(true);setPicked(run.id);setCompareID('');clearArchive();}}>
               <span><strong>{experimentName(run,t)}</strong><Badge label={run.state} tone={statusTone(run)}/></span><small>{dateLabel(run,locale)} · #{shortID(run)}</small>
@@ -171,7 +173,7 @@ export function RunJournal({current}:{current?:Run}) {
                 {t('Warm p95','Прогретый p95')} <b>{latency(run,'warm')===undefined?'—':num(locale,latency(run,'warm')??0)+` ${t('ms','мс')}`}</b>
               </>:<>{t('Confirmed','Подтверждено')} <b>{run.write_ack?`${run.write_ack.success}/${run.write_ack.attempted}`:'—'}</b></>}{run.topology&&<small>{run.topology.regions.length} × {run.topology.partition_count}</small>}</span>
             </button>)}</aside>
-            <div className="history-detail">{archiveRequested&&!selection&&<Empty>{t('This recorded run is no longer available in the generator session. Select another archived run.','Этот сохранённый прогон больше недоступен в текущем сеансе нагрузчика. Выберите другой прогон.')}</Empty>}{selection&&<><RunFacts run={selection}/>
+            <div className="history-detail">{archiveRequested&&!selection&&<Empty>{t('This recorded run is no longer available in the retained journal. Select another archived run.','Этот сохранённый прогон больше недоступен в текущем журнале. Выберите другой прогон.')}</Empty>}{selection&&<><RunFacts run={selection}/>
               <label className="history-compare-select">{t('Compare A with another recorded run (B)','Сравнить A с другим прогоном (B)')}<select value={compared?.id??''} onChange={event=>setCompareID(event.target.value)}>
                 <option value="">{t('Select a run…','Выберите прогон…')}</option>{entries.filter(r=>r.id!==selectedID&&scenario(r)===scenario(selection)).map(r=><option key={r.id} value={r.id}>{dateLabel(r,locale)} · #{shortID(r)} · {experimentName(r,t)}</option>)}
               </select></label>
