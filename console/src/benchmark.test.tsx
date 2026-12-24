@@ -205,7 +205,7 @@ it('records each write and distinguishes failed ACK, mismatch, timeout, and pend
   expect(traceCell(write,'region-d').state).toBe('not_attempted');
   expect(traceCell(undefined).state).toBe('pending');
   expect(traceCell({...write,ack_ok:false}).state).toBe('ack_failed');
-  const html=renderToStaticMarkup(<I18nProvider initialLang="ru"><ReplicationTrace run={{state:'running',phase:'replication',completed:1,total:2,settings:{...settings,scenario:'replication',requests:2},results:[],write_observations:[write]}}/></I18nProvider>);
+  const html=renderToStaticMarkup(<MemoryRouter><I18nProvider initialLang="ru"><ReplicationTrace run={{state:'running',phase:'replication',completed:1,total:2,settings:{...settings,scenario:'replication',requests:2},results:[],write_observations:[write]}}/></I18nProvider></MemoryRouter>);
   expect(html).toContain('Ход отдельных записей');
   expect(html).toContain('data-state="mismatch"');
   expect(html).toContain('25,00');
@@ -292,7 +292,7 @@ it('keeps planned shard coverage separate from actual verified storage routes',a
   expect(shardCoverage(run)).toEqual([{shard:0,planned:3,attempted:1,confirmed:1,latest:1},{shard:1,planned:2,attempted:1,confirmed:0,latest:2}]);
   expect(shardCoverage({...run,replication_plan:{...run.replication_plan,shard_strategy:'unconstrained'}})).toEqual([]);
   expect(traceCell(run.write_observations[1],'region-c').state).toBe('cancelled');
-  const html=renderToStaticMarkup(<I18nProvider initialLang="ru"><ReplicationTrace run={run}/></I18nProvider>);
+  const html=renderToStaticMarkup(<MemoryRouter><I18nProvider initialLang="ru"><ReplicationTrace run={run}/></I18nProvider></MemoryRouter>);
   expect(html).toContain('Покрытие шардов');
   expect(html).toContain('region-a-s1-n1');
   expect(html).toContain('region-b-s1-n1');

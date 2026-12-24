@@ -4,6 +4,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router';
 import { ArrowUp, CircleAlert, ListChecks, Plus, Server, Trash2 } from 'lucide-react';
 import type { ClusterProps } from './cluster';
 import { groupMembers, memberRole } from './cluster';
+import { changeGroupQuery, GroupFilters, groupMatches, pageWindow, PaginationBar, readGroupQuery } from './cluster-navigation';
 import { metric, message, send, useQuery } from './api';
 import type { Assignment, Member, Operation, OperationRequest } from './api';
 import { Activity, Badge, bytes, clock, Details, Empty, GrafanaLink, Heading, Panel, Problem, Table } from './ui';
@@ -16,30 +17,44 @@ interface Selection {
 export function NodesPage({ snapshot, config }: ClusterProps) {
   const { t } = useI18n();
   const [params, setParams] = useSearchParams();
-  const filter = params.get('region') ?? '';
-  const groupList = (snapshot?.config?.partitions ?? []).filter(item => item.group_id && (!filter || item.region === filter));
-  const [selection, setSelection] = useState<Selection>();
-  const selected = selection ?? (config?.write_enabled && params.has('add') && groupList[0] ? { group: groupList[0], action: 'add-learner' as const } : undefined);
-  const openAdd = () => setParams(previous => {
-    const next = new URLSearchParams(previous); next.set('add', '1'); return next;
-  });
-  const close = () => { setSelection(undefined); setParams(filter ? { region: filter } : {}, { replace: true }); };
+  const query=readGroupQuery(params,'membership');
+  const allGroups=(snapshot?.config?.partitions??[]).filter(group=>group.group_id);
+  const groupList=allGroups.filter(group=>groupMatches(snapshot,group,query,'membership'));
+  const [selection,setSelection]=useState<Selection>();
+  const [requested,setPage]=useState(1);
+  const [size,setSize]=useState(10);
+  const window=pageWindow(groupList,requested,size);
+  const selected=selection??(config?.write_enabled&&params.has('add')&&groupList[0]?{group:groupList[0],action:'add-learner' as const}:undefined);
+  const openAdd=()=>setParams(previous=>{const next=new URLSearchParams(previous);next.set('add','1');return next;});
+  const close=()=>{setSelection(undefined);setParams(previous=>{const next=new URLSearchParams(previous);next.delete('add');return next;},{replace:true});};
+  const change=(next:Partial<typeof query>,replace=false)=>{setPage(1);setParams(previous=>changeGroupQuery(previous,next),{replace});};
+  const memberships=groupList.map(group=>groupMembers(snapshot,group));
+  const confirmed=snapshot?.control==='connected'?memberships.filter(m=>m?.confirmed).length:0;
+  const voters=memberships.reduce((sum,m)=>sum+(m?.members?.filter(r=>r.voter).length??0),0);
+  const learners=memberships.reduce((sum,m)=>sum+(m?.members?.filter(r=>r.learner).length??0),0);
+  const actionsVisible=!!(config?.write_enabled||config?.grafana);
   return <>
     <Heading title={t("Storage Nodes", "Узлы хранения")} caption={t("Observed membership, routing readiness and storage processes", "Состав групп, готовность маршрутизации и процессы хранения")}
-      action={<><label><span className="sr-only">{t("Filter nodes by region", "Фильтр узлов по региону")}</span><select value={filter} onChange={e => setParams(e.target.value ? { region: e.target.value } : {})}>
-        <option value="">{t("All regions", "Все регионы")}</option>{snapshot?.config?.regions?.map(region => <option key={region.region_id}>{region.region_id}</option>)}
-      </select></label><button className="primary" disabled={!config?.write_enabled || groupList.length === 0} onClick={openAdd}><Plus size={16} />{t("Add Node", "Добавить узел")}</button></>} />
+      action={config?.write_enabled?<button className="primary" disabled={groupList.length===0||!!selected} onClick={openAdd}><Plus size={16}/>{t('Add Node','Добавить узел')}</button>:<Badge label={t('Read only','Только чтение')}/>}/>
+    <GroupFilters snapshot={snapshot} query={query} mode="membership" count={groupList.length} total={allGroups.length} change={change} disabled={!!selected}/>
+    <section className="node-role-summary" aria-label={t('Matched membership summary','Сводка выбранного состава')}>
+      <div><strong>{groupList.length}</strong><span>{t('Matched groups','Выбранных групп')}</span></div>
+      <div><strong>{snapshot?.control==='connected'?confirmed:'—'}</strong><span>{t('Confirmed membership','Подтверждённый состав')}</span></div>
+      <div><strong>{memberships.some(m=>m?.members)?voters:'—'}</strong><span>{t('Voter memberships','Участники голосования')}{snapshot?.control!=='connected'&&` · ${t('last snapshot','последний снимок')}`}</span></div>
+      <div><strong>{memberships.some(m=>m?.members)?learners:'—'}</strong><span>{t('Learner memberships','Learner в группах')}{snapshot?.control!=='connected'&&` · ${t('last snapshot','последний снимок')}`}</span></div>
+    </section>
     {!config?.write_enabled && <div className="quiet-banner">{t("Membership administration is disabled on this connection.", "Управление составом групп отключено.")}</div>}
     {snapshot?.control !== 'connected' && <Problem>{t("Current membership is unavailable. Administrative operations require a confirmed CP observation.", "Текущий состав групп недоступен. Для управления нужны подтверждённые данные CP.")}</Problem>}
     {selected && <NodeForm config={config} snapshot={snapshot} selection={selected} groups={groupList} close={close} />}
-    {groupList.length === 0 && <Empty>{t("No groups reported by Control Plane.", "Control Plane пока не сообщил о группах.")}</Empty>}
-    {groupList.map(group => {
+    {groupList.length === 0 && <Empty>{allGroups.length?t('No groups match the filters.','Нет групп по заданным фильтрам.'):t('No groups reported by Control Plane.','Control Plane пока не сообщил о группах.')}</Empty>}
+    {groupList.length>10&&<div className="panel spaced"><PaginationBar total={groupList.length} {...window} size={size} onPage={setPage} onSize={n=>{setSize(n);setPage(1);}} label={t('Storage group pages','Страницы групп хранения')}/></div>}
+    {window.items.map(group => {
       const membership = groupMembers(snapshot, group);
       const members = membership?.members ?? [];
       const allowed = Boolean(config?.write_enabled && snapshot?.control === 'connected' && membership?.confirmed && !membership.joint);
-      return <Panel className="spaced" key={group.group_id} title={group.group_id} icon={<Server size={18} />}
+      return <Panel className="spaced" key={group.group_id} title={<span className="node-group-title">P{group.partition_id??0} · {group.region}<small>{group.group_id}</small></span>} icon={<Server size={18} />}
         action={<Badge label={membership?.confirmed ? 'Confirmed' : 'Unconfirmed'} />}>
-        <Table heads={[t("Storage Node", "Узел хранения"), t("Peer / Role", "Peer / роль"), t("Heartbeat", "Heartbeat"), t("Commit / Applied", "Коммит / применение"), t("Routing / Scrape", "Маршрут / метрики"), t("Actions", "Действия")]}>
+        <Table heads={[t("Storage Node", "Узел хранения"), t("Peer / Role", "Peer / роль"), t("Heartbeat", "Heartbeat"), t("Commit / Applied", "Коммит / применение"), t("Routing / Scrape", "Маршрут / метрики"), ...(actionsVisible?[t("Actions", "Действия")]:[])]}>
           {members.map(member => {
             const id = member.node_id;
             const node = snapshot?.config?.nodes?.find(item => item.node_id === id && item.region === group.region);
@@ -54,22 +69,23 @@ export function NodesPage({ snapshot, config }: ClusterProps) {
               (syncKnown && Number(applied) < Number(leaderCommit));
             const route = snapshot?.routes?.[group.region]?.read_routes?.[group.partition_id ?? 0];
             const hasLearner = members.some(item => item.learner);
-            return <tr key={member.peer_id}><td><Link to={`/topology?node=${id}`}><strong>{id}</strong></Link><small>{member.address}</small></td>
+            return <tr key={member.peer_id}><td><Link to={`/topology?${new URLSearchParams({node:id,region:group.region})}`}><strong>{id}</strong></Link><small>{member.address}</small></td>
               <td><Badge label={role} /><small>{t("Peer", "Peer")} {member.peer_id}</small></td><td><Badge label={node?.state ?? 'Unobserved'} /></td>
               <td className="mono">{index ?? '—'} / {applied ?? '—'}{member.learner && <small>{joining ? t("Synchronizing", "Синхронизация") :
                 syncKnown ? t("Caught up in latest sample", "Догнал лидера по последнему замеру") : t("Sync sample unavailable", "Нет данных синхронизации")}</small>}</td>
               <td>{route?.NodeID === id ? t("Read leader", "Лидер чтения") : member.learner ? t("Learner · no client route", "Ученик · нет клиентского маршрута") : route ? t("No leader route", "Нет маршрута лидера") : t("Route unavailable", "Маршрут недоступен")}<small>{scraped === '1' ? t("Prometheus scraped", "Метрики Prometheus получены") : scraped === '0' ? t("Scrape failed", "Ошибка сбора метрик") : t("No scrape sample", "Нет метрик")}</small></td>
-              <td><div className="row">
+              {actionsVisible&&<td><div className="row">
                 <GrafanaLink config={config} label={t("Metrics", "Метрики")} region={group.region} node={id} partition={group.partition_id ?? 0} />
                 {member.learner && allowed && <button disabled={joining} onClick={() => setSelection({ action: 'promote', group, member })}><ArrowUp size={14} />{t("Promote", "Повысить")}</button>}
                 {member.voter && role !== 'Leader' && hasLearner && allowed && <button onClick={() => setSelection({ action: 'replace', group, member })}>{t("Replace", "Заменить")}</button>}
                 {role !== 'Leader' && allowed && <button className="danger" onClick={() => setSelection({ action: 'remove', group, member })}><Trash2 size={14} />{t("Remove", "Удалить")}</button>}
-              </div></td></tr>;
+              </div></td>}</tr>;
           })}
-          {members.length === 0 && <tr><td colSpan={6}>{t("Awaiting applied membership. Assigned members:", "Ожидается применение состава. Назначенные участники:")} {group.replica_node_ids?.join(', ') ?? '—'}</td></tr>}
+          {members.length === 0 && <tr><td colSpan={actionsVisible?6:5}>{t("Awaiting applied membership. Assigned members:", "Ожидается применение состава. Назначенные участники:")} {group.replica_node_ids?.join(', ') ?? '—'}</td></tr>}
         </Table>
       </Panel>;
     })}
+    {window.pages>1&&<div className="panel spaced"><PaginationBar total={groupList.length} {...window} size={size} onPage={setPage} onSize={n=>{setSize(n);setPage(1);}} label={t('More storage group pages','Другие страницы групп хранения')}/></div>}
   </>;
 }
 

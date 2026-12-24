@@ -103,3 +103,46 @@ describe('cluster health', () => {
     expect(health({...healthy,control:'unavailable'})).toBe('Stale');
   });
 });
+
+describe('partition and membership navigation',()=>{
+  it('classifies only observed route states, including absent, stale, and remote',async()=>{
+    const {routeState,groupMatches,readGroupQuery,changeGroupQuery}=await import('./cluster-navigation');
+    const group={region:'region-b',partition_id:0,group_id:'region-b/shard-0',leader_node_id:'b-1',readable:true,writable:false,replica_node_ids:['b-1']};
+    const local={NodeID:'b-1',Region:'region-b',Address:'b-1:28091'};
+    const route={revision:1,local_region:'region-b',master_region:'region-a',partition_count:1,read_routes:{0:local},write_routes:{0:master}};
+    const regionSnapshot={...snapshot,config:{...snapshot.config,revision:'1',partitions:[group],memberships:[{region:'region-b',partition_id:0,group_id:group.group_id,confirmed:true,members:[{peer_id:'7',node_id:'b-1',address:'b-1:28091',raft_address:'http://b-1/raft',voter:true}]}]},routes:{'region-b':route}};
+    expect(routeState(regionSnapshot,group)).toBe('local');
+    expect(routeState({...regionSnapshot,routes:{'region-b':{...route,read_routes:{0:master}}}},group)).toBe('forwarded');
+    expect(routeState({...regionSnapshot,routes:{'region-b':{...route,write_routes:{}}}},group)).toBe('read_only');
+    expect(routeState({...regionSnapshot,routes:{'region-b':{...route,read_routes:{}}}},group)).toBe('missing');
+    expect(routeState({...regionSnapshot,routes:null},group)).toBe('unobserved');
+    expect(routeState({...regionSnapshot,control:'unavailable'},group)).toBe('stale');
+    expect(routeState({...regionSnapshot,routes:{'region-b':{...route,revision:0}}},group)).toBe('stale');
+    expect(routeState(regionSnapshot,{...group,readable:false})).toBe('stale');
+    const params=new URLSearchParams('region=region-b&partition=000&q=b-1%3A28091&state=local');
+    const query=readGroupQuery(params,'route');
+    expect(query).toMatchObject({region:'region-b',partition:'0',query:'b-1:28091',state:'local'});
+    expect(groupMatches(regionSnapshot,group,query,'route')).toBe(true);
+    expect(groupMatches(regionSnapshot,group,{...query,state:'forwarded'},'route')).toBe(false);
+    expect(groupMatches(regionSnapshot,group,{...query,state:'confirmed'},'membership')).toBe(true);
+    expect(groupMatches(regionSnapshot,group,{...query,state:'learner'},'membership')).toBe(false);
+    expect(changeGroupQuery(params,{query:'',partition:'1'}).toString()).toBe('region=region-b&partition=1&state=local');
+  });
+  it('bounds tables and node panels for 128 partitions without omitting the route atlas',async()=>{
+    const {pageWindow}=await import('./cluster-navigation');
+    const regions=[{region_id:'a',role:'REGION_ROLE_MASTER'},{region_id:'b',role:'REGION_ROLE_SLAVE'},{region_id:'c',role:'REGION_ROLE_SLAVE'}];
+    const partitions=regions.flatMap(r=>Array.from({length:128},(_,partition_id)=>({region:r.region_id,partition_id,group_id:`${r.region_id}/shard-${partition_id}`,readable:true,writable:r.region_id==='a',leader_node_id:`${r.region_id}-s${partition_id}`})));
+    const big:Snapshot={...snapshot,config:{regions,partitions,partition_count:128,revision:'1'},routes:null};
+    const regionsHTML=renderToStaticMarkup(<MemoryRouter><RegionsPage snapshot={big} config={undefined} shards/></MemoryRouter>);
+    expect((regionsHTML.match(/class="atlas-cell"/g)??[]).length).toBe(384);
+    expect((regionsHTML.match(/\/nodes\?region=/g)??[]).length).toBe(63); // 20 exact assignments per region + regional links
+    expect(regionsHTML).toContain('1–20 / 128');
+    const nodesHTML=renderToStaticMarkup(<MemoryRouter><NodesPage snapshot={big} config={undefined}/></MemoryRouter>);
+    expect((nodesHTML.match(/class="node-group-title"/g)??[]).length).toBe(10);
+    expect(nodesHTML).toContain('1–10 / 384');
+    const selectedHTML=renderToStaticMarkup(<MemoryRouter initialEntries={['/nodes?region=c&partition=127']}><NodesPage snapshot={big} config={undefined}/></MemoryRouter>);
+    expect((selectedHTML.match(/class="node-group-title"/g)??[]).length).toBe(1);
+    expect(selectedHTML).toContain('c/shard-127');
+    expect(pageWindow(partitions,100,20)).toMatchObject({page:20,pages:20,first:381,last:384});
+  });
+});

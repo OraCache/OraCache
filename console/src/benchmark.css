@@ -606,3 +606,5 @@
 .replication-connect-fact strong {font-variant-numeric:tabular-nums;color:var(--text);font-size:17px;}
 .replication-connect-fact small {font-size:10px;}
 @media(prefers-reduced-motion:reduce){.coverage-track>i,.coverage-track>em{transition:none;}}
+.coverage-shard {justify-content:stretch;justify-items:stretch;align-content:start;}
+.trace-node-evidence a {color:var(--accent);text-decoration:underline;text-underline-offset:2px;overflow-wrap:anywhere;}

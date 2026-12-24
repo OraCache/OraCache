@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { Link } from 'react-router';
 import { ArrowRight, Check, Clock3, GitBranch, Layers3, Monitor, RotateCcw, X } from 'lucide-react';
 import type { Run } from './benchmark';
 import type { BenchmarkTopology } from './benchmark-topology';
@@ -126,11 +127,15 @@ export function ReplicationTrace({run}:{run:Run}) {
       let cell=traceCell(write,row.region);
       if(!live&&!observed.has(current))cell={state:'not_attempted'};
       const instance=row.region?delivery?.instance:write?.ack_instance;
+      const instanceRegion=row.region??run.topology?.regions.find(r=>r.role==='master')?.id;
+      const inspect=instance&&instanceRegion?write?.partition_id!==undefined
+        ?'/nodes?'+new URLSearchParams({region:instanceRegion,partition:String(write.partition_id),q:instance})
+        :'/topology?'+new URLSearchParams({region:instanceRegion,node:instance}):undefined;
       const revision=row.region?delivery?.revision:write?.ack_revision;
       const reason=errorReason(row.region?delivery?.reason:write?.ack_error,t);
       return <div key={row.id} data-state={cell.state}><span>{row.label}</span><strong>{reading(cell)}</strong><small>{cell.ms!==undefined&&stateName(cell.state,t)}</small>
         {(instance||revision||delivery?.probe_attempts!==undefined||reason)&&<dl className="trace-node-evidence">
-          {instance&&<><dt>Storage Node</dt><dd><code>{instance}</code></dd></>}
+          {instance&&<><dt>Storage Node</dt><dd>{inspect?<Link to={inspect} aria-label={t('Inspect storage node ','Открыть узел ')+instance}><code>{instance}</code></Link>:<code>{instance}</code>}</dd></>}
           {revision!==undefined&&<><dt>{t('Revision','Версия')}</dt><dd>{revision}</dd></>}
           {delivery?.probe_attempts!==undefined&&<><dt>{t('Local GET probes','Локальных GET')}</dt><dd>{delivery.probe_attempts}</dd></>}
           {reason&&<><dt>{t('Reason','Причина')}</dt><dd>{reason}</dd></>}

@@ -5,16 +5,14 @@ import { ArrowLeftRight, BarChart3, Box, CircleCheck, Gauge, Globe2, Layers3, Ma
 import { useI18n } from './i18n';
 import './cluster-localization.css';
 import { metric } from './api';
-import type { Assignment, Config, Member, Membership, Node, Region, Snapshot } from './api';
+import type { Assignment, Config, Member, Node, Region, Snapshot } from './api';
 import { Activity, Badge, bytes, clock, Details, Empty, GrafanaLink, Heading, health, Panel, Problem, Table } from './ui';
+import { changeGroupQuery, GroupFilters, groupMatches, groupMembers, pageWindow, PaginationBar, readGroupQuery, RouteStateBadge, ShardAtlas } from './cluster-navigation';
+export { groupMembers } from './cluster-navigation';
 
 export interface ClusterProps {
   readonly snapshot: Snapshot | undefined;
   readonly config: Config | undefined;
-}
-export function groupMembers(snapshot: Snapshot | undefined, group: Assignment): Membership | undefined {
-  return snapshot?.config?.memberships?.find(item => item.region === group.region &&
-    (item.partition_id ?? 0) === (group.partition_id ?? 0) && (!group.group_id || item.group_id === group.group_id));
 }
 export function memberRole(member: Member | undefined, assignment: Assignment | undefined, node: string): string {
   if (member?.learner) return 'Learner';
@@ -355,50 +353,67 @@ function Inspector({ snapshot, config, id, close }: ClusterProps & { id: string 
   </Panel>;
 }
 
-export function RegionsPage({ snapshot, config, shards = false }: ClusterProps & { shards?: boolean }) {
-  const { t } = useI18n();
-  const [params, setParams] = useSearchParams();
-  const selected = params.get('region');
-  const allRegions = snapshot?.config?.regions ?? [];
-  const regions = allRegions.filter(region => !selected || selected === region.region_id);
-  return <><Heading title={shards ? t("Raft Groups", "Raft-группы") : t("Regions", "Регионы")} caption={shards ? t("Applied membership and routes per regional partition", "Применённый состав и маршруты региональных партиций") : t("Regional Gateway endpoints and availability", "Адреса и доступность региональных шлюзов")}
-    action={<label><span className="sr-only">{t("Filter by region", "Фильтр по региону")}</span><select value={selected ?? ''} onChange={event => setParams(event.target.value ? {region:event.target.value} : {})}>
-      <option value="">{t("All regions", "Все регионы")}</option>{allRegions.map(region=><option key={region.region_id}>{region.region_id}</option>)}
-    </select></label>}/>
+function RegionalGroupsPanel({snapshot,config,region,groups,shards}:{snapshot?:Snapshot;config?:Config;region:Region;groups:readonly Assignment[];shards:boolean}) {
+  const {t}=useI18n();
+  const [requested,setPage]=useState(1);
+  const [size,setSize]=useState(20);
+  const window=pageWindow(groups,requested,size);
+  const allGroups=groupsFor(snapshot,region.region_id);
+  const route=snapshot?.routes?.[region.region_id];
+  return <Panel className="spaced regional-groups" title={region.region_id} icon={<Globe2 size={17} />}
+    action={<div className="row"><Badge label={regionRole(region)} /><GrafanaLink config={config} region={region.region_id} label={t('Metrics','Метрики')} /></div>}>
+    {!shards&&<div className="panel-body regional-details"><Details rows={[
+      [t('Gateway','Шлюз'),config?.regions.find(item=>item.id===region.region_id)?.gateway??region.gateway_endpoints?.join(', ')],
+      [t('Readable groups','Группы для чтения'),allGroups.filter(group=>group.readable).length],
+      [t('Writable groups','Группы для записи'),allGroups.filter(group=>group.writable).length],
+      [t('Routing revision','Ревизия маршрутизации'),route?.revision],
+      [t('Gateway write target','Регион записи шлюза'),route?.master_region],
+    ]}/></div>}
+    {groups.length===0?<Empty>{allGroups.length?t('No groups match the filters.','Нет групп по заданным фильтрам.'):t('No groups reported by Control Plane.','Control Plane пока не сообщил о группах.')}</Empty>:<>
+      {groups.length>10&&<PaginationBar total={groups.length} {...window} size={size} onPage={setPage} onSize={n=>{setSize(n);setPage(1);}} label={t('Group pages for ','Страницы групп для ')+region.region_id}/>}
+      <Table heads={[t('Partition / Group','Партиция / группа'),t('Raft leader','Лидер Raft'),t('Apply index','Индекс применения'),t('Members','Участники'),t('Routing','Маршрутизация'),t('Source','Источник')]}>
+        {window.items.map(group=>{
+          const membership=groupMembers(snapshot,group);
+          const partition=group.partition_id??0;
+          const nodeParams=(id:string)=>new URLSearchParams({region:region.region_id,node:id}).toString();
+          const groupParams=new URLSearchParams({region:region.region_id,partition:String(partition)}).toString();
+          const read=route?.read_routes?.[partition],write=route?.write_routes?.[partition];
+          return <tr key={group.group_id??partition}>
+            <td><Link to={`/nodes?${groupParams}`}><strong>P{partition}</strong><small>{group.group_id}</small></Link></td>
+            <td>{group.leader_node_id?<Link to={`/topology?${nodeParams(group.leader_node_id)}`}>{group.leader_node_id}</Link>:'—'}</td>
+            <td>{membership?.config_index??'—'}</td>
+            <td>{membership?.members?.map(member=><Link className="inline-node" key={member.peer_id} to={`/topology?${nodeParams(member.node_id)}`}>{member.node_id} · {roleText(memberRole(member,group,member.node_id),t)}</Link>)??'—'}</td>
+            <td><div className="group-route-details"><RouteStateBadge snapshot={snapshot} group={group}/>
+              <span>{t('CP','CP')}: {group.readable?t('Read','Чтение'):t('Unavailable','Недоступно')}{group.writable&&t(' / Write',' / Запись')}</span>
+              <small>{t('Read','Чтение')}: {read?<>{read.NodeID} · {read.Region}<br/>{read.Address}</>:'—'}</small>
+              <small>{t('Write','Запись')}: {write?<>{write.NodeID} · {write.Region}<br/>{write.Address}</>:'—'}</small>
+            </div></td>
+            <td><Badge label={membership?.joint?'Joint':membership?.confirmed?'Confirmed':'Unconfirmed'}/></td>
+          </tr>;
+        })}
+      </Table>
+      {window.pages>1&&<PaginationBar total={groups.length} {...window} size={size} onPage={setPage} onSize={n=>{setSize(n);setPage(1);}} label={t('Next group pages for ','Следующие страницы групп для ')+region.region_id}/>}
+    </>}
+    <div className="group-panel-footer"><Link to={`/nodes?region=${encodeURIComponent(region.region_id)}`} className="button">{t('Storage nodes','Узлы хранения')}</Link>{!shards&&<Link to={`/shards?region=${encodeURIComponent(region.region_id)}`} className="button">{t('Raft groups','Raft-группы')}</Link>}</div>
+  </Panel>;
+}
+
+export function RegionsPage({snapshot,config,shards=false}:ClusterProps & {shards?:boolean}) {
+  const {t}=useI18n();
+  const [params,setParams]=useSearchParams();
+  const query=readGroupQuery(params,'route');
+  const allRegions=snapshot?.config?.regions??[];
+  const allGroups=snapshot?.config?.partitions??[];
+  const regions=allRegions.filter(region=>!query.region||query.region===region.region_id);
+  const matched=allGroups.filter(group=>groupMatches(snapshot,group,query,'route'));
+  const change=(next:Partial<typeof query>,replace=false)=>setParams(previous=>changeGroupQuery(previous,next),{replace});
+  const filterKey=JSON.stringify(query);
+  return <>
+    <Heading title={shards?t('Raft Groups','Raft-группы'):t('Regions','Регионы')} caption={shards?t('Applied membership and routes per regional partition','Применённый состав и маршруты региональных партиций'):t('Regional Gateway endpoints and availability','Адреса и доступность региональных шлюзов')}/>
     <ClusterObservation snapshot={snapshot}/>
-    {allRegions.length > 0 && <div className="region-switcher" aria-label={t("Regional readiness", "Готовность регионов")}>{allRegions.map(region => {
-      const groups = groupsFor(snapshot,region.region_id);
-      const ready = groups.filter(group=>group.readable).length;
-      return <Link key={region.region_id} to={`?region=${encodeURIComponent(region.region_id)}`} aria-current={selected===region.region_id?"true":undefined}>
-        <strong>{region.region_id}</strong><Badge label={regionRole(region)}/><span className="region-switcher-count">{ready}/{groups.length} {t("readable groups","групп для чтения")}</span>
-      </Link>;
-    })}</div>}
-    {regions.length === 0 && <Empty>{t("No observed regions.", "Нет данных о регионах.")}</Empty>}
-    {regions.map(region => {
-      const groups = groupsFor(snapshot, region.region_id);
-      const route = snapshot?.routes?.[region.region_id];
-      return <Panel className="spaced" key={region.region_id} title={region.region_id} icon={<Globe2 size={17} />}
-        action={<div className="row"><Badge label={regionRole(region)} /><GrafanaLink config={config} region={region.region_id} label={t("Metrics", "Метрики")} /></div>}>
-        {!shards && <div className="panel-body regional-details"><Details rows={[
-          [t("Gateway", "Шлюз"), config?.regions.find(item => item.id === region.region_id)?.gateway ?? region.gateway_endpoints?.join(', ')],
-          [t("Readable groups", "Группы для чтения"), groups.filter(group => group.readable).length],
-          [t("Writable groups", "Группы для записи"), groups.filter(group => group.writable).length],
-          [t("Routing revision", "Ревизия маршрутизации"), route?.revision],
-          [t("Gateway write target", "Регион записи шлюза"), route?.master_region],
-        ]} /></div>}
-        <Table heads={[t("Partition / Group", "Партиция / группа"), t("Raft leader", "Лидер Raft"), t("Apply index", "Индекс применения"), t("Members", "Участники"), t("Routing", "Маршрутизация"), t("Source", "Источник")]}>
-          {groups.map(group => {
-            const membership = groupMembers(snapshot, group);
-            return <tr key={group.group_id ?? group.partition_id ?? 0}><td><strong>P{group.partition_id ?? 0}</strong><small>{group.group_id}</small></td>
-              <td>{group.leader_node_id ?? '—'}</td><td>{membership?.config_index ?? '—'}</td><td>
-                {membership?.members?.map(member => <Link className="inline-node" key={member.peer_id} to={`/topology?node=${encodeURIComponent(member.node_id)}`}>
-                  {member.node_id} · {roleText(memberRole(member, group, member.node_id), t)}
-                </Link>) ?? '—'}</td>
-              <td>{group.readable ? t("Read", "Чтение") : t("Unavailable", "Недоступно")}{group.writable && t(" / Write", " / Запись")}<small>{route?.read_routes?.[group.partition_id ?? 0]?.Address}</small></td>
-              <td><Badge label={membership?.joint ? 'Joint' : membership?.confirmed ? 'Confirmed' : 'Unconfirmed'} /></td></tr>;
-          })}
-        </Table>
-      </Panel>;
-    })}
+    <GroupFilters snapshot={snapshot} query={query} mode="route" count={matched.length} total={allGroups.length} change={change}/>
+    <ShardAtlas snapshot={snapshot} query={query} pick={(region,partition)=>change({region,partition:String(partition),state:'',query:''})} selectRegion={region=>change({region:query.region===region?'':region,partition:''})} selectState={state=>change({state:query.state===state?'':state})}/>
+    {regions.length===0&&<Empty>{allRegions.length?t('No region matches the filter.','Нет региона по заданному фильтру.'):t('No observed regions.','Нет данных о регионах.')}</Empty>}
+    {regions.map(region=><RegionalGroupsPanel key={region.region_id+filterKey} region={region} groups={matched.filter(group=>group.region===region.region_id)} snapshot={snapshot} config={config} shards={shards}/>)}
   </>;
 }
