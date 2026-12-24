@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { CalendarClock, History, Layers3, X } from 'lucide-react';
+import { useSearchParams } from 'react-router';
 import { useQuery } from './api';
 import type { Result, Run } from './benchmark';
 import type { Metric } from './benchmark-plot';
@@ -137,6 +138,10 @@ export function RunJournal({current}:{current?:Run}) {
   const dialog=useRef<HTMLDialogElement>(null);
   const titleID=useId();
   const [open,setOpen]=useState(false);
+  const [params,setParams]=useSearchParams();
+  const archiveRequested=params.get('archive');
+  const clearArchive=()=>{if(archiveRequested)setParams(previous=>{const next=new URLSearchParams(previous);next.delete('archive');return next;},{replace:true});};
+  useEffect(()=>{if(archiveRequested&&!dialog.current?.open)dialog.current?.showModal();},[archiveRequested]);
   const [picked,setPicked]=useState<string>();
   const [compareID,setCompareID]=useState('');
   const history=useQuery<readonly Run[]>('/benchmark/runs/history');
@@ -145,25 +150,25 @@ export function RunJournal({current}:{current?:Run}) {
     if(current?.id&&current.state!=='idle'&&current.state!=='running')historyRefresh();
   },[current?.id,current?.state,historyRefresh]);
   const entries=history.data??[];
-  const selected=entries.find(r=>r.id===picked)??entries[0];
+  const selected=entries.find(r=>r.id===(archiveRequested??picked))??(archiveRequested?undefined:entries[0]);
   const selectedID=selected?.id;
   const compared=entries.find(r=>r.id===compareID&&r.id!==selectedID&&selected&&scenario(r)===scenario(selected));
-  const detail=useQuery<Run>(open&&selectedID?`/benchmark/runs/${encodeURIComponent(selectedID)}`:undefined);
+  const detail=useQuery<Run>((open||!!archiveRequested)&&selectedID?`/benchmark/runs/${encodeURIComponent(selectedID)}`:undefined);
   const selection=detail.data??selected;
   return <>
     <button className="button history-trigger" type="button" onClick={()=>{dialog.current?.showModal();setOpen(true);historyRefresh();}}><History size={17} aria-hidden="true"/>{t('Run journal','Журнал прогонов')}{entries.length>0&&<span>{entries.length}</span>}</button>
-    <dialog ref={dialog} className="run-history-dialog" aria-labelledby={titleID} onClose={()=>setOpen(false)} onClick={event=>{if(event.target===event.currentTarget)dialog.current?.close();}}>
+    <dialog ref={dialog} className="run-history-dialog" aria-labelledby={titleID} onClose={()=>{setOpen(false);setPicked(undefined);setCompareID('');clearArchive();}} onClick={event=>{if(event.target===event.currentTarget)dialog.current?.close();}}>
       <div className="run-history-inner">
         <header className="history-header"><div><History size={22} aria-hidden="true"/><div><h2 id={titleID}>{t('Run journal','Журнал прогонов')}</h2><p>{t('Last 8 terminal runs in this generator session. Export JSON to retain data after restart.','Последние 8 завершённых прогонов этого нагрузчика. Для сохранения после перезапуска скачайте JSON.')}</p></div></div><button type="button" className="icon-button" aria-label={t('Close journal','Закрыть журнал')} onClick={()=>dialog.current?.close()}><X size={20} aria-hidden="true"/></button></header>
-        {history.error?<div className="panel-body"><Problem>{history.error}</Problem><button type="button" onClick={historyRefresh}>{t('Retry','Повторить')}</button></div>:!history.data?<Empty>{t('Loading journal…','Загрузка журнала…')}</Empty>:entries.length===0?<Empty>{t('No completed experiments yet. Close the journal and run a test to record the first result.','Пока нет прогонов. Закройте журнал и выполните тест, чтобы получить первую запись.')}</Empty>:
+        {history.error?<div className="panel-body"><Problem>{history.error}</Problem><button type="button" onClick={historyRefresh}>{t('Retry','Повторить')}</button></div>:!history.data?<Empty>{t('Loading journal…','Загрузка журнала…')}</Empty>:entries.length===0?<Empty>{archiveRequested?t('This recorded run is no longer available in the generator session.','Этот сохранённый прогон больше недоступен в текущем сеансе нагрузчика.'):t('No completed experiments yet. Close the journal and run a test to record the first result.','Пока нет прогонов. Закройте журнал и выполните тест, чтобы получить первую запись.')}</Empty>:
           <div className="history-layout">
-            <aside className="history-list" aria-label={t('Recorded runs','Список прогонов')}>{entries.map(run=><button type="button" key={run.id} className="history-item" aria-pressed={run.id===selectedID} onClick={()=>{setPicked(run.id);setCompareID('');}}>
+            <aside className="history-list" aria-label={t('Recorded runs','Список прогонов')}>{entries.map(run=><button type="button" key={run.id} className="history-item" aria-pressed={run.id===selectedID} onClick={()=>{setOpen(true);setPicked(run.id);setCompareID('');clearArchive();}}>
               <span><strong>{experimentName(run,t)}</strong><Badge label={run.state} tone={statusTone(run)}/></span><small>{dateLabel(run,locale)} · #{shortID(run)}</small>
               <span className="history-item-result">{scenario(run)==='read'?<>
                 {t('Warm p95','Прогретый p95')} <b>{latency(run,'warm')===undefined?'—':num(locale,latency(run,'warm')??0)+` ${t('ms','мс')}`}</b>
               </>:<>{t('Confirmed','Подтверждено')} <b>{run.write_ack?`${run.write_ack.success}/${run.write_ack.attempted}`:'—'}</b></>}{run.topology&&<small>{run.topology.regions.length} × {run.topology.partition_count}</small>}</span>
             </button>)}</aside>
-            <div className="history-detail">{selection&&<><RunFacts run={selection}/>
+            <div className="history-detail">{archiveRequested&&!selection&&<Empty>{t('This recorded run is no longer available in the generator session. Select another archived run.','Этот сохранённый прогон больше недоступен в текущем сеансе нагрузчика. Выберите другой прогон.')}</Empty>}{selection&&<><RunFacts run={selection}/>
               <label className="history-compare-select">{t('Compare A with another recorded run (B)','Сравнить A с другим прогоном (B)')}<select value={compared?.id??''} onChange={event=>setCompareID(event.target.value)}>
                 <option value="">{t('Select a run…','Выберите прогон…')}</option>{entries.filter(r=>r.id!==selectedID&&scenario(r)===scenario(selection)).map(r=><option key={r.id} value={r.id}>{dateLabel(r,locale)} · #{shortID(r)} · {experimentName(r,t)}</option>)}
               </select></label>

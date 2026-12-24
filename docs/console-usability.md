@@ -85,3 +85,22 @@ observed services visible, without requiring Docker access. This follows the
 [C4 diagram notation guidance](https://c4model.com/diagrams/notation) on explicit
 relationship meaning, direction and legend, and Grafana's overview-to-drilldown
 approach above. No topology or data-plane contract changed.
+
+## Replication monitoring and recorded probes
+The Replication page separates instantaneous Prometheus outbox gauges from the
+last terminal load-generator replication experiment. The latter shows actual
+ACK successes and post-ACK local slave verification percentiles, explicitly
+labels the configured WAN RTT separately, and deep-links to the exact archived
+write trace. This is recorded evidence, not ongoing monitoring; the journal keeps
+only the current generator session's last eight terminal runs. A missing archived
+run is not silently replaced by a different result.
+
+For continuous monitoring, outbox observations are keyed by source region,
+destination, shard and confirmed source leader. A duplicate conflicting sample,
+missing leader or missing counter is not treated as zero. Occupancy uses only
+complete same-evaluation-time gauges with a positive limit; raw queue/limit
+values and their query timestamps remain visible for partial observations. The
+structured table provides sorting, filtering, scoped links and pagination while
+retaining every discovered direction. The display is supported by [Prometheus
+instant-query semantics](https://prometheus.io/docs/prometheus/latest/querying/api/#instant-queries),
+not a claim that query time equals the original scrape time.

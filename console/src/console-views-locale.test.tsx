@@ -86,3 +86,25 @@ it('separates observed regional facts from architecture and recognizes real demo
   expect(category(container('oracache-load'))).toBe('Load Generator');
   expect(category(container('custom-service'))).toBe('custom-service');
 });
+
+it('keeps queue values and missing/ambiguous observations distinct and tied to the exact source leader', async()=>{
+  const { queueObservations,latestReplicationRun }=await import('./replication-overview');
+  const { OutboxOverview,ReplicationProbeOverview }=await import('./replication-overview');
+  const sample=(kind:string,target:string,partition:string,node:string,value:string,at=10)=>({metric:{console_metric:`oracache_replication_outbox_${kind}`,region:'a',target_region:target,partition,node_id:node},value:[at,value] as const});
+  const snapshot={at:'2026-12-24T00:00:00Z',topology_at:'2026-12-24T00:00:00Z',control:'connected',docker:'disabled',monitoring:'connected',grafana:'disabled',routes:null,containers:null,events:[],
+    config:{partitions:[{region:'a',partition_id:0,leader_node_id:'a-1',readable:true},{region:'b',partition_id:0,leader_node_id:'b-1',readable:true},{region:'c',partition_id:0,leader_node_id:'c-1',readable:false}]},
+    metrics:[sample('pending','b','0','a-2','99'),sample('pending','b','0','a-1','0'),sample('limit','b','0','a-1','10'),sample('pending','c','0','a-1','11'),sample('limit','c','0','a-1','10'),sample('limit','d','0','a-1','10'),sample('pending','e','0','a-1','7'),sample('pending','e','0','a-1','8'),sample('limit','e','0','a-1','10'),sample('pending','f','0','a-2','2'),sample('limit','f','0','a-2','10'),sample('pending','g','0','a-1','4',11),sample('limit','g','0','a-1','10',12)]};
+  const rows=queueObservations(snapshot);
+  expect(rows).toMatchObject([{target:'b',pending:0,limit:10,state:'measured',targetReadable:true},{target:'c',pending:11,limit:10,state:'measured',targetReadable:false,reportedTargetLeader:'c-1'},{target:'d',limit:10,state:'partial'},{target:'e',limit:10,state:'partial'},{target:'f',state:'unobserved'},{target:'g',pending:4,limit:10,state:'partial'}]);
+  expect(rows[3]?.pending).toBeUndefined();
+  expect(rows[4]?.pending).toBeUndefined();
+  expect(queueObservations({...snapshot,control:'unavailable'}).every(r=>r.pending===undefined&&r.state==='unobserved')).toBe(true);
+  expect(queueObservations({...snapshot,monitoring:'disabled'})).toEqual([]);
+  const html=view(<OutboxOverview snapshot={snapshot}/>);
+  expect(html).toContain('110%');expect(html).toContain('0 / 10');expect(html).toContain('Заполнение неизвестно');expect(html).toContain('Последний известный');
+  const base={state:'done',phase:'done',completed:4,total:4,settings:{scenario:'replication',requests:4,concurrency:1,rps:0,seed:1,view:'basic'},results:null,id:'1'.repeat(32)} as const;
+  const history=[{...base,state:'running' as const},{...base,settings:{...base.settings,scenario:'read' as const}},{...base,state:'cancelled' as const},base];
+  expect(latestReplicationRun(history)?.state).toBe('cancelled');
+  expect(view(<ReplicationProbeOverview loading={false} regionCount={1}/>)).toContain('минимум с двумя регионами');
+  expect(view(<ReplicationProbeOverview loading={false} run={base}/>)).toContain(`archive=${base.id}`);
+});

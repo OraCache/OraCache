@@ -2,38 +2,19 @@ import { profileNameText, useI18n } from './i18n';
 import { Link } from 'react-router';
 import { ArrowRight, ChartNoAxesCombined, CodeXml, Database, ExternalLink, Settings } from 'lucide-react';
 import type { ClusterProps } from './cluster';
-import { metric } from './api';
-import { Badge, clock, Details, Empty, GrafanaLink, Heading, Panel, SourceNotice, Table } from './ui';
+import { useQuery } from './api';
+import type { Run } from './benchmark';
+import { OutboxOverview, ReplicationProbeOverview, latestReplicationRun } from './replication-overview';
+import { Badge, Details, GrafanaLink, Heading, Panel, SourceNotice, Table } from './ui';
 
 export function ReplicationPage({ snapshot, config }: ClusterProps) {
-  const { t, locale } = useI18n();
-  const discovered = snapshot?.metrics?.filter(item => item.metric.console_metric === 'oracache_replication_outbox_limit') ?? [];
-  const links = Array.from(new Map(discovered.map(item => [`${item.metric.region}:${item.metric.target_region}:${item.metric.partition}`, item])).values());
+  const { t } = useI18n();
+  const history=useQuery<readonly Run[]>(config?.benchmark_enabled?'/benchmark/runs/history':undefined,8000);
   return <>
-    <Heading title={t("Cross-region Replication", "Межрегиональная репликация")} caption={t("Asynchronous delivery and confirmed outbox samples", "Асинхронная доставка и измерения очереди отправки")} action={<Link className="button subtle" to="/data">{t("Compare a key", "Сравнить ключ")}<ArrowRight size={15} /></Link>} />
+    <Heading title={t("Cross-region Replication", "Межрегиональная репликация")} caption={t("Observed delivery and source-leader outbox samples", "Наблюдаемая доставка и очередь отправки лидеров")} action={<Link className="button subtle" to="/data">{t("Compare a key", "Сравнить ключ")}<ArrowRight size={15} /></Link>} />
+    {config?.benchmark_enabled&&<ReplicationProbeOverview run={latestReplicationRun(history.data)} loading={!history.data&&!history.error} error={history.error} regionCount={snapshot?.config?.regions?.length}/>}
     <SourceNotice source="Prometheus" state={snapshot?.monitoring}>{t("This profile does not collect continuous outbox metrics. Benchmark replication can still measure real regional delivery.", "Этот профиль не собирает постоянные метрики outbox. В тесте репликации можно измерить реальную межрегиональную доставку.")}</SourceNotice>
-    {config?.benchmark_enabled && <div className="quiet-banner"><Link to="/benchmark?scenario=replication">{t("Open the regional delivery benchmark", "Открыть тест межрегиональной доставки")} <ArrowRight size={14} aria-hidden="true"/></Link></div>}
-    {!links.length && <Empty>{t("No replication series available.", "Пока нет метрик репликации.")}</Empty>}
-    {links.map(item => {
-      const { region, target_region: target, partition } = item.metric;
-      if (!region || !target || partition === undefined) return null;
-      const group = snapshot?.config?.partitions?.find(entry => entry.region === region && (entry.partition_id ?? 0) === Number(partition));
-      const destination = snapshot?.config?.partitions?.find(entry => entry.region === target && (entry.partition_id ?? 0) === Number(partition));
-      const leader = snapshot?.control === 'connected' && group?.readable ? group.leader_node_id : undefined;
-      const labels = { target_region: target, partition };
-      const pending = leader ? metric(snapshot, 'oracache_replication_outbox_pending', leader, region, labels)?.value[1] : undefined;
-      const limit = leader ? metric(snapshot, 'oracache_replication_outbox_limit', leader, region, labels)?.value[1] : undefined;
-      return <Panel className="spaced" key={`${region}:${target}:${partition}`} title={`${region} → ${target} · P${partition}`} icon={<ArrowRight size={17} />}
-        action={<GrafanaLink config={config} region={region} partition={Number(partition)} label={t("Open metrics", "Открыть метрики")} />}>
-        <div className="panel-body"><Details rows={[
-          [t("Source leader", "Лидер исходного региона"), leader], [t("Destination leader", "Лидер целевого региона"), destination?.leader_node_id],
-          [t("Destination route", "Маршрут назначения"), destination?.readable ? t("Readable", "Доступен для чтения") : t("Unavailable", "Недоступен")],
-          [t("Pending changes", "В очереди на отправку"), pending], [t("Outbox limit", "Лимит очереди"), limit], [t("Observed sample", "Время замера"), clock(snapshot?.at, locale)],
-        ]} />
-        {limit && pending && <progress value={Number(pending)} max={Number(limit)} aria-label={t("Replication outbox occupancy", "Заполнение очереди репликации")} />}
-        <div className="panel-note">{t("Pending changes are measured on the source leader. Compare a specific key to verify its regional delivery.", "Длину очереди измеряет лидер исходного региона. Сравните ключ в разных регионах, чтобы проверить доставку.")}</div></div>
-      </Panel>;
-    })}
+    <OutboxOverview snapshot={snapshot} config={config}/>
   </>;
 }
 

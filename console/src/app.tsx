@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { Link, Navigate, NavLink, Route, Routes, useLocation } from 'react-router';
 import {
   ArrowLeftRight, Box, ChartNoAxesCombined, ChevronRight, CircleHelp, CodeXml, Database, Globe2,
@@ -8,13 +8,16 @@ import { useQuery } from './api';
 import type { Config, Snapshot } from './api';
 import { OverviewPage, RegionsPage, TopologyPage } from './cluster';
 import { DataPage } from './data';
-import { BenchmarkPage } from './benchmark';
 import { InfrastructurePage, LogsPage, ServicesPage } from './infrastructure';
 import { NodesPage, OperationsPage } from './nodes';
 import { GrafanaPage, GRPCPage, ReplicationPage, SettingsPage } from './system';
 import type { Theme } from './system';
 import { Badge, clock, GrafanaLink, health, Problem } from './ui';
 import { profileNameText, statusText, useI18n } from './i18n';
+
+// The measurement workbench has its own charts, forms and stylesheet.
+// Load it only upon entering the route; normal cluster inspection stays small.
+const BenchmarkPage = lazy(() => import('./benchmark').then(module => ({ default: module.BenchmarkPage })));
 
 const sections = [
   { title: 'Cluster', ru: 'Кластер', items: [
@@ -138,7 +141,7 @@ export function App() {
           <Route path="/services" element={<ServicesPage {...props} />} />
           <Route path="/operations" element={<OperationsPage {...props} />} />
           <Route path="/data" element={<DataPage {...props} />} />
-          <Route path="/benchmark" element={<BenchmarkPage config={connection.data} />} />
+          <Route path="/benchmark" element={<Suspense fallback={<div className="quiet-banner" role="status">{t('Loading benchmark…','Загрузка теста кэша…')}</div>}><BenchmarkPage config={connection.data} /></Suspense>} />
           <Route path="/grpc" element={<GRPCPage {...props} />} />
           <Route path="/api-docs" element={<GRPCPage {...props} documentation />} />
           <Route path="/grafana" element={<GrafanaPage {...props} />} />
