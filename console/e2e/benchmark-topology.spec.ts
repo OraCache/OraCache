@@ -1,3 +1,4 @@
+import {networkEvidence} from '../src/benchmark-network-evidence';
 import {downloadRawRecord} from './download-record';
 import { expect,test } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
@@ -77,6 +78,8 @@ test('renders actual topology and measures real replication with independent RTT
   await expect(page.locator('.rps-gauge-phases li[data-state="measured"]')).toHaveCount(3);
   const read=await fetchRun();
   expect(read.topology?.regions.length).toBe(3);
+  expect(read.topology_status).toBe('matched');
+  expect(networkEvidence(read)).toBe('verified');
   expect(read.results?.length).toBe(3);
   expect(read.results?.every(r=>r.success===120&&r.errors===0)).toBe(true);
   expect(read.id).toBeTruthy();
@@ -122,6 +125,8 @@ test('renders actual topology and measures real replication with independent RTT
     await expect.poll(async()=>{const r=await fetchRun();return r.settings.scenario==='replication'&&(r.settings.network?.replication_rtt_ms?.['region-c']??0)===profile.c&&r.state!=='running';},{timeout:45000}).toBe(true);
     const run=await fetchRun();
     expect(run.state,run.error).toBe('done');
+    expect(run.topology_status).toBe('matched');
+    expect(networkEvidence(run)).toBe('verified');
     expect(run.topology?.regions.length).toBe(3);
     expect(run.settings.network?.replication_rtt_ms).toEqual({'region-b':profile.b,'region-c':profile.c});
     expect(run.write_ack).toMatchObject({attempted:8,success:8,errors:0});

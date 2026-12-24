@@ -45,15 +45,22 @@ test('all real console routes render in both languages and mobile reflow without
       expect(snapshot.control,path).toBe('connected');
       expect(snapshot.config?.regions?.length,path).toBe(regional?3:1);
       expect(snapshot.config?.partition_count,path).toBe(regional?2:1);
-      if(benchmarkPending)await benchmarkPending;
+      const benchmarkRun=benchmarkPending?await(await benchmarkPending).json():undefined;
       const heading=variant.lang==='ru'?ru:en;
       await expect(page.getByRole('heading',{name:heading,level:1,exact:true})).toBeVisible();
       await expect(page.locator('html')).toHaveAttribute('lang',variant.lang);
       await expect(page.locator('html')).toHaveAttribute('data-theme',variant.theme);
       if(path.startsWith('/benchmark')){
         await expect(page.locator('.cache-node-button')).toBeVisible();
+        await expect(page.locator('.cache-node-region')).toHaveCount(regional?3:1);
         await expect(page.locator('.bench-instrument')).toBeVisible();
+        if(benchmarkRun?.state==='idle')await expect(page.locator('.benchmark-retained')).toBeVisible();
       }
+      if(path==='/overview'){
+        await expect(page.locator('.overview-evidence-card[data-scenario="read"]')).toBeVisible();
+        if(regional)await expect(page.locator('.overview-evidence-card[data-scenario="replication"]')).toBeVisible();
+      }
+      if(path==='/replication'&&regional)await expect(page.locator('.probe-actions a[href*="archive="]')).toBeVisible();
       // Use Chromium's accessible role/name computation rather than DOM
       // rectangles (closed <details> can retain layout boxes).
       const roles=['button','link','textbox','combobox','spinbutton','slider','checkbox','radio','switch'] as const;
