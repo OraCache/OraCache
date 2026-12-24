@@ -1,3 +1,4 @@
+import { freshControl } from './api';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ArrowRight, CircleAlert, CircleCheck, CircleDot, Clock3, ExternalLink, Info, MinusCircle } from 'lucide-react';
 import type { Config, ObservedEvent, Snapshot } from './api';
@@ -105,7 +106,7 @@ export function bytes(size: number | string | null | undefined, locale?: string)
 }
 export function health(snapshot: Snapshot | undefined): string {
   if (snapshot === undefined || snapshot.control === 'connecting') return 'Connecting';
-  if (snapshot.control !== 'connected') return snapshot.config === null ? 'Unavailable' : 'Stale';
+  if (!freshControl(snapshot)) return snapshot.config === null ? 'Unavailable' : 'Stale';
   const groups = snapshot.config?.partitions ?? [];
   const regions = snapshot.config?.regions ?? [];
   const masters = regions.filter(region => region.role === 'REGION_ROLE_MASTER');

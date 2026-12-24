@@ -17,7 +17,7 @@ test('shows the live overview, topology, infrastructure, monitoring, and regiona
   await page.goto('/overview');
   await expect(page.getByRole('heading', { name: 'Cluster Overview' })).toBeVisible();
   await expect(page.locator('.summary').getByText('Healthy')).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Regional availability' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Regional route maps' })).toBeVisible();
   await expect(page.getByText('Write to region-a')).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Recent Events' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Geographic Map' })).toHaveCount(0);

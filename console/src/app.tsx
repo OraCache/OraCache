@@ -4,7 +4,7 @@ import {
   ArrowLeftRight, Box, ChartNoAxesCombined, ChevronRight, CircleHelp, CodeXml, Database, Globe2,
   House, Languages, Layers3, ListChecks, Menu, Monitor, Moon, Network, PanelLeftClose, PanelLeftOpen, Server, Settings, Sun, Terminal, X,
 } from 'lucide-react';
-import { useQuery } from './api';
+import { displayedControl, useQuery } from './api';
 import type { Config, Snapshot } from './api';
 import { OverviewPage, RegionsPage, TopologyPage } from './cluster';
 import { DataPage } from './data';
@@ -69,7 +69,8 @@ export function App() {
   const navTitle = nav ? t(nav.title, nav.ru) : t("Console", "Консоль");
   const profileName = connection.data?.profile ?? "Local Docker";
   const shownProfile = profileNameText(profileName, t);
-  const props = { config: connection.data, snapshot: observed.data };
+  const snapshot=observed.error&&observed.data?{...observed.data,observation_stale:true}:observed.data;
+  const props = { config: connection.data, snapshot };
   const status = observed.error ? observed.data ? "Stale" : "Unavailable" : health(observed.data);
   const ThemeIcon = theme === 'dark' ? Moon : theme === 'light' ? Sun : Monitor;
   useEffect(() => {
@@ -96,7 +97,7 @@ export function App() {
         <img src="/logo.svg" alt="" width="34" height="34" /><span><strong>Ora<span>Cache</span></strong><small>{t("Management Console", "Панель управления")}</small></span>
       </Link>
       <Navigation />
-      <div className="sidebar-foot"><span>{t("Console", "Консоль")} {connection.data?.version ?? '—'}</span><Badge label={status} /></div>
+      <div className="sidebar-foot"><span>{t("Console", "Консоль")} {connection.data?.version ?? '—'}</span><span title={t('Control Plane topology readiness','Готовность топологии CP')}><span className="status-source">CP</span><Badge label={status}/></span></div>
     </aside>
     <dialog className="mobile-nav-dialog" id="mobile-navigation" ref={mobileDialog} aria-labelledby="mobile-navigation-title" onClose={() => setMobileOpen(false)}
       onClick={event => { if (event.target === event.currentTarget) mobileDialog.current?.close(); }}>
@@ -104,7 +105,7 @@ export function App() {
         <header><img src="/logo.svg" alt="" width="34" height="34"/><div><h2 id="mobile-navigation-title">OraCache</h2><small>{t("Management Console", "Панель управления")}</small></div>
           <button type="button" className="icon-button bare" aria-label={t("Close navigation", "Закрыть меню")} onClick={() => mobileDialog.current?.close()}><X size={21}/></button>
         </header>
-        <Link to="/profiles" className="mobile-profile" onClick={() => mobileDialog.current?.close()}><span className="dot orange"/>{shownProfile}<Badge label={status}/></Link>
+        <Link to="/profiles" className="mobile-profile" onClick={() => mobileDialog.current?.close()}><span className="dot orange"/>{shownProfile}<span title={t('Control Plane topology readiness','Готовность топологии CP')}><span className="status-source">CP</span><Badge label={status}/></span></Link>
         <Navigation onSelect={() => mobileDialog.current?.close()}/>
       </div>
     </dialog>
@@ -119,7 +120,7 @@ export function App() {
         <div className="crumb"><House size={15} /><ChevronRight size={13} /><span>{nav ? navTitle : location.pathname === '/profiles' ? t('Connection Profiles','Профили подключения') : t('Overview','Обзор')}</span></div>
         <div className="top-actions">
           <Link to="/profiles" className="profile-button"><span className="dot orange" />{shownProfile}</Link>
-          <span className="top-status"><Badge label={status} /></span>
+          <span className="top-status"><span className="status-source" title={t('Control Plane topology readiness','Готовность топологии по данным Control Plane')}>CP</span><Badge label={status} /></span>
           <GrafanaLink config={connection.data} />
           <Link to="/grpc" className="button" aria-label="gRPC UI"><CodeXml size={16} aria-hidden="true" /><span>gRPC UI</span></Link>
           <button className="language-switch" title={t("Switch to Russian", "Переключить на английский")} aria-label={t("Switch to Russian", "Переключить на английский")} onClick={() => setLang(lang === "en" ? "ru" : "en")}><Languages size={16}/><span>{lang.toUpperCase()}</span></button>
@@ -129,6 +130,7 @@ export function App() {
       </header>
       <main id="main" className="main" tabIndex={-1}>
         {(connection.error || observed.error) && <Problem>{t("Console connection failed.", "Ошибка подключения консоли.")} {connection.error || observed.error}</Problem>}
+        {snapshot?.observation_stale&&<div className="quiet-banner" role="status">{t('Showing the last received snapshot (not live)','Показан последний полученный снимок (не текущие данные)')}: {clock(snapshot.at,locale)}. {t('Membership and routes are not confirmed current.','Актуальность состава и маршрутов не подтверждена.')}</div>}
         <Routes>
           <Route path="/" element={<Navigate to="/overview" replace />} />
           <Route path="/overview" element={<OverviewPage {...props} />} />
@@ -151,7 +153,7 @@ export function App() {
           <Route path="*" element={<Navigate to="/overview" replace />} />
         </Routes>
         <footer className="statusbar">
-          <span><Server size={14} />Control Plane <strong>{statusText(observed.data?.control ?? 'connecting',lang)}</strong></span>
+          <span><Server size={14} />Control Plane <strong>{statusText(displayedControl(snapshot),lang)}</strong></span>
           <span><Box size={14} />Docker <strong>{statusText(observed.data?.docker ?? 'connecting',lang)}</strong></span>
           <span className="status-time">{t("Last refresh", "Обновлено")} <strong>{clock(observed.data?.at, locale)}</strong></span>
         </footer>

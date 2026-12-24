@@ -2,7 +2,7 @@ import { useState } from 'react';
 import type { ComponentType, ReactNode } from 'react';
 import { ArrowDown, ArrowRight, ArrowUpRight, Boxes, CircleCheck, Cable, Database, Globe2, Layers3, Network, Server, ShieldCheck, Workflow } from 'lucide-react';
 import { Link } from 'react-router';
-import type { Snapshot } from './api';
+import { displayedControl, freshControl, type Snapshot } from './api';
 import { useI18n, type Translate } from './i18n';
 import { Badge, clock, Panel } from './ui';
 import { routeState } from './cluster-navigation';
@@ -58,11 +58,11 @@ export function ServiceArchitecture({snapshot, benchmarkAvailable}: {snapshot?:S
   const flow = flowFor(path,t);
   const regions = observedRegions(snapshot);
   const hasTopology=!!snapshot?.config;
-  const actual = hasTopology && snapshot?.control === 'connected';
+  const actual = hasTopology&&freshControl(snapshot);
   const paths: readonly [Path,string][] = [['read','GET'],['write','PUT / DELETE'],['replicate',t('Replication','Репликация')],['control','Control Plane']];
   return <Panel className="service-architecture spaced" title={t('Architecture explorer','Архитектурная схема')} icon={<Network size={18}/>} action={<Badge label={t('Conceptual paths','Логические пути')} tone="neutral"/>}>
     <div className="architecture-summary">
-      <Link to="/topology" className="architecture-control-card"><ShieldCheck size={26} aria-hidden="true"/><div><small>{t('Control plane','Плоскость управления')}</small><strong>Control Plane</strong><span>GetConfig · ReportHeartbeat · StateStore</span></div><Badge label={snapshot?.control??'Connecting'}/><ArrowUpRight size={16} aria-hidden="true"/></Link>
+      <Link to="/topology" className="architecture-control-card"><ShieldCheck size={26} aria-hidden="true"/><div><small>{t('Control plane','Плоскость управления')}</small><strong>Control Plane</strong><span>GetConfig · ReportHeartbeat · StateStore</span></div><Badge label={displayedControl(snapshot)}/><ArrowUpRight size={16} aria-hidden="true"/></Link>
       <div className="architecture-stats" aria-label={t('Observed cluster facts','Наблюдаемое состояние кластера')}>
         <Stat value={hasTopology?regions.length:'—'} label={t('regions','регионов')}/>
         <Stat value={snapshot?.config?.partition_count??'—'} label={t('partitions','партиций')}/>

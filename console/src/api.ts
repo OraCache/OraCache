@@ -96,8 +96,10 @@ interface Route {
   readonly Address: string;
   readonly Region: string;
 }
-interface RouteView {
+export interface RouteView {
   readonly revision: number;
+  readonly topology_revision?:number;
+  readonly retired_count?:number;
   readonly local_region: string;
   readonly master_region: string;
   readonly partition_count: number;
@@ -105,6 +107,8 @@ interface RouteView {
   readonly write_routes: Readonly<Record<string, Route>>;
 }
 export interface Snapshot {
+  /** Browser-only marker when polling failed and a previously received snapshot remains visible. */
+  readonly observation_stale?:boolean;
   readonly at: string;
   readonly topology_at: string;
   readonly control: string;
@@ -196,9 +200,25 @@ export function useQuery<T>(path: string | undefined, interval = 0): {
   return { data: record?.path === path ? record?.data : undefined, error: record?.path === path ? record?.error ?? '' : '', refresh };
 }
 
+export function freshControl(snapshot:Snapshot|undefined):boolean {
+  return snapshot?.control==='connected'&&!snapshot.observation_stale;
+}
+export function displayedControl(snapshot:Snapshot|undefined):string {
+  return snapshot?.observation_stale?'Stale':snapshot?.control??'Connecting';
+}
+
 export function metric(snapshot: Snapshot | undefined, name: string, id?: string, region?: string,
   labels: Readonly<Record<string, string>> = {}): Metric | undefined {
   return snapshot?.metrics?.find(item => item.metric.console_metric === name &&
     (id === undefined || item.metric.node_id === id) && (region === undefined || item.metric.region === region) &&
     Object.entries(labels).every(([key, value]) => item.metric[key] === value));
+}
+
+/** A node may participate in more than one Raft group. Group-scoped metrics
+ * must carry the actual partition label; never pick a different group's series. */
+export function partitionMetric(snapshot:Snapshot|undefined,name:string,node:string|undefined,region:string|undefined,partition:number|undefined):Metric|undefined {
+  if(node===undefined||region===undefined||partition===undefined)return undefined;
+  const matches=(snapshot?.metrics??[]).filter(item=>item.metric.console_metric===name&&item.metric.node_id===node&&item.metric.region===region&&item.metric.partition===String(partition));
+  const first=matches[0];
+  return first&&matches.every(item=>item.value[0]===first.value[0]&&item.value[1]===first.value[1])?first:undefined;
 }

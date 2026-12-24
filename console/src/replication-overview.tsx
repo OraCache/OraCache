@@ -1,3 +1,4 @@
+import { freshControl } from './api';
 import { useState } from 'react';
 import { ArrowRight, Clock3, Database, GitBranch, Layers3, Search } from 'lucide-react';
 import { Link } from 'react-router';
@@ -45,13 +46,13 @@ export function queueObservations(snapshot?:Snapshot):QueueObservation[] {
   return [...links.values()].map(({source,target,partition,label})=>{
     const group=snapshot.config?.partitions?.find(g=>g.region===source&&(g.partition_id??0)===partition);
     const destination=snapshot.config?.partitions?.find(g=>g.region===target&&(g.partition_id??0)===partition);
-    const sourceLeader=snapshot.control==='connected'&&group?.readable?group.leader_node_id:undefined;
-    const targetLeader=snapshot.control==='connected'&&destination?.readable?destination.leader_node_id:undefined;
+    const sourceLeader=freshControl(snapshot)&&group?.readable?group.leader_node_id:undefined;
+    const targetLeader=freshControl(snapshot)&&destination?.readable?destination.leader_node_id:undefined;
     const pendingSample=sourceLeader?indexed.get(sampleKey('oracache_replication_outbox_pending',source,target,label,sourceLeader))??undefined:undefined;
     const limitSample=sourceLeader?indexed.get(sampleKey('oracache_replication_outbox_limit',source,target,label,sourceLeader))??undefined:undefined;
     const pending=counter(pendingSample),limit=counter(limitSample);
     const complete=pending!==undefined&&limit!==undefined&&pendingSample?.value[0]===limitSample?.value[0];
-    return {source,target,partition,sourceLeader,targetLeader,reportedTargetLeader:destination?.leader_node_id,targetReadable:snapshot.control==='connected'?destination?.readable:undefined,pending,limit,
+    return {source,target,partition,sourceLeader,targetLeader,reportedTargetLeader:destination?.leader_node_id,targetReadable:freshControl(snapshot)?destination?.readable:undefined,pending,limit,
       pendingAt:pending!==undefined?pendingSample?.value[0]:undefined,limitAt:limit!==undefined?limitSample?.value[0]:undefined,
       state:complete?'measured':pending!==undefined||limit!==undefined?'partial':'unobserved'};
   });

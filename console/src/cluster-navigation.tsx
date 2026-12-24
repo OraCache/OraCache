@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { ArrowDownRight, ArrowLeft, ArrowRight, Check, CircleHelp, Clock3, FilterX, Layers3, Search, X } from 'lucide-react';
-import type { Assignment, Membership, Region, Snapshot } from './api';
+import { freshControl, type Assignment, type Membership, type Region, type RouteView, type Snapshot } from './api';
 import { useI18n, type Translate } from './i18n';
 import { Badge, clock, Panel } from './ui';
 import './cluster-navigation.css';
@@ -13,20 +13,39 @@ export function groupMembers(snapshot: Snapshot | undefined, group: Assignment):
 // This classifies an observed routing map, never a successful client RPC.
 const routeStates = ['local','forwarded','read_only','missing','unobserved','stale'] as const;
 export type RouteState=typeof routeStates[number];
-export function routeState(snapshot:Snapshot|undefined,group:Assignment):RouteState {
-  if(snapshot?.control!=='connected')return snapshot?.config?'stale':'unobserved';
-  const route=snapshot.routes?.[group.region];
+export function routeMapStatus(snapshot:Snapshot|undefined,region:string):'current'|'stale'|'unobserved'|'unverified' {
+  const route=snapshot?.routes?.[region];
   if(!route)return 'unobserved';
-  if(snapshot.config?.revision!==undefined&&String(route.revision)!==String(snapshot.config.revision))return 'stale';
-  const read=route.read_routes?.[group.partition_id??0];
-  const write=route.write_routes?.[group.partition_id??0];
+  if(!freshControl(snapshot)||route.local_region!==region||route.revision===0)return 'stale';
+  if(snapshot?.config?.revision===undefined)return 'unverified';
+  return String(route.revision)===String(snapshot.config.revision)?'current':'stale';
+}
+function reportedLeaderDisagrees(snapshot:Snapshot|undefined,target:{NodeID:string;Region:string},partition:number,write:boolean):boolean {
+  const group=snapshot?.config?.partitions?.find(g=>g.region===target.Region&&(g.partition_id??0)===partition);
+  return !!group&&(!!group.leader_node_id&&group.leader_node_id!==target.NodeID||(write?group.writable!==true:group.readable!==true));
+}
+// Catalog entries may include prepared/retired groups in dynamic sharding.
+// This describes the observed map, not end-to-end availability or bucket coverage.
+export function routeMapInconsistent(snapshot:Snapshot|undefined,route:RouteView,write:boolean):boolean {
+  const entries=Object.entries((write?route.write_routes:route.read_routes)??{});
+  return entries.some(([partition,target])=>!target.NodeID||!target.Region||(write&&target.Region!==route.master_region)||reportedLeaderDisagrees(snapshot,target,Number(partition),write));
+}
+export function routeState(snapshot:Snapshot|undefined,group:Assignment):RouteState {
+  const status=routeMapStatus(snapshot,group.region);
+  if(status==='unobserved')return snapshot?.config&&!freshControl(snapshot)?'stale':'unobserved';
+  if(status!=='current')return 'stale';
+  const route=snapshot!.routes![group.region]!;
+  // Proto3 omits a scalar zero; there is a known assignment here, so P0 is valid.
+  const partition=group.partition_id??0;
+  const read=route.read_routes?.[partition],write=route.write_routes?.[partition];
   if(!read?.NodeID)return 'missing';
-  if(!read.Region)return 'stale';
-  if(read.Region!==group.region)return 'forwarded';
-  // A local route that disagrees with a CP live-view is not a healthy route.
-  if(group.readable===false)return 'stale';
+  if(!read.Region||reportedLeaderDisagrees(snapshot,read,partition,false))return 'stale';
+  const remote=read.Region!==group.region;
+  if(!remote&&(group.readable!==true||(group.leader_node_id&&group.leader_node_id!==read.NodeID)))return 'stale';
+  if(write?.NodeID&&write.Region===route.master_region&&reportedLeaderDisagrees(snapshot,write,partition,true))return 'stale';
+  if(remote)return 'forwarded';
   if(!write?.NodeID||!route.master_region||write.Region!==route.master_region||
-    (group.region===route.master_region&&group.writable===false))return 'read_only';
+    (group.region===route.master_region&&group.writable!==true))return 'read_only';
   return 'local';
 }
 const routeName=(state:RouteState,t:Translate)=>({
@@ -76,8 +95,8 @@ export function groupMatches(snapshot:Snapshot|undefined,group:Assignment,query:
     if(mode==='route'&&routeState(snapshot,group)!==query.state)return false;
     if(mode==='membership'){
       const state=query.state as MembershipFilter;
-      if(state==='confirmed'&&!(snapshot?.control==='connected'&&membership?.confirmed))return false;
-      if(state==='unconfirmed'&&snapshot?.control==='connected'&&membership?.confirmed)return false;
+      if(state==='confirmed'&&!(freshControl(snapshot)&&membership?.confirmed))return false;
+      if(state==='unconfirmed'&&freshControl(snapshot)&&membership?.confirmed)return false;
       if(state==='learner'&&!membership?.members?.some(member=>member.learner))return false;
     }
   }
@@ -123,7 +142,7 @@ function RegionMatrix({snapshot,region,selected,regionSelected,onPick,onRegion}:
   const local=groups.filter(g=>routeState(snapshot,g)==='local').length;
   const readable=groups.filter(g=>g.readable).length;
   return <article className="atlas-region">
-    <header><button type="button" className="atlas-region-title" aria-pressed={regionSelected} aria-label={t('Filter region ','Фильтровать регион ')+region.region_id} onClick={onRegion}><b>{region.region_id}</b><Badge label={region.role==='REGION_ROLE_MASTER'?'Master':region.role==='REGION_ROLE_SLAVE'?'Replica':'Unspecified'}/></button><small>{local}/{groups.length} {t('local routes','локальных маршрутов')}</small><small>{readable}/{groups.length} {t('CP readable','CP чтение')}{snapshot?.control!=='connected'?` · ${t('last snapshot','последний снимок')}`:''}{snapshot?.config?.partition_count!==undefined?` · ${groups.length}/${snapshot.config.partition_count} ${t('reported','сообщено')}`:''}</small></header>
+    <header><button type="button" className="atlas-region-title" aria-pressed={regionSelected} aria-label={t('Filter region ','Фильтровать регион ')+region.region_id} onClick={onRegion}><b>{region.region_id}</b><Badge label={region.role==='REGION_ROLE_MASTER'?'Master':region.role==='REGION_ROLE_SLAVE'?'Replica':'Unspecified'}/></button><small>{local}/{groups.length} {t('local routes','локальных маршрутов')}</small><small>{readable}/{groups.length} {t('CP readable','CP чтение')}{!freshControl(snapshot)?` · ${t('last snapshot','последний снимок')}`:''}{snapshot?.config?.partition_count!==undefined?` · ${groups.length}/${snapshot.config.partition_count} ${t('reported','сообщено')}`:''}</small></header>
     {groups.length>0?<div className="atlas-cells" role="toolbar" aria-orientation="horizontal" aria-label={t('Partition route selectors for ','Выбор маршрута партиции для ')+region.region_id}>
       {groups.map((group,index)=>{
         const id=group.partition_id??0,state=routeState(snapshot,group),Icon=routeIcon[state];

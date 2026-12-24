@@ -149,3 +149,23 @@ colors (normal text at least 4.5:1 on the relevant surface, field borders at
 least 3:1), removed blanket opacity from inactive readable elements, expanded
 trace controls to 24px minimum, and added Home/End navigation. Both themes and
 reflow are covered by browser checks following WCAG [contrast minimum](https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum), [non-text contrast](https://www.w3.org/WAI/WCAG22/Understanding/non-text-contrast) and [target size](https://www.w3.org/WAI/WCAG22/Understanding/target-size-minimum).
+
+## Observation scopes and stale-data handling
+
+The overview labels CP readiness separately from the observed Gateway map. Map
+counts are entries / catalog partitions, not successful RPCs or verified
+bucket-ownership coverage (prepared/retired groups can affect the denominator).
+Catalog revision mismatches, disagreements with reported leader IDs or readiness,
+and missing maps remain distinct. A browser polling error explicitly retains and
+labels the last received snapshot; it does not convert an old CP observation
+into a new one. Membership actions require current confirmed CP data in addition
+to the server's own checks. The index from GroupMembership is its configuration
+index, not a Raft applied index.
+
+Node inspection is scoped to observed region/partition/group membership or
+assignment. Registered-only nodes do not inherit partition 0 or a foreign Raft
+term. Nodes in multiple groups can select the exact group. Storage and Raft
+metric lookups require the real node/region/partition labels, so a series from
+another group cannot accidentally become the selected group's value. Grafana
+health probes and grpcui capability are described independently of configured
+addresses; missing integrations have links to existing working console views.

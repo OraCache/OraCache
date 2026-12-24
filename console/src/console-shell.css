@@ -130,3 +130,12 @@ button svg, .button svg { flex-shrink: 0; }
 @container (max-width:600px) {
   .map-region-meta > span { display:block; }
 }
+.route-map-note {padding:8px 14px 5px;color:var(--muted);font-size:11px;line-height:1.45;}
+.route-coverage>span:first-child {display:grid;justify-items:start;gap:3px;}
+.route-coverage>span:first-child>small {font-size:10px;color:var(--muted);line-height:1.2;}
+.route-coverage[data-tone="neutral"] .route-track i {background:var(--muted);}
+.top-status {align-items:center;gap:5px;}
+.status-source {margin-right:5px;font-size:11px;color:var(--muted);font-weight:600;}
+.inspector-group-select {display:grid;gap:5px;font-size:12px;color:var(--muted);}
+.inspector-group-select select {max-width:100%;min-width:0;}
+.inspector-stale {display:block;color:var(--amber);line-height:1.45;font-size:12px;}

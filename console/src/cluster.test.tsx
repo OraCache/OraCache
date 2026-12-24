@@ -31,7 +31,7 @@ const snapshot: Snapshot = {
 describe('cluster pages', () => {
   it('shows Gateway route coverage and its write destination on the overview', () => {
     const markup = renderToStaticMarkup(<MemoryRouter><OverviewPage snapshot={snapshot} config={undefined} /></MemoryRouter>);
-    expect(markup).toContain('Regional availability');
+    expect(markup).toContain('Regional route maps');
     expect(markup).toContain('0 / 1');
     expect(markup).toContain('Write to region-a');
     expect(markup).toContain('Recent Events');
@@ -58,9 +58,9 @@ describe('Russian cluster pages', () => {
   it('localizes overview and route status while preserving the region identifier', () => {
     const markup = renderToStaticMarkup(<I18nProvider initialLang="ru"><MemoryRouter><OverviewPage snapshot={snapshot} config={undefined} /></MemoryRouter></I18nProvider>);
     expect(markup).toContain('Обзор кластера');
-    expect(markup).toContain('Доступность регионов');
+    expect(markup).toContain('Карты маршрутов регионов');
     expect(markup).toContain('Запись в region-a');
-    expect(markup).not.toContain('Regional availability');
+    expect(markup).not.toContain('Regional route maps');
   });
   it('localizes map controls and regional table labels', () => {
     const map = renderToStaticMarkup(<I18nProvider initialLang="ru"><MemoryRouter><TopologyPage snapshot={snapshot} config={undefined} /></MemoryRouter></I18nProvider>);
@@ -144,5 +144,52 @@ describe('partition and membership navigation',()=>{
     expect((selectedHTML.match(/class="node-group-title"/g)??[]).length).toBe(1);
     expect(selectedHTML).toContain('c/shard-127');
     expect(pageWindow(partitions,100,20)).toMatchObject({page:20,pages:20,first:381,last:384});
+  });
+});
+
+describe('observational source correctness',()=>{
+  it('does not present obsolete or inconsistent leader maps as current coverage',async()=>{
+    const {routeMapStatus,routeMapInconsistent,routeState}=await import('./cluster-navigation');
+    const {health}=await import('./ui');
+    const group={region:'region-b',partition_id:0,group_id:'b0',leader_node_id:'b-1',readable:true};
+    const read={NodeID:'b-1',Region:'region-b',Address:'b-1:80'};
+    const route={revision:1,local_region:'region-b',master_region:'region-a',partition_count:1,read_routes:{0:read},write_routes:{0:master}};
+    const actual={...snapshot,config:{...snapshot.config,revision:'1',partition_count:1,partitions:[group]},routes:{'region-b':route}};
+    expect(routeMapStatus(actual,'region-b')).toBe('current');
+    const obsolete={...actual,routes:{'region-b':{...route,revision:0}}};
+    expect(routeMapStatus(obsolete,'region-b')).toBe('stale');
+    const markup=renderToStaticMarkup(<MemoryRouter><OverviewPage snapshot={obsolete} config={undefined}/></MemoryRouter>);
+    expect(markup).toContain('CP topology readiness');
+    expect(markup).toContain('Stale / inconsistent');
+    expect(markup).not.toContain('route-coverage" data-tone="good"');
+    const wrong={...route,read_routes:{0:{...read,NodeID:'wrong'}}};
+    expect(routeMapInconsistent(actual,wrong,false)).toBe(true);
+    expect(routeState({...actual,routes:{'region-b':wrong}},group)).toBe('stale');
+    expect(routeState({...actual,observation_stale:true},group)).toBe('stale');
+    expect(health({...actual,observation_stale:true})).toBe('Stale');
+    expect(routeState({...actual,config:{...actual.config,partitions:[{...group,readable:undefined}]}},{...group,readable:undefined})).toBe('stale');
+  });
+  it('does not invent a partition for a registered node and distinguishes exact group scope',async()=>{
+    const {nodeContexts}=await import('./cluster');
+    const {partitionMetric}=await import('./api');
+    const group={region:'region-b',partition_id:0,group_id:'b0',leader_node_id:'b-1',observed_term:'7',readable:true,replica_node_ids:['b-1']};
+    const other={...group,partition_id:1,group_id:'b1',observed_term:'9'};
+    const makeMetric=(partition:string,value:string)=>({metric:{console_metric:'oracache_raft_commit_index',node_id:'b-1',region:'region-b',partition},value:[1,value] as const});
+    const actual={...snapshot,config:{...snapshot.config,partitions:[group,other],nodes:[...snapshot.config!.nodes!,{node_id:'registered-only',region:'region-b',state:'ready'}]},
+      metrics:[makeMetric('0','17'),makeMetric('1','91')]};
+    expect(nodeContexts(actual,'registered-only')).toEqual([]);
+    expect(nodeContexts(actual,'b-1').map(c=>c.partition)).toEqual([0,1]);
+    expect(partitionMetric(actual,'oracache_raft_commit_index','b-1','region-b',undefined)).toBeUndefined();
+    expect(partitionMetric(actual,'oracache_raft_commit_index','b-1','region-b',1)?.value[1]).toBe('91');
+    expect(partitionMetric({...actual,metrics:[...actual.metrics,makeMetric('1','92')]},'oracache_raft_commit_index','b-1','region-b',1)).toBeUndefined();
+    const unassigned=renderToStaticMarkup(<MemoryRouter initialEntries={['/topology?node=registered-only&region=region-b']}><TopologyPage snapshot={actual} config={undefined}/></MemoryRouter>);
+    expect(unassigned).toContain('No assignment or membership observed for this node');
+    expect(unassigned).toContain('<dt>Partition</dt><dd>—</dd>');
+    expect(unassigned).toContain('<dt>Raft term</dt><dd>—</dd>');
+    const scoped=renderToStaticMarkup(<MemoryRouter initialEntries={['/topology?node=b-1&region=region-b&nodePartition=1']}><TopologyPage snapshot={actual} config={undefined}/></MemoryRouter>);
+    expect(scoped).toContain('Observed group');
+    expect(scoped).toContain('<dt>Partition</dt><dd>1</dd>');
+    expect(scoped).toContain('<dt>Raft term</dt><dd>9</dd>');
+    expect(scoped).toContain('91 / —');
   });
 });
