@@ -66,3 +66,23 @@ it('distinguishes disabled observational integrations from failed connections', 
   expect(disabled).not.toContain('role="alert"');
   expect(view(<SourceNotice source="Docker" state="unavailable" />,'en')).toContain('role="alert"');
 });
+
+it('separates observed regional facts from architecture and recognizes real demo container names', async () => {
+  const { observedRegions } = await import('./service-architecture');
+  const { category } = await import('./infrastructure');
+  const snapshot = { at:'2026-12-24T00:00:00Z',topology_at:'2026-12-24T00:00:00Z',control:'connected',docker:'disabled',monitoring:'disabled',grafana:'disabled',metrics:null,containers:null,events:[],
+    routes:{'region-a':{revision:3,local_region:'region-a',master_region:'region-a',partition_count:1,read_routes:{'0':{NodeID:'a-1',Address:'a:80',Region:'region-a'}},write_routes:{'0':{NodeID:'a-1',Address:'a:80',Region:'region-a'}}}},
+    config:{revision:'3',partition_count:1,regions:[{region_id:'region-a',role:'REGION_ROLE_MASTER'},{region_id:'region-b',role:'REGION_ROLE_SLAVE'}],nodes:[{node_id:'a-1',region:'region-a',state:'ready'},{node_id:'b-1',region:'region-b',state:'dead'}],partitions:[{region:'region-a',partition_id:0,readable:true,writable:true},{region:'region-b',partition_id:0,readable:false,writable:false}]}};
+  expect(observedRegions(snapshot)).toMatchObject([{id:'region-a',role:'Master',localRoutes:1,readyNodes:1,groups:1},{id:'region-b',role:'Replica',localRoutes:0,readyNodes:0,groups:1,hasRoute:false}]);
+  expect(observedRegions({...snapshot,control:'unavailable'})[0]?.localRoutes).toBe(0);
+  expect(observedRegions(undefined)).toEqual([]);
+  const html=view(<ServicesPage snapshot={snapshot} config={undefined}/>);
+  expect(html).toContain('Логический путь, не трасса запросов.');
+  expect(html).toContain('/shards?region=region-a');
+  expect(html).toContain('Карта Gateway не наблюдается');
+  const container=(service:string)=>({id:service,name:service,service,image:'local',state:'running',status:'running',created:0,networks:null,ports:null,managed:false});
+  for(const name of ['node-1','a-3','region-b-s0-n1'])expect(category(container(name))).toBe('Storage Node');
+  expect(category(container('gw-region-b-1'))).toBe('API Gateway');
+  expect(category(container('oracache-load'))).toBe('Load Generator');
+  expect(category(container('custom-service'))).toBe('custom-service');
+});

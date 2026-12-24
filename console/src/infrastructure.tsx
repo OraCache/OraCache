@@ -2,11 +2,12 @@ import type { Language } from './i18n';
 import { useI18n } from './i18n';
 import { useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
-import { Box, Cable, Clipboard, Layers3, Network, Pause, Play, RefreshCw, Terminal } from 'lucide-react';
+import { Box, Clipboard, Network, Pause, Play, RefreshCw, Terminal } from 'lucide-react';
 import { useQuery } from './api';
 import type { Container } from './api';
 import type { ClusterProps } from './cluster';
 import { Badge, bytes, clock, Details, Empty, Heading, Panel, Problem, SourceNotice, Table } from './ui';
+import { ServiceArchitecture } from './service-architecture';
 
 interface Inspection {
   readonly state: { readonly StartedAt: string; readonly ExitCode: number; readonly OOMKilled: boolean };
@@ -22,10 +23,14 @@ interface NetworkResource { readonly Id: string; readonly Name: string; readonly
 interface VolumeResource { readonly Name: string; readonly Driver: string; readonly Scope: string; readonly CreatedAt: string; }
 interface LogLine { readonly stream: string; readonly text: string; }
 
-function category(item: Container): string {
-  if (item.managed || /^[ab]-\d+$/.test(item.service)) return 'Storage Node';
-  if (item.service.startsWith('api-gateway')) return 'API Gateway';
+export function category(item: Container): string {
+  if (item.managed || /^(?:[ab]|node)-\d+$/.test(item.service) || /^region-[a-z]+-s\d+-n\d+$/.test(item.service)) return 'Storage Node';
+  if (item.service.startsWith('api-gateway') || /^gw-region-/.test(item.service)) return 'API Gateway';
   if (item.service === 'cp-api') return 'Control Plane';
+  if (item.service === 'oracache-profiles') return 'Profile Demo';
+  if (item.service === 'oracache-load') return 'Load Generator';
+  if (item.service === 'postgres') return 'PostgreSQL';
+  if (item.service === 'oracache-network' || item.image.includes('toxiproxy')) return 'Network Emulator';
   if (item.service === 'prometheus') return 'Prometheus';
   if (item.service === 'grafana') return 'Grafana';
   if (item.service.includes('grpcui')) return 'grpcui';
@@ -42,6 +47,10 @@ const modules: Readonly<Record<string, readonly string[]>> = {
   'Console Backend': ['HTTP API and web assets', 'Lifecycle Controller'],
   'Docker Provisioner': ['Unix socket adapter', 'Scoped inventory and node templates'],
   'grpcui': ['Upstream gRPC browser', 'Static OraCache descriptors'],
+  'Profile Demo': ['Profile HTTP API', 'Cache-aside client', 'PostgreSQL queries'],
+  'Load Generator': ['Bounded HTTP load', 'Replication delivery probe'],
+  'PostgreSQL': ['Synthetic profile dataset', 'Statement statistics'],
+  'Network Emulator': ['TCP proxy links', 'Configurable added RTT'],
 };
 
 const descriptions: Readonly<Record<string, string>> = {
@@ -51,6 +60,18 @@ const descriptions: Readonly<Record<string, string>> = {
   "Console Backend": "Сервер консоли",
   "Docker Provisioner": "Управление контейнерами Docker",
   "Unclassified": "Без категории",
+  "Profile Demo": "Демо-сервис профилей",
+  "Load Generator": "Генератор нагрузки",
+  "Network Emulator": "Эмулятор сети",
+  "Profile HTTP API": "HTTP API профилей",
+  "Cache-aside client": "Клиент cache-aside",
+  "PostgreSQL queries": "Запросы PostgreSQL",
+  "Bounded HTTP load": "Ограниченная HTTP-нагрузка",
+  "Replication delivery probe": "Проверка межрегиональной доставки",
+  "Synthetic profile dataset": "Тестовые данные профилей",
+  "Statement statistics": "Статистика SQL-запросов",
+  "TCP proxy links": "TCP-прокси между сервисами",
+  "Configurable added RTT": "Настраиваемая дополнительная RTT",
   "gRPC cache service": "gRPC-сервис кэша",
   "Raft transport and membership": "Обмен сообщениями и состав группы Raft",
   "Versioned Store": "Версионное хранилище",
@@ -177,25 +198,25 @@ export function LogsPage({ snapshot }: ClusterProps) {
   </>;
 }
 
-export function ServicesPage({ snapshot }: ClusterProps) {
+export function ServicesPage({ snapshot, config }: ClusterProps) {
   const { t, lang } = useI18n();
   const observed = snapshot?.containers ?? [];
+  const names = Object.keys(modules).filter(name=>!['Profile Demo','Load Generator','PostgreSQL','Network Emulator'].includes(name)||config?.benchmark_enabled||observed.some(item=>category(item)===name));
+  const unknown=observed.filter(item=>!names.includes(category(item)));
   return <>
     <Heading title={t("Services & Components", "Сервисы и компоненты")} caption={t("OraCache architecture and observed Docker processes", "Архитектура OraCache и работающие процессы Docker")} icon={<Network size={25} />} />
-    <div className="architecture-flow">
-      <Link to="/regions"><Cable size={20} />{t("Regional Gateways", "Региональные шлюзы")}</Link><span>gRPC</span><Link to="/nodes"><Layers3 size={20} />{t("Storage Nodes", "Узлы хранения")}</Link>
-      <span>{t("regional Raft", "Raft внутри региона")}</span><Link to="/replication"><Network size={20} />{t("Async replication", "Асинхронная репликация")}</Link>
-    </div>
+    <ServiceArchitecture snapshot={snapshot} benchmarkAvailable={config?.benchmark_enabled}/>
     <SourceNotice source="Docker" state={snapshot?.docker}>{t("Architecture descriptions are available; process observations require Docker inventory.", "Описание архитектуры доступно; для наблюдения процессов требуется инвентаризация Docker.")}</SourceNotice>
     <div className="service-grid">
-      {Object.entries(modules).map(([name, parts]) => <Panel key={name} title={localized(name, lang)} icon={<Box size={17} />}>
+      {names.map(name => <Panel key={name} title={localized(name, lang)} icon={<Box size={17} />}>
         <div className="panel-body">
-          <ul className="module-list">{parts.map(part => <li key={part}>{localized(part, lang)}</li>)}</ul>
+          <ul className="module-list">{modules[name]?.map(part => <li key={part}>{localized(part, lang)}</li>)}</ul>
           <div className="muted">{t("Observed containers", "Найденные контейнеры")}</div>
           <div className="row">{observed.filter(item => category(item) === name).map(item => <Link className="button" key={item.id} to={`/containers?id=${item.id}`}>{item.service} <Badge label={item.state} /></Link>)}</div>
           {observed.every(item => category(item) !== name) && <small className="muted">{snapshot?.docker === 'disabled' ? t("Inventory not configured.", "Инвентаризация не настроена.") : t("No matching process observed.", "Соответствующих процессов не обнаружено.")}</small>}
         </div>
       </Panel>)}
+      {unknown.length>0&&<Panel title={t('Other observed services','Другие найденные сервисы')} icon={<Box size={17}/>}><div className="panel-body row">{unknown.map(item=><Link className="button" key={item.id} to={`/containers?id=${item.id}`}>{item.service||item.name}<Badge label={item.state}/></Link>)}</div></Panel>}
     </div>
   </>;
 }

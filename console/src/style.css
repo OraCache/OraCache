@@ -273,9 +273,7 @@ label:not(.checkbox) > input, label > select { display: block; margin-top: 4px; 
 .logs { margin: 0 13px 13px; padding: 11px; background: var(--canvas); border: 1px solid var(--line); border-radius: 7px; min-height: 300px; max-height: 60vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .log-line { display: block; }.log-line small { padding-right: 9px; color: var(--muted); }.log-line.stderr small { color: var(--amber); }
 .service-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(285px, 100%), 1fr)); gap: 13px; }
-.architecture-flow { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; padding: 12px 0; }
-.architecture-flow a { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); }
-.architecture-flow > span { color: var(--muted); font-size: 12px; }.module-list { margin-bottom: 13px; padding-left: 18px; color: var(--muted); }
+.module-list { margin-bottom: 13px; padding-left: 18px; color: var(--muted); }
 progress { accent-color: var(--accent); width: 100%; }
 @media (max-width: 1200px) {
   .shell { --rail: 178px; }.main { padding-inline: 15px; }

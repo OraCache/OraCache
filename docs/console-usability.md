@@ -71,3 +71,17 @@ Native dialogs follow the W3C [HTML dialog accessibility technique](https://www.
 The new atlas visualizes **observed** CP and Gateway route snapshots, not synthetic service health or an historical heatmap. A remote read route, missing write route, missing read route, intentionally unobserved Gateway and stale/revision-mismatched view have distinct textual/icon states. The original exact group/member/config-index and route data remains in the regional table, now with both observed read and write destination/addresses. Use the region header or any partition cell to filter the detail; the table and membership view have URL-backed region, partition, search and status filters. Keyboard users can move between cells with arrow keys within a region. A bounded list (10/20/50 per page) avoids rendering hundreds of membership forms/rows at once; no data is deleted or aggregated away. The actual serving Storage Node links in a recorded replication trace open the corresponding filtered group and node.
 
 Research: [Carbon data table guidance](https://www.carbondesignsystem.com/building-blocks/core/components/data-table/guidelines) (search, filters, pagination), [WAI-ARIA keyboard interface practices](https://www.w3.org/WAI/ARIA/apg/practices/keyboard-interface/) (roving focus and meaningful keyboard behavior), [Grafana state visualization](https://grafana.com/docs/grafana/latest/visualizations/panels-visualizations/visualizations/status-history/) (state categories must not be presented as a time series without historical samples).
+
+## Architecture explorer
+The Services page separates the Control Plane from selectable conceptual paths for
+GET, PUT/DELETE, asynchronous cross-region replication and configuration/heartbeats.
+The paths explicitly distinguish synchronous local Raft commit, direct Sender to
+Receiver delivery, the client's cache-aside database access, and CP out of the hot
+path. No path is presented as an observed packet trace. Each flow step leads to
+relevant live inspection; the separate regional footprint uses CP node/group
+state and observed routing maps with revision, timestamp and stale/unobserved
+indicators. Docker module inventory remains separate and keeps previously unknown
+observed services visible, without requiring Docker access. This follows the
+[C4 diagram notation guidance](https://c4model.com/diagrams/notation) on explicit
+relationship meaning, direction and legend, and Grafana's overview-to-drilldown
+approach above. No topology or data-plane contract changed.
