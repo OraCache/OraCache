@@ -50,7 +50,7 @@ function RunFacts({run,slot}:{run:Run;slot:"A"|"B"}) {
   const regional=topology?.regions??[];
   const stamp=run.finished_at?new Date(run.finished_at):undefined;
   const finished=stamp&&!Number.isNaN(stamp.getTime())?new Intl.DateTimeFormat(locale,{hour:'2-digit',minute:'2-digit',second:'2-digit'}).format(stamp):'—';
-  return <section className="archive-facts" aria-label={t('Recorded run settings','Зафиксированные настройки прогона')}>
+  return <section className="archive-facts" data-slot={slot} data-run-id={run.id} aria-label={t('Recorded run settings','Зафиксированные настройки прогона')}>
     <header><div><h3><span className="archive-slot" data-slot={slot}>{slot}</span>{experimentName(run,t)}</h3><span><CalendarClock size={13} aria-hidden="true"/>{dateLabel(run,locale)} · #{shortID(run)}</span></div><Badge label={run.state} tone={statusTone(run)}/></header>
     <div className="archive-facts-strip">
       <span><small>{scenario(run)==='read'?t('Requests / phase','Запросов за этап'):t('Writes','Записей')}</small><b>{settings.requests}{scenario(run)==='read'?' × 3':''}</b></span>
@@ -157,7 +157,10 @@ export function RunJournal({current,prepare,canPrepare=false}:{current?:Run;prep
   const selectedID=selected?.id;
   const compared=entries.find(r=>r.id===compareID&&r.id!==selectedID&&selected&&scenario(r)===scenario(selected));
   const detail=useQuery<Run>((open||!!archiveRequested)&&selectedID?`/benchmark/runs/${encodeURIComponent(selectedID)}`:undefined);
-  const selection=detail.data??selected;
+  // Never attach a stale or mismatched JSON response to another selected
+  // record, even while the exact details request is changing.
+  const selectedDetail=detail.data?.id===selectedID?detail.data:undefined;
+  const selection=selectedDetail??selected;
   const selectRun=(id:string)=>{setOpen(true);setPicked(id);setCompareID('');clearArchive();};
 
   return <>
@@ -174,14 +177,14 @@ export function RunJournal({current,prepare,canPrepare=false}:{current?:Run;prep
                 {t('Warm p95','Прогретый p95')} <b>{latency(run,'warm')===undefined?'—':num(locale,latency(run,'warm')??0)+` ${t('ms','мс')}`}</b>
               </>:<>{t('Confirmed','Подтверждено')} <b>{run.write_ack?`${run.write_ack.success}/${run.write_ack.attempted}`:'—'}</b></>}{run.topology&&<small>{run.topology.regions.length} × {run.topology.partition_count}</small>}</span><small className="history-item-network">{networkCaption(run,t)}</small>
             </button>)}</aside>
-            <div className="history-detail">{archiveRequested&&!selection&&<Empty>{t('This recorded run is no longer available in the retained journal. Select another archived run.','Этот сохранённый прогон больше недоступен в текущем журнале. Выберите другой прогон.')}</Empty>}{selection&&<><RunFacts key={selection.id} run={selection} slot="A"/>
+            <div className="history-detail">{archiveRequested&&!selection&&<Empty>{t('This recorded run is no longer available in the retained journal. Select another archived run.','Этот сохранённый прогон больше недоступен в текущем журнале. Выберите другой прогон.')}</Empty>}{selection&&<><RunFacts key={`facts-${selection.id}`} run={selection} slot="A"/>
               <label className="history-compare-select">{t('Compare A with another recorded run (B)','Сравнить A с другим прогоном (B)')}<select value={compared?.id??''} onChange={event=>setCompareID(event.target.value)}>
                 <option value="">{t('Select a run…','Выберите прогон…')}</option>{entries.filter(r=>r.id!==selectedID&&scenario(r)===scenario(selection)).map(r=><option key={r.id} value={r.id}>{dateLabel(r,locale)} · #{shortID(r)} · {experimentName(r,t)} · {networkCaption(r,t)}</option>)}
               </select></label>
               {compared&&<RunComparison selected={selection} comparison={compared}/>}
               <RepeatabilityPanel selected={selection} history={entries} select={selectRun} canPrepare={canPrepare} prepare={prepare?()=>{closingForDraft.current=true;prepare(selection);setParams(previous=>{const next=new URLSearchParams(previous);next.set('scenario',scenario(selection));next.delete('archive');return next;},{replace:true});dialog.current?.close();}:undefined}/>
 
-              {detail.error?<Problem>{detail.error}</Problem>:detail.data?<ArchivedDetail key={detail.data.id} run={detail.data}/>:<Empty>{t('Loading recorded measurements…','Загрузка сохранённых измерений…')}</Empty>}
+              {detail.error?<Problem>{detail.error}</Problem>:selectedDetail?<ArchivedDetail key={`detail-${selectedDetail.id}`} run={selectedDetail}/>:detail.data?<Problem>{t('The returned record differs from the selected ID.','Возвращённая запись не соответствует выбранному ID.')}</Problem>:<Empty>{t('Loading recorded measurements…','Загрузка сохранённых измерений…')}</Empty>}
             </>}</div>
           </div>}
       </div>

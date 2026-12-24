@@ -11,6 +11,8 @@ test.use({viewport:{width:1440,height:950},video:{mode:'on',size:{width:1440,hei
 test('stops only the active run, resets RTT, and compares exact terminal history',async({page})=>{
   const capture=process.env.CONSOLE_SCREENSHOTS;
   if(capture)await mkdir(capture,{recursive:true});
+  const reactErrors:string[]=[];
+  page.on('console',message=>{if(message.type()==='error'&&message.text().includes('same key'))reactErrors.push(message.text());});
   await page.goto('/settings');
   await page.getByRole('button',{name:'Русский',exact:true}).click();
   await page.goto('/benchmark?scenario=read');
@@ -92,7 +94,10 @@ test('stops only the active run, resets RTT, and compares exact terminal history
     await writeFile(join(capture,'history-runs.json'),JSON.stringify([cancelled,...completed],null,2));
   }
   await dialog.locator('.history-item').filter({hasText:'#'+cancelled.id!.slice(0,8)}).click();
-  await expect(dialog.locator('.archive-facts .badge').first()).toHaveText('Отменено');
+  await expect(dialog.locator('.archive-facts[data-slot="A"]')).toHaveCount(1);
+  await expect(dialog.locator('.archive-facts[data-slot="A"]')).toHaveAttribute('data-run-id',cancelled.id!);
+  await expect(dialog.locator('.archive-facts[data-slot="A"] .badge').first()).toHaveText('Отменено');
+  expect(reactErrors).toEqual([]);
   await expect(dialog.getByText('Результаты измерений',{exact:true})).toBeVisible();
   await dialog.getByText('Результаты измерений',{exact:true}).click();
   const raw=await downloadRawRecord(page,dialog);
