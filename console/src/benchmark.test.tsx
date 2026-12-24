@@ -211,3 +211,34 @@ it('records each write and distinguishes failed ACK, mismatch, timeout, and pend
   expect(html).toContain('25,00');
   expect(html).toContain('data-state="pending"');
 });
+
+it('shows cancelled progress and permits exporting an incomplete measured run',()=>{
+  const stopped={id:'a'.repeat(32),state:'cancelled' as const,phase:'direct',cancel_requested:true,settings,completed:8,total:330,results:[],series:[{
+    mode:'direct' as const,interval_ms:1000,partial:true,windows:[{start_ms:0,end_ms:500,completed:8,success:8,errors:0,rps:16,p95_ms:2,hits:0,misses:0,response_selects:8}]
+  }]};
+  const monitor=renderToStaticMarkup(<BenchmarkMonitor run={stopped}/>);
+  expect(monitor).toContain('Run stopped');
+  expect(monitor).toContain('data-state="stopped"');
+  expect(monitor).toContain('Partial');
+  const results=renderToStaticMarkup(<BenchmarkResults results={[]} run={stopped}/>);
+  expect(results).toContain('Download run JSON');
+  expect(results).toContain('No completed phases');
+});
+
+describe('run journal comparison',()=>{
+  const baseRun={id:'a'.repeat(32),state:'done' as const,phase:'done',completed:330,total:330,settings,results:[direct,warm]};
+  it('only calculates relative changes for matching complete request plans',async()=>{
+    const {sameRequestPlan,RunComparison}=await import('./benchmark-history');
+    const remote={...baseRun,id:'b'.repeat(32),settings:{...settings,network:{...localNetwork,db_rtt_ms:60}},results:[direct,{...warm,p95_ms:2}]};
+    expect(sameRequestPlan(baseRun,remote)).toBe(true);
+    expect(sameRequestPlan(baseRun,{...remote,settings:{...remote.settings,seed:43}})).toBe(false);
+    const markup=renderToStaticMarkup(<RunComparison selected={baseRun} comparison={remote}/>);
+    expect(markup).toContain('+100%');
+    const mismatched=renderToStaticMarkup(<RunComparison selected={baseRun} comparison={{...remote,settings:{...remote.settings,seed:43}}}/>);
+    expect(mismatched).toContain('Different request plans');
+    expect(mismatched).not.toContain('+100%');
+    const cancelled=renderToStaticMarkup(<RunComparison selected={{...baseRun,state:'cancelled'}} comparison={remote}/>);
+    expect(cancelled).toContain('incomplete or invalid');
+    expect(cancelled).not.toContain('+100%');
+  });
+});

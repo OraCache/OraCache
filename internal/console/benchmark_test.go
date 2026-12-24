@@ -14,6 +14,18 @@ func TestBenchmarkProxyBoundary(t *testing.T) {
 			respond(w, 200, map[string]bool{"ready": true})
 			return
 		}
+		if r.Method == http.MethodGet && r.URL.Path == "/runs/history" {
+			respond(w, 200, []map[string]string{{"id": strings.Repeat("a", 32), "state": "done"}})
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/runs/"+strings.Repeat("a", 32) {
+			respond(w, 200, map[string]string{"id": strings.Repeat("a", 32), "state": "done"})
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/runs/"+strings.Repeat("a", 32)+"/cancel" {
+			respond(w, 202, map[string]bool{"cancel_requested": true})
+			return
+		}
 		if r.URL.Path == "/runs/current" {
 			respond(w, 200, map[string]string{"state": state})
 			return
@@ -63,6 +75,11 @@ func TestBenchmarkProxyBoundary(t *testing.T) {
 	invoke(http.MethodGet, "/api/v1/benchmark/profiles/1?mode=cache&view=invalid", "", 400)
 	invoke(http.MethodPost, "/api/v1/benchmark/profiles/2", "{}", 400)
 	invoke(http.MethodGet, "/api/v1/benchmark/topology", "", 200)
+	invoke(http.MethodGet, "/api/v1/benchmark/runs/history", "", 200)
+	invoke(http.MethodGet, "/api/v1/benchmark/runs/"+strings.Repeat("a", 32), "", 200)
+	invoke(http.MethodGet, "/api/v1/benchmark/runs/bad", "", 400)
+	invoke(http.MethodPost, "/api/v1/benchmark/runs/bad/cancel", "{}", 400)
+	invoke(http.MethodPost, "/api/v1/benchmark/runs/"+strings.Repeat("a", 32)+"/cancel", "{}", 202)
 	invoke(http.MethodPost, "/api/v1/benchmark/runs", "{}", 202)
 	invoke(http.MethodGet, "/api/v1/benchmark/profiles/1?mode=cache", "", 409)
 	if count != 1 {

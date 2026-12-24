@@ -1,6 +1,7 @@
 package console
 
 import (
+	"encoding/hex"
 	"io"
 	"net/http"
 	"strconv"
@@ -21,6 +22,18 @@ func (s *Server) benchmark(w http.ResponseWriter, r *http.Request) {
 		endpoint += "/topology"
 	case r.URL.Path == "/api/v1/benchmark/runs/current":
 		endpoint += "/runs/current"
+	case r.URL.Path == "/api/v1/benchmark/runs/history":
+		endpoint += "/runs/history"
+	case strings.HasPrefix(r.URL.Path, "/api/v1/benchmark/runs/"):
+		id := r.PathValue("id")
+		if _, err := hex.DecodeString(id); len(id) != 32 || err != nil {
+			fail(w, http.StatusBadRequest, "Invalid benchmark run ID")
+			return
+		}
+		endpoint += "/runs/" + id
+		if r.Method == http.MethodPost {
+			endpoint += "/cancel"
+		}
 	case r.URL.Path == "/api/v1/benchmark/runs":
 		s.benchmarkMu.Lock()
 		defer s.benchmarkMu.Unlock()

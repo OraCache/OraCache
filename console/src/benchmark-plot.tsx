@@ -37,7 +37,7 @@ export function gaugeReading(run?:Run, starting=false) {
   const unlimited=run?.settings.rate_mode==='unlimited';
   const target=unlimited?undefined:run?.settings.rps || 200;
   const live=run?.state==='running' && run.live?.mode===run.phase && run.live.completed>0 ? run.live : undefined;
-  const final=run?.state==='done' || run?.state==='error' ? run.results?.at(-1) : undefined;
+  const final=run?.state==='done' || run?.state==='error' || run?.state==='cancelled' ? run.results?.at(-1) : undefined;
   const sample=starting ? undefined : live??final;
   const measured=sample && Number.isFinite(sample.rps) && sample.rps>=0 ? sample.rps : undefined;
   const observed=(run?.results??[]).reduce((max,r)=>Number.isFinite(r.rps)?Math.max(max,r.rps):max,0);
@@ -70,12 +70,14 @@ function RpsGauge({run,starting}:{run?:Run;starting:boolean}) {
         const final=!starting?row.final:undefined;
         const live=active?row.live:undefined;
         const broken=final&&(final.errors>0||final.db_selects!==final.pg_selects);
-        const state=broken?'error':final?'measured':active?'active':'waiting';
-        const label=broken?t('Errors','Ошибки'):final?t('Measured','Измерено'):active?t('Measuring','Измерение'):t('Pending','Ожидает');
-        const count=final?final.requests:live?.completed;
+        const partial=run?.state==='cancelled'?run.series?.find(s=>s.mode===mode&&s.partial):undefined;
+        const stopped=run?.state==='cancelled' && run.phase===mode && !final;
+        const state=broken?'error':final?'measured':active?'active':stopped?'stopped':'waiting';
+        const label=broken?t('Errors','Ошибки'):final?t('Measured','Измерено'):active?t('Measuring','Измерение'):stopped?t('Stopped','Остановлен'):t('Pending','Ожидает');
+        const count=final?final.requests:live?.completed??partial?.windows.reduce((sum,w)=>sum+w.completed,0);
         const total=final?.requests??run?.settings.requests;
         return <li key={mode} data-state={state}>
-          <span className="rps-step-marker" aria-hidden="true">{broken?'!':final?'✓':active?'●':'○'}</span>
+          <span className="rps-step-marker" aria-hidden="true">{broken?'!':final?'✓':active?'●':stopped?'■':'○'}</span>
           <strong>{phaseLabel(mode,t)}</strong>
           <small title={label}>{count!==undefined&&total!==undefined?`${number(locale,count)} / ${number(locale,total)}`:label}<span className="rps-step-sr">{count!==undefined?` · ${label}`:''}</span></small>
         </li>;
@@ -103,7 +105,7 @@ export function PhasePlot({run,starting=false,network}:{run?:Run;starting?:boole
   const phaseProgress = run?.total ? Math.min(100,100*run.completed/run.total) : undefined;
   const hasData = rows.some(r=>r.final || r.live);
   const isLive = !!current?.live;
-  const status = starting ? t('Starting…','Запуск…') : run?.phase === 'warming_db' && run.state==='running' ? t('Preparing database','Подготовка базы данных') : run?.state==='done' ? t('Comparison complete','Сравнение завершено') : run?.state==='error' ? t('Comparison failed','Ошибка сравнения') : run?.state==='running' ? t('Measuring','Идёт измерение') : t('Ready','Готово');
+  const status = starting ? t('Starting…','Запуск…') : run?.state==='running'&&run.cancel_requested?t('Stopping…','Остановка…'):run?.state==='cancelled'?t('Run stopped','Прогон остановлен'):run?.phase === 'warming_db' && run.state==='running' ? t('Preparing database','Подготовка базы данных') : run?.state==='done' ? t('Comparison complete','Сравнение завершено') : run?.state==='error' ? t('Comparison failed','Ошибка сравнения') : run?.state==='running' ? t('Measuring','Идёт измерение') : t('Ready','Готово');
   const single = current?.final ?? current?.live;
   const count = current?.final?.requests ?? current?.live?.completed;
   const unit = metricUnit(metric,t);

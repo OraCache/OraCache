@@ -142,7 +142,7 @@ export function ReplicationMonitor({run,network,starting=false}:{run?:Run;networ
   const ack=run?.write_ack;
   const used=run?.settings.scenario==='replication';
   const progress=used&&run.total?Math.min(100,run.completed*100/run.total):0;
-  const status=starting?t('Starting…','Запуск…'):run?.state==='running'?t('Measuring','Идёт измерение'):run?.state==='done'?t('Comparison complete','Сравнение завершено'):run?.state==='error'?t('Comparison failed','Ошибка сравнения'):t('Ready','Готово');
+  const status=starting?t('Starting…','Запуск…'):run?.state==='running'&&run.cancel_requested?t('Stopping…','Остановка…'):run?.state==='cancelled'?t('Run stopped','Прогон остановлен'):run?.state==='running'?t('Measuring','Идёт измерение'):run?.state==='done'?t('Comparison complete','Сравнение завершено'):run?.state==='error'?t('Comparison failed','Ошибка сравнения'):t('Ready','Готово');
   const max=Math.max(1,...results.filter(r=>r.delivered>0).map(r=>r[percentile]));
   const measured=(n:number,v:number)=>n>0?fmt(locale,v,2):'—';
   return <section className="bench-instrument" aria-label={t('Regional replication telemetry','Телеметрия репликации')}>

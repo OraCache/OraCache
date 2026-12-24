@@ -178,6 +178,7 @@ type Run struct {
 	ReplicationResults []ReplicationStats `json:"replication_results,omitempty"`
 	WriteObservations  []WriteObservation `json:"write_observations,omitempty"`
 	State              string             `json:"state"`
+	CancelRequested    bool               `json:"cancel_requested,omitempty"`
 	Phase              string             `json:"phase"`
 	Completed          int                `json:"completed"`
 	Total              int                `json:"total"`
@@ -214,6 +215,8 @@ type Service struct {
 	mu                 sync.Mutex
 	run                Run
 	done               chan struct{}
+	cancel             context.CancelFunc
+	history            []Run
 	live               *livePhase
 }
 
@@ -327,8 +330,12 @@ func (s *Service) finish(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
-		s.run.State = "error"
-		s.run.Error = err.Error()
+		if s.run.CancelRequested && errors.Is(err, context.Canceled) && !errors.Is(err, errNetworkCleanup) {
+			s.run.State = "cancelled"
+		} else {
+			s.run.State = "error"
+			s.run.Error = err.Error()
+		}
 	} else {
 		s.run.State = "done"
 		s.run.Phase = "done"
@@ -342,6 +349,8 @@ func (s *Service) finish(err error) {
 	}
 	s.run.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	s.live = nil
+	s.cancel = nil
+	s.rememberRunLocked()
 	close(s.done)
 }
 
@@ -364,14 +373,19 @@ func (s *Service) start(ctx context.Context, settings Settings) (Run, bool) {
 		s.run.Total = settings.Requests
 	}
 	s.done = make(chan struct{})
+	runCtx, cancel := context.WithTimeout(ctx, 18*time.Minute)
+	s.cancel = cancel
 	go func() {
-		runCtx, cancel := context.WithTimeout(ctx, 18*time.Minute)
 		defer cancel()
 		if s.cp != nil {
 			t := s.topology(runCtx)
 			s.mu.Lock()
 			s.run.Topology = &t
 			s.mu.Unlock()
+			if err := runCtx.Err(); err != nil {
+				s.finish(err)
+				return
+			}
 			if !t.Ready {
 				s.finish(errors.New(t.Error))
 				return
@@ -381,7 +395,9 @@ func (s *Service) start(ctx context.Context, settings Settings) (Run, bool) {
 		if err == nil && s.cp != nil {
 			after := s.topology(runCtx)
 			before := s.current().Topology
-			if !after.Ready || !sameTopology(before, &after) {
+			if runCtx.Err() != nil {
+				err = runCtx.Err()
+			} else if !after.Ready || !sameTopology(before, &after) {
 				err = errors.New("topology changed or became unavailable during benchmark")
 			}
 		}
@@ -630,6 +646,32 @@ func (s *Service) Handler(root context.Context) http.Handler {
 	mux.HandleFunc("GET /topology", func(w http.ResponseWriter, r *http.Request) { reply(w, 200, s.topology(r.Context())) })
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("GET /runs/current", func(w http.ResponseWriter, _ *http.Request) { reply(w, 200, s.current()) })
+	mux.HandleFunc("GET /runs/history", func(w http.ResponseWriter, _ *http.Request) { reply(w, 200, s.runHistory()) })
+	mux.HandleFunc("GET /runs/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if !validRunID(id) {
+			reply(w, 400, map[string]string{"error": "invalid run ID"})
+			return
+		}
+		run, ok := s.archivedRun(id)
+		if !ok {
+			reply(w, 404, map[string]string{"error": "run not found in history"})
+			return
+		}
+		reply(w, 200, run)
+	})
+	mux.HandleFunc("POST /runs/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if !validRunID(id) {
+			reply(w, 400, map[string]string{"error": "invalid run ID"})
+			return
+		}
+		if !s.cancelRun(id) {
+			reply(w, 409, map[string]string{"error": "run is not active"})
+			return
+		}
+		reply(w, 202, map[string]any{"id": id, "cancel_requested": true})
+	})
 	mux.HandleFunc("POST /runs", func(w http.ResponseWriter, r *http.Request) {
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 		decoder.DisallowUnknownFields()

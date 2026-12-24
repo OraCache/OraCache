@@ -186,6 +186,8 @@ func (s *Service) applyNetwork(ctx context.Context, n Network) error {
 	return s.verifyNetwork(ctx, n)
 }
 
+var errNetworkCleanup = errors.New("network cleanup failed")
+
 func (s *Service) runWithNetwork(ctx context.Context, settings Settings, ids, warmIDs []int, namespace string) (err error) {
 	if s.toxi == "" {
 		if settings.Network.ClientRTTMS != 0 || settings.Network.CacheRTTMS != 0 || settings.Network.DBRTTMS != 0 || len(settings.Network.ReplicationRTTMS) > 0 {
@@ -198,7 +200,7 @@ func (s *Service) runWithNetwork(ctx context.Context, settings Settings, ids, wa
 		cleanup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if resetErr := s.resetNetwork(cleanup); resetErr != nil {
-			err = errors.Join(err, fmt.Errorf("network cleanup failed: %w", resetErr))
+			err = errors.Join(err, fmt.Errorf("%w: %w", errNetworkCleanup, resetErr))
 		}
 	}()
 	applyCtx, cancel := context.WithTimeout(ctx, 15*time.Second)

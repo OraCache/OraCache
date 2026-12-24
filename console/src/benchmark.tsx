@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router';
-import { ArrowRight, BarChart3, Database, Play, Search, Server, Network, Monitor } from 'lucide-react';
+import { ArrowRight, BarChart3, Database, Play, Search, Server, Network, Monitor, Square } from 'lucide-react';
 import { api, message, send } from './api';
 import type { Config } from './api';
-import { Badge, Empty, Heading, Panel, Problem, Table } from './ui';
+import { Badge, Empty, Heading, Panel, Problem } from './ui';
 import { problemText, useI18n } from './i18n';
-import { PhasePlot, phaseLabel } from './benchmark-plot';
+import { PhasePlot } from './benchmark-plot';
+import { BenchmarkResults } from './benchmark-results';
+export { BenchmarkResults, resultWarnings } from './benchmark-results';
+import { RunJournal } from './benchmark-history';
 import { CacheTopologyBlock, ReplicationMonitor, type BenchmarkTopology, type ReplicationResult, type WriteAck } from './benchmark-topology';
 import { ReplicationPath, type WriteObservation } from './benchmark-replication-trace';
 import './benchmark.css';
@@ -31,9 +34,7 @@ export function selectedPreset(network: NetworkSettings): NetworkPreset | 'custo
 export const validNetwork = (network: NetworkSettings) => [network.client_rtt_ms,network.cache_rtt_ms,network.db_rtt_ms,...Object.values(network.replication_rtt_ms??{})].every(value=>Number.isInteger(value) && value>=0 && value<=200);
 
 type Translate = (en: string, ru: string) => string;
-const english: Translate = (en) => en;
 const viewName = (view: View | undefined, t: Translate) => view === 'overview' ? t('Profile overview', 'Расширенный профиль') : t('Basic profile', 'Базовый профиль');
-const modeName = phaseLabel;
 const sourceName = (source: string, t: Translate) => ({ direct:t('direct','напрямую'), miss:t('miss','промах MISS'), hit:t('hit','попадание HIT'), unknown:t('unknown','неизвестно') } as Record<string,string>)[source] ?? source;
 export interface Result {
   mode: Mode; requests: number; success: number; errors: number;
@@ -45,7 +46,8 @@ export interface PhaseWindow { readonly start_ms:number; readonly end_ms:number;
 export interface PhaseSeries { readonly mode:Mode; readonly interval_ms:number; readonly partial:boolean; readonly windows:readonly PhaseWindow[] }
 export interface Run {
   readonly id?:string; readonly started_at?:string; readonly finished_at?:string; readonly series?:readonly PhaseSeries[];
-  state: 'idle' | 'running' | 'done' | 'error'; phase: string; completed: number; total: number;
+  readonly cancel_requested?:boolean;
+  state: 'idle' | 'running' | 'done' | 'error' | 'cancelled'; phase: string; completed: number; total: number;
   settings: Settings; results: Result[] | null; error?: string; live?: LiveMeasurement;
   topology?:BenchmarkTopology; replication_results?:ReplicationResult[]; write_ack?:WriteAck; readonly write_observations?:readonly WriteObservation[];
 }
@@ -56,56 +58,7 @@ const controls = [
   { key: 'rps', title: 'Target requests/s', ru: 'Целевых запросов/с', min: 20, max: 500 },
   { key: 'seed', title: 'Trace seed', ru: 'Seed последовательности', min: 1, max: 2147483647 },
 ] as const;
-const phases = [
-  { mode: 'direct', number: '01' },
-  { mode: 'cold', number: '02' },
-  { mode: 'warm', number: '03' },
-] as const;
 const format = (locale: string) => (n: number, precision = 0) => n.toLocaleString(locale, { maximumFractionDigits: precision, minimumFractionDigits: precision });
-const qps = (r: Result) => r.duration_ms > 0 ? r.pg_selects * 1000 / r.duration_ms : 0;
-export function resultWarnings(results: Result[], t: Translate = english): string[] {
-  const warnings: string[] = [];
-  if (results.some(r => r.errors > 0)) warnings.push(t('Some requests failed or returned mismatching data. Latency percentiles cover successful requests only.', 'Часть запросов завершилась ошибкой или вернула несовпадающие данные. Перцентили задержки рассчитаны только по успешным запросам.'));
-  if (results.some(r => r.db_selects !== r.pg_selects)) warnings.push(t('Application SELECT count differs from PostgreSQL observations. Other database traffic or measurement errors may affect this run.', 'Число SELECT в приложении отличается от наблюдений PostgreSQL. На результаты могли повлиять другие обращения к БД или ошибки измерения.'));
-  const direct = results.find(r => r.mode === 'direct');
-  const warm = results.find(r => r.mode === 'warm');
-  if (direct && warm && direct.success && warm.success && warm.p95_ms >= direct.p95_ms)
-    warnings.push(t('Warm cache was not faster at p95 in this run. Local indexed PostgreSQL reads may be faster than a distributed Raft read; compare database load separately.', 'Прогретый кэш не быстрее по p95 в этом прогоне. Чтение по индексу в локальном PostgreSQL может быть быстрее распределённого чтения Raft; сравнивайте нагрузку на БД отдельно.'));
-  return warnings;
-}
-// Keep exact measurements available without making eleven table rows the headline.
-export function BenchmarkResults({results,run}:{results:Result[];run?:Run}) {
-  const {t,locale}=useI18n();
-  const fmt=format(locale);
-  const rate=(r:Result)=>r.mode==='direct'?'—':`${fmt(r.hit_rate*100,1)}%`;
-  return <section className="bench-record">
-    {resultWarnings(results,t).map(warning=><Problem key={warning}>{warning}</Problem>)}
-    <details className="bench-disclosure"><summary><span>{t('Measured results','Результаты измерений')}</span><small>{t('Exact values','Точные значения')} · {results.length} / 3</small></summary>
-      {!results.length ? <Empty>{t('No completed phases yet.', 'Пока нет завершённых этапов.')}</Empty> : <div className="benchmark-result-body">
-        <Table heads={[t('Metric','Метрика'), ...phases.map(p => p.number + ' · ' + modeName(p.mode, t))]}>
-          {([
-            [t('Successful / total', 'Успешные / всего'), (r: Result) => `${fmt(r.success)} / ${fmt(r.requests)}`],
-            [t('HTTP p50 (ms)', 'HTTP p50 (мс)'), (r: Result) => r.success ? fmt(r.p50_ms, 2) : '—'],
-            [t('HTTP p95 (ms)', 'HTTP p95 (мс)'), (r: Result) => r.success ? fmt(r.p95_ms, 2) : '—'],
-            [t('HTTP p99 (ms)', 'HTTP p99 (мс)'), (r: Result) => r.success ? fmt(r.p99_ms, 2) : '—'],
-            [t('Phase duration (ms)', 'Длительность этапа (мс)'), (r: Result) => fmt(r.duration_ms, 2)],
-            [t('Actual requests/s', 'Фактических запросов/с'), (r: Result) => fmt(r.rps, 1)],
-            [t('PostgreSQL SELECTs', 'SELECT в PostgreSQL'), (r: Result) => fmt(r.pg_selects)],
-            [t('App SELECTs', 'SELECT приложения'), (r: Result) => fmt(r.db_selects)],
-            [t('PostgreSQL SELECTs/s', 'SELECT в PostgreSQL/с'), (r: Result) => fmt(qps(r), 1)],
-            [t('Cache hit rate', 'Доля попаданий в кэш'), rate],
-            [t('Cache hits / misses', 'Попадания / промахи'), (r: Result) => r.mode === 'direct' ? '—' : `${fmt(r.hits)} / ${fmt(r.misses)}`],
-            [t('Errors / mismatches', 'Ошибки / расхождения'), (r: Result) => fmt(r.errors)],
-          ] as const).map(([label, display]) => <tr key={label}><th scope="row">{label}</th>
-            {phases.map(p => { const r = results.find(r => r.mode === p.mode); return <td key={p.mode} className="mono">{r ? display(r) : '—'}</td>; })}
-          </tr>)}
-        </Table>
-        <p className="benchmark-note">{t("Full HTTP response latency, measured by the load generator. PostgreSQL counts come from pg_stat_statements; application counts provide an independent check. Lower latency and SELECT rate are better.", "Задержка полного HTTP-ответа измеряется генератором нагрузки. Число SELECT — из pg_stat_statements; счётчик приложения даёт независимую проверку. Меньшая задержка и частота SELECT предпочтительнее.")}</p>
-        {run && <div className="bench-export"><a className="button" download="oracache-benchmark.json" href={'data:application/json;charset=utf-8,'+encodeURIComponent(JSON.stringify(run,null,2))}>{t('Download run JSON','Скачать JSON прогона')}</a></div>}
-      </div>}
-    </details>
-  </section>;
-}
 export const BenchmarkMonitor=PhasePlot;
 
 // Counts describe the current measured phase only. Dots illustrate paths that
@@ -174,6 +127,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
   const [error, setError] = useState('');
   const [startError, setStartError] = useState('');
   const [starting, setStarting] = useState(false);
+  const [stopID,setStopID] = useState<string>();
   const requestEpoch = useRef(0);
   const [profileID, setProfileID] = useState(1);
   const [profileView, setProfileView] = useState<View>('overview');
@@ -251,6 +205,17 @@ export function BenchmarkPage({ config }: { config?: Config }) {
     } catch (e) { setStartError(message(e)); }
     finally { setStarting(false); }
   }
+  async function stop() {
+    if (!run?.id || run.state!=='running' || run.cancel_requested || stopID===run.id) return;
+    const id=run.id;
+    setStopID(id); setStartError('');
+    try {
+      await send<{id:string;cancel_requested:boolean}>(`/benchmark/runs/${encodeURIComponent(id)}/cancel`,{});
+    } catch (e) {
+      setStopID(previous=>previous===id?undefined:previous);
+      setStartError(message(e));
+    }
+  }
   async function inspect() {
     setReading(true); setProfileError(''); setProfile(undefined);
     try {
@@ -263,6 +228,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
     } catch (e) { setProfileError(message(e)); }
     finally { setReading(false); }
   }
+  const stopping = run?.state==='running' && (run.cancel_requested || (!!run.id&&stopID===run.id));
   const unlimited = settings.rate_mode==='unlimited';
   const canReplicate=!!topology?.ready && topology.regions.length>=2;
   const valid = (scenario==='replication'?canReplicate && Number.isInteger(writes)&&writes>=1&&writes<=100:
@@ -273,7 +239,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
   const draft: Run = {state:'idle',phase:'idle',completed:0,total:0,results:[],settings:{...settings,scenario}};
   const diagram=<NetworkDiagram network={settings.network??localNetwork} run={observedRun} topology={currentTopology} scenario={scenario} change={network=>setSettings(s=>({...s,network}))} disabled={active}/>;
   return <div className="stack benchmark-page">
-    <Heading title={t("Cache Benchmark", "Тестирование кэша")} caption={t('PostgreSQL and OraCache on the same HTTP workload','PostgreSQL и OraCache под одинаковой HTTP-нагрузкой')} icon={<BarChart3 size={24} />} />
+    <Heading title={t("Cache Benchmark", "Тестирование кэша")} caption={t('PostgreSQL and OraCache on the same HTTP workload','PostgreSQL и OraCache под одинаковой HTTP-нагрузкой')} icon={<BarChart3 size={24} />} action={enabled&&<RunJournal current={run}/>}/>
     {!enabled ? <Panel title={t("Profile demo environment", "Демонстрационный стенд профилей")}><Empty>{config ? t('Benchmark services are not configured. Launch the profile demo stack to enable this page.', 'Сервисы тестирования не настроены. Запустите демонстрационный стенд профилей.') : t('Waiting for console configuration…', 'Ожидание конфигурации консоли…')}</Empty></Panel> : <>
       <div className="bench-launch">
         <div className="bench-experiment" role="group" aria-label={t('Experiment','Эксперимент')}>
@@ -290,9 +256,11 @@ export function BenchmarkPage({ config }: { config?: Config }) {
           <label>{t('Target requests/s','Целевых запросов/с')}<input type="number" name="rps" required={!unlimited} min={20} max={500} step={1} value={unlimited||Number.isNaN(settings.rps)?'':settings.rps} placeholder={unlimited?t('No limit','Без лимита'):undefined} disabled={active||unlimited}
             onChange={e=>setSettings(s=>({...s,rps:e.target.valueAsNumber}))}/></label>
           </>:<label>{t('Sequential writes','Последовательных записей')}<input type="number" min={1} max={100} step={1} required value={Number.isNaN(writes)?'':writes} disabled={active} onChange={event=>setWrites(event.target.valueAsNumber)}/></label>}
-          <button type="submit" className="primary" disabled={!valid || !available || active || reading || !run || !!error}><Play size={16} />{active ? t('Running…', 'Выполняется…') : scenario==='replication'?t('Measure replication','Проверить репликацию'):t('Compare modes', 'Сравнить режимы')}</button>
+          {run?.state==='running'?<button type="button" className="bench-stop" disabled={!run.id||stopping} onClick={()=>{void stop();}}><Square size={15} aria-hidden="true"/>{stopping?t('Stopping…','Остановка…'):t('Stop run','Остановить прогон')}</button>:
+          <button type="submit" className="primary" disabled={!valid || !available || active || reading || !run || !!error}><Play size={16} aria-hidden="true"/>{active ? t('Running…', 'Выполняется…') : scenario==='replication'?t('Measure replication','Проверить репликацию'):t('Compare modes', 'Сравнить режимы')}</button>}
         </form>
         <small id="bench-concurrency-help" className="bench-concurrency-help">{scenario==='replication'?t('One write at a time; each slave is probed locally for the confirmed value. No profile/DB traffic.','Записи последовательно; каждый slave проверяется локальным чтением подтверждённого значения. Без запросов в профили и БД.'):unlimited?t('Each free slot starts another request immediately, up to 32 simultaneous requests.','Каждый свободный слот сразу отправляет следующий запрос. Не более 32 запросов одновременно.'):t('Concurrent requests = maximum in flight; total dispatch is capped at the target RPS.','Параллельные запросы — максимум одновременно. Общая частота отправки — не выше заданного RPS.')}</small>
+        {stopping&&<p className="bench-stopping" role="status">{t('Waiting for in-flight requests to finish and network delays to be cleared.','Ожидаем завершения активных запросов и сброса сетевых задержек.')}</p>}
         {topologyError&&<Problem>{problemText(topologyError,lang)}</Problem>}
         {error && <Problem>{problemText(error, lang)}</Problem>}
         {startError && <Problem>{problemText(startError, lang)}</Problem>}
