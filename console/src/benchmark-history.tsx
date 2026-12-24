@@ -6,6 +6,7 @@ import type { Metric } from './benchmark-plot';
 import { BenchmarkResults } from './benchmark-results';
 import { PhaseTimeline } from './benchmark-timeline';
 import { ReplicationTrace } from './benchmark-replication-trace';
+import { patternName, WorkloadPlanSummary } from './benchmark-workload';
 import { modes, phaseLabel } from './benchmark-chart-utils';
 import { problemText, useI18n, type Translate } from './i18n';
 import { Badge, Empty, Problem, Table } from './ui';
@@ -26,7 +27,8 @@ export function sameRequestPlan(a:Run,b:Run):boolean {
   if(scenario(a)!==scenario(b)||a.settings.requests!==b.settings.requests)return false;
   if(scenario(a)==='replication')return a.replication_plan?.protocol===b.replication_plan?.protocol&&a.replication_plan?.shard_strategy===b.replication_plan?.shard_strategy&&
     (a.replication_plan?.shard_strategy!=='fixed_round_robin'||a.topology?.partition_count===b.topology?.partition_count);
-  return a.settings.view===b.settings.view&&a.settings.seed===b.settings.seed&&a.settings.concurrency===b.settings.concurrency&&
+  const sameTrace=a.workload_plan?.trace_version===b.workload_plan?.trace_version&&a.workload_plan?.trace_sha256===b.workload_plan?.trace_sha256;
+  return sameTrace&&a.settings.view===b.settings.view&&(a.settings.access_pattern??'hot')===(b.settings.access_pattern??'hot')&&a.settings.seed===b.settings.seed&&a.settings.concurrency===b.settings.concurrency&&
     (a.settings.rate_mode??'fixed')===(b.settings.rate_mode??'fixed')&&a.settings.rps===b.settings.rps;
 }
 
@@ -42,7 +44,8 @@ function RunFacts({run}:{run:Run}) {
     <header><div><h3>{experimentName(run,t)}</h3><span><CalendarClock size={13} aria-hidden="true"/>{dateLabel(run,locale)} · #{shortID(run)}</span></div><Badge label={run.state} tone={statusTone(run)}/></header>
     <dl><div><dt>{t('Completed','Завершено')}</dt><dd>{run.completed} / {run.total}</dd></div><div><dt>{t('Finished at','Время окончания')}</dt><dd>{finished}</dd></div>
       <div><dt>{scenario(run)==='read'?t('Requests / phase','Запросов за этап'):t('Writes','Записей')}</dt><dd>{settings.requests}</dd></div>
-      {scenario(run)==='read'&&<><div><dt>{t('Rate','Нагрузка')}</dt><dd>{settings.rate_mode==='unlimited'?t('Unlimited','Без лимита'):`${settings.rps} RPS`}</dd></div><div><dt>{t('Concurrent','Параллельных')}</dt><dd>{settings.concurrency}</dd></div><div><dt>Seed</dt><dd>{settings.seed}</dd></div></>}
+      {scenario(run)==='read'&&<><div><dt>{t('Rate','Нагрузка')}</dt><dd>{settings.rate_mode==='unlimited'?t('Unlimited','Без лимита'):`${settings.rps} RPS`}</dd></div><div><dt>{t('Concurrent','Параллельных')}</dt><dd>{settings.concurrency}</dd></div><div><dt>Seed</dt><dd>{settings.seed}</dd></div><div><dt>{t('Key access','Доступ к ключам')}</dt><dd>{patternName(settings.access_pattern,t)}</dd></div></>}
+      {run.workload_plan&&<><div><dt>{t('Unique / repeated IDs','Уникальные / повторные ID')}</dt><dd>{run.workload_plan.unique_profiles} / {run.workload_plan.repeat_requests}</dd></div><div><dt>{t('Trace fingerprint','Отпечаток последовательности')}</dt><dd><code title={run.workload_plan.trace_sha256}>#{run.workload_plan.trace_sha256.slice(0,10)}</code></dd></div></>}
       {run.replication_plan&&<><div><dt>{t('Probe protocol','Протокол измерения')}</dt><dd>{run.replication_plan.protocol}</dd></div><div><dt>{t('Connection outside timing','Подключение вне замера')}</dt><dd>{run.replication_plan.connect_ms===undefined?'—':num(locale,run.replication_plan.connect_ms)+' '+t('ms','мс')}</dd></div></>}
       <div><dt>{t('Topology','Топология')}</dt><dd>{topology?`${regional.length} × ${topology.partition_count}`:'—'}</dd></div>
       <div><dt>{t('Gateway count','Шлюзов')}</dt><dd>{topology?regional.reduce((sum,r)=>sum+r.gateways.length,0):'—'}</dd></div>
@@ -105,6 +108,7 @@ function ArchivedDetail({run}:{run:Run}) {
   const value=(n:number|undefined)=>n===undefined?'—':num(locale,n)+` ${ms}`;
   if(scenario(run)==='read')return <>
     {run.error&&<Problem>{problemText(run.error,lang)}</Problem>}
+    {run.workload_plan&&<WorkloadPlanSummary plan={run.workload_plan}/>}
     {run.series&&run.series.length>0&&<section className="archive-chart"><label>{t('Timeline metric','Показатель динамики')}<select value={metric} onChange={event=>setMetric(event.target.value as Metric)}>
       <option value="latency">HTTP p95</option><option value="rps">RPS</option><option value="sql">SQL / 100</option><option value="hits">{t('Hit rate','Попадания')}</option><option value="errors">{t('Errors','Ошибки')}</option>
     </select></label><PhaseTimeline series={run.series} metric={metric}/></section>}

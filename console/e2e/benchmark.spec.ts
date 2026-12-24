@@ -57,7 +57,7 @@ test('reads actual profiles and compares two reproducible workloads', async ({ p
 
   await page.getByLabel('Requests / phase').fill('400');
   await page.getByLabel('Concurrent requests').fill('8');
-  await page.getByLabel('Target requests/s').fill('200');
+  await page.getByLabel('Target RPS').fill('200');
   for (const view of ['overview', 'basic'] as const) {
     await page.getByRole('combobox', { name: 'Workload', exact: true }).selectOption(view);
     const started = page.waitForResponse(response => response.url().endsWith('/api/v1/benchmark/runs') && response.request().method() === 'POST');

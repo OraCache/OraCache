@@ -304,3 +304,20 @@ it('keeps planned shard coverage separate from actual verified storage routes',a
   expect(sameRequestPlan(run,{...run,topology:{...topology,partition_count:4}})).toBe(false);
   expect(sameRequestPlan(run,run)).toBe(true);
 });
+
+it('displays the exact planned trace without claiming cache hits, and protects cross-run comparisons',async()=>{
+  const {WorkloadPlanSummary}=await import('./benchmark-workload');
+  const {sameRequestPlan}=await import('./benchmark-history');
+  const plan={trace_version:'pcg-profile-id-v1',access_pattern:'distinct' as const,requests:100,unique_profiles:100,repeat_requests:0,hot_requests:1,trace_sha256:'0123456789abcdef'.repeat(4)};
+  const html=renderToStaticMarkup(<I18nProvider initialLang="ru"><WorkloadPlanSummary plan={plan} active/></I18nProvider>);
+  expect(html).toContain('Зафиксированный план');
+  expect(html).toContain('Без повторов');
+  expect(html).toContain('100');
+  expect(html).toContain(plan.trace_sha256);
+  expect(html).toContain('а не прогноз или замер попаданий');
+  const run={state:'done' as const,phase:'done',completed:400,total:400,settings:{...settings,access_pattern:'distinct' as const},results:[direct,warm],workload_plan:plan};
+  expect(sameRequestPlan(run,run)).toBe(true);
+  expect(sameRequestPlan(run,{...run,settings:{...run.settings,access_pattern:'uniform'}})).toBe(false);
+  expect(sameRequestPlan(run,{...run,workload_plan:{...plan,trace_sha256:'f'.repeat(64)}})).toBe(false);
+  expect(sameRequestPlan(run,{...run,workload_plan:undefined})).toBe(false);
+});

@@ -17,7 +17,7 @@ test('stops only the active run, resets RTT, and compares exact terminal history
   await expect(start).toBeEnabled();
   const requestCount=page.getByLabel('Запросов за этап');
   const rate=page.getByLabel('Режим нагрузки');
-  const rps=page.getByLabel('Целевых запросов/с');
+  const rps=page.getByLabel('Целевой RPS');
   const preset=page.getByLabel('Сетевой сценарий');
   await requestCount.fill('100');
   await rate.selectOption('fixed');

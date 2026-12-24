@@ -62,7 +62,7 @@ test('renders actual topology and measures real replication with independent RTT
   await expect(startRead).toBeEnabled();
   await page.getByLabel('Запросов за этап').fill('120');
   await page.getByLabel('Режим нагрузки').selectOption('fixed');
-  await page.getByLabel('Целевых запросов/с').fill('30');
+  await page.getByLabel('Целевой RPS').fill('30');
   await startRead.click();
   const timeline=page.locator('.phase-timeline');
   await expect(timeline).toBeVisible();

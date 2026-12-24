@@ -9,6 +9,7 @@ import { PhasePlot } from './benchmark-plot';
 import { BenchmarkResults } from './benchmark-results';
 export { BenchmarkResults, resultWarnings } from './benchmark-results';
 import { RunJournal } from './benchmark-history';
+import { patterns, patternName, patternRule, WorkloadPlanSummary, type AccessPattern, type WorkloadPlan } from './benchmark-workload';
 import { CacheTopologyBlock, ReplicationMonitor, type BenchmarkTopology, type ReplicationResult, type WriteAck } from './benchmark-topology';
 import { ReplicationPath, type WriteObservation, type ReplicationPlan } from './benchmark-replication-trace';
 import './benchmark.css';
@@ -18,7 +19,7 @@ type View = 'basic' | 'overview';
 export interface NetworkSettings { client_rtt_ms: number; cache_rtt_ms: number; db_rtt_ms: number; replication_rtt_ms?: Record<string,number> }
 export type Scenario='read'|'replication';
 export type RateMode='fixed'|'unlimited';
-interface Settings { scenario?:Scenario; rate_mode?:RateMode; requests: number; concurrency: number; rps: number; seed: number; view: View; network?: NetworkSettings }
+interface Settings { scenario?:Scenario; rate_mode?:RateMode; requests: number; concurrency: number; rps: number; seed: number; view: View; access_pattern?:AccessPattern; network?: NetworkSettings }
 export const localNetwork: NetworkSettings = {client_rtt_ms:0,cache_rtt_ms:0,db_rtt_ms:0};
 export const networkPresets = {
   local: localNetwork,
@@ -49,13 +50,13 @@ export interface Run {
   readonly cancel_requested?:boolean;
   state: 'idle' | 'running' | 'done' | 'error' | 'cancelled'; phase: string; completed: number; total: number;
   settings: Settings; results: Result[] | null; error?: string; live?: LiveMeasurement;
-  topology?:BenchmarkTopology; readonly replication_plan?:ReplicationPlan; replication_results?:ReplicationResult[]; write_ack?:WriteAck; readonly write_observations?:readonly WriteObservation[];
+  topology?:BenchmarkTopology; readonly workload_plan?:WorkloadPlan; readonly replication_plan?:ReplicationPlan; replication_results?:ReplicationResult[]; write_ack?:WriteAck; readonly write_observations?:readonly WriteObservation[];
 }
-const defaultSettings: Settings = { rate_mode:'fixed', requests: 1000, concurrency: 8, rps: 200, seed: 42, view: 'overview', network:localNetwork };
+const defaultSettings: Settings = { rate_mode:'fixed', requests: 1000, concurrency: 8, rps: 200, seed: 42, view: 'overview', access_pattern:'hot', network:localNetwork };
 const controls = [
   { key: 'requests', title: 'Requests / phase', ru: 'Запросов за этап', min: 100, max: 5000 },
   { key: 'concurrency', title: 'Concurrent requests', ru: 'Параллельные запросы', min: 1, max: 32 },
-  { key: 'rps', title: 'Target requests/s', ru: 'Целевых запросов/с', min: 20, max: 500 },
+  { key: 'rps', title: 'Target RPS', ru: 'Целевой RPS', min: 20, max: 500 },
   { key: 'seed', title: 'Trace seed', ru: 'Seed последовательности', min: 1, max: 2147483647 },
 ] as const;
 const format = (locale: string) => (n: number, precision = 0) => n.toLocaleString(locale, { maximumFractionDigits: precision, minimumFractionDigits: precision });
@@ -242,7 +243,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
   const unlimited = settings.rate_mode==='unlimited';
   const canReplicate=!!topology?.ready && topology.regions.length>=2;
   const valid = (scenario==='replication'?canReplicate && Number.isInteger(writes)&&writes>=1&&writes<=100:
-    controls.every(c => (c.key==='rps' && unlimited) || Number.isInteger(settings[c.key]) && settings[c.key] >= c.min && settings[c.key] <= c.max)) && validNetwork(settings.network ?? localNetwork);
+    patterns.includes(settings.access_pattern??'hot') && controls.every(c => (c.key==='rps' && unlimited) || Number.isInteger(settings[c.key]) && settings[c.key] >= c.min && settings[c.key] <= c.max)) && validNetwork(settings.network ?? localNetwork);
   const available=!topology||topology.ready||(!topology.regions.length&&topology.error?.includes('not configured'));
   const currentTopology=run?.state==='running'?(run.topology??topology):topology;
   const observedRun = starting ? undefined : run?.state==='running' ? run : runs[scenario];
@@ -260,16 +261,19 @@ export function BenchmarkPage({ config }: { config?: Config }) {
         <form className={scenario==='read'?'benchmark-form':'benchmark-form replication-form'} onSubmit={e => { e.preventDefault(); void start(); }}>
           {scenario==='read'?<>
           <label className="benchmark-view-control">{t("Workload", "Сценарий нагрузки")}<select value={settings.view} disabled={active} onChange={e => setSettings(s => ({ ...s, view: e.target.value as View }))}><option value="overview">{t("Profile overview", "Расширенный профиль")}</option><option value="basic">{t("Basic profile", "Базовый профиль")}</option></select></label>
-          {controls.filter(c=>c.key!=='rps').map(c => <label key={c.key}>{t(c.title,c.ru)}<input type="number" name={c.key} required min={c.min} max={c.max} step={1} value={Number.isNaN(settings[c.key])?'':settings[c.key]} disabled={active}
+          <label>{t('Key access','Доступ к ключам')}<select name="access_pattern" value={settings.access_pattern??'hot'} disabled={active} aria-describedby="bench-pattern-rule" onChange={event=>setSettings(s=>({...s,access_pattern:event.target.value as AccessPattern}))}>{patterns.map(pattern=><option key={pattern} value={pattern}>{patternName(pattern,t)}</option>)}</select></label>
+          {controls.filter(c=>c.key!=='rps').map(c => <label key={c.key}>{c.key==='seed'?'Seed':t(c.title,c.ru)}<input aria-label={c.key==='seed'?t(c.title,c.ru):undefined} title={c.key==='seed'?t(c.title,c.ru):undefined} type="number" name={c.key} required min={c.min} max={c.max} step={1} value={Number.isNaN(settings[c.key])?'':settings[c.key]} disabled={active}
             onChange={e=>setSettings(s=>({...s,[c.key]:e.target.valueAsNumber}))} aria-describedby={c.key==='concurrency'?'bench-concurrency-help':undefined}/></label>)}
           <label>{t('Rate mode','Режим нагрузки')}<select name="rate_mode" value={settings.rate_mode??'fixed'} disabled={active} onChange={e=>setSettings(s=>({...s,rate_mode:e.target.value as RateMode,rps:e.target.value==='fixed'&&s.rps===0?defaultSettings.rps:s.rps}))}><option value="fixed">{t('Fixed RPS','Фиксированный RPS')}</option><option value="unlimited">{t('Unlimited RPS','Без лимита RPS')}</option></select></label>
-          <label>{t('Target requests/s','Целевых запросов/с')}<input type="number" name="rps" required={!unlimited} min={20} max={500} step={1} value={unlimited||Number.isNaN(settings.rps)?'':settings.rps} placeholder={unlimited?t('No limit','Без лимита'):undefined} disabled={active||unlimited}
+          <label>{t('Target RPS','Целевой RPS')}<input type="number" name="rps" required={!unlimited} min={20} max={500} step={1} value={unlimited||Number.isNaN(settings.rps)?'':settings.rps} placeholder={unlimited?t('No limit','Без лимита'):undefined} disabled={active||unlimited}
             onChange={e=>setSettings(s=>({...s,rps:e.target.valueAsNumber}))}/></label>
           </>:<label>{t('Sequential writes','Последовательных записей')}<input type="number" min={1} max={100} step={1} required value={Number.isNaN(writes)?'':writes} disabled={active} onChange={event=>setWrites(event.target.valueAsNumber)}/></label>}
           {run?.state==='running'?<button type="button" className="bench-stop" disabled={!run.id||stopping} onClick={()=>{void stop();}}><Square size={15} aria-hidden="true"/>{stopping?t('Stopping…','Остановка…'):t('Stop run','Остановить прогон')}</button>:
           <button type="submit" className="primary" disabled={!valid || !available || active || reading || !run || !!error}><Play size={16} aria-hidden="true"/>{active ? t('Running…', 'Выполняется…') : scenario==='replication'?t('Measure replication','Проверить репликацию'):t('Compare modes', 'Сравнить режимы')}</button>}
         </form>
         <small id="bench-concurrency-help" className="bench-concurrency-help">{scenario==='replication'?t('One write at a time; each slave is probed locally for the confirmed value. No profile/DB traffic.','Записи последовательно; каждый slave проверяется локальным чтением подтверждённого значения. Без запросов в профили и БД.'):unlimited?t('Each free slot starts another request immediately, up to 32 simultaneous requests.','Каждый свободный слот сразу отправляет следующий запрос. Не более 32 запросов одновременно.'):t('Concurrent requests = maximum in flight; total dispatch is capped at the target RPS.','Параллельные запросы — максимум одновременно. Общая частота отправки — не выше заданного RPS.')}</small>
+        {scenario==='read'&&<small id="bench-pattern-rule" className="bench-pattern-rule">{patternRule(settings.access_pattern,t)}</small>}
+        {scenario==='read'&&observedRun?.workload_plan&&<WorkloadPlanSummary key={observedRun.id} plan={observedRun.workload_plan} active={observedRun.state==='running'}/>}
         {stopping&&<p className="bench-stopping" role="status">{t('Waiting for in-flight requests to finish and network delays to be cleared.','Ожидаем завершения активных запросов и сброса сетевых задержек.')}</p>}
         {topologyError&&<Problem>{problemText(topologyError,lang)}</Problem>}
         {error && <Problem>{problemText(error, lang)}</Problem>}

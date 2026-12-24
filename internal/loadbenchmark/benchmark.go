@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -21,21 +22,35 @@ import (
 	"time"
 )
 
-// Settings specifies a bounded, reproducible read workload.
 const (
-	rateFixed     = "fixed"
-	rateUnlimited = "unlimited"
+	rateFixed             = "fixed"
+	rateUnlimited         = "unlimited"
+	firstBenchmarkProfile = 2 // profile 1 is reserved for manual inspection/invalidation
+	lastBenchmarkProfile  = 10000
+	hotPopulation         = 100
+	traceVersion          = "pcg-profile-id-v1"
 )
 
+// AccessPattern defines how the deterministic sequence chooses profile IDs.
+type AccessPattern string
+
+const (
+	patternHot      AccessPattern = "hot"
+	patternUniform  AccessPattern = "uniform"
+	patternDistinct AccessPattern = "distinct"
+)
+
+// Settings specifies a bounded, reproducible workload.
 type Settings struct {
-	Scenario    string  `json:"scenario"`
-	Requests    int     `json:"requests"`
-	Concurrency int     `json:"concurrency"`
-	RPS         int     `json:"rps"`
-	RateMode    string  `json:"rate_mode"`
-	Seed        int64   `json:"seed"`
-	View        string  `json:"view"`
-	Network     Network `json:"network"`
+	Scenario      string        `json:"scenario"`
+	Requests      int           `json:"requests"`
+	Concurrency   int           `json:"concurrency"`
+	RPS           int           `json:"rps"`
+	RateMode      string        `json:"rate_mode"`
+	Seed          int64         `json:"seed"`
+	View          string        `json:"view"`
+	AccessPattern AccessPattern `json:"access_pattern"`
+	Network       Network       `json:"network"`
 }
 
 func (s Settings) defaults() (Settings, error) {
@@ -87,6 +102,14 @@ func (s Settings) defaults() (Settings, error) {
 	if s.View != "basic" && s.View != "overview" {
 		return Settings{}, errors.New("view must be basic or overview")
 	}
+	if s.AccessPattern == "" {
+		s.AccessPattern = patternHot
+	}
+	switch s.AccessPattern {
+	case patternHot, patternUniform, patternDistinct:
+	default:
+		return Settings{}, errors.New("access_pattern must be hot, uniform or distinct")
+	}
 	if s.Concurrency < 1 || s.Concurrency > 32 {
 		return Settings{}, errors.New("concurrency must be 1–32")
 	}
@@ -102,14 +125,56 @@ func (s Settings) defaults() (Settings, error) {
 func trace(s Settings) []int {
 	r := mathrand.New(mathrand.NewPCG(uint64(s.Seed), 0x9e3779b97f4a7c15))
 	ids := make([]int, s.Requests)
-	for i := range ids {
-		if r.IntN(10) < 8 {
-			ids[i] = 2 + r.IntN(100)
-		} else {
-			ids[i] = 102 + r.IntN(9899)
+	const population = lastBenchmarkProfile - firstBenchmarkProfile + 1
+	switch s.AccessPattern {
+	case patternDistinct:
+		// Choose without replacement; the bounded 5k requests fit 9,999 IDs.
+		perm := r.Perm(population)
+		for i := range ids {
+			ids[i] = firstBenchmarkProfile + perm[i]
+		}
+	case patternUniform:
+		for i := range ids {
+			ids[i] = firstBenchmarkProfile + r.IntN(population)
+		}
+	default:
+		// Preserve the original hot-set trace exactly, including its PRNG calls.
+		for i := range ids {
+			if r.IntN(10) < 8 {
+				ids[i] = firstBenchmarkProfile + r.IntN(hotPopulation)
+			} else {
+				ids[i] = firstBenchmarkProfile + hotPopulation + r.IntN(population-hotPopulation)
+			}
 		}
 	}
 	return ids
+}
+
+// WorkloadPlan describes the exact planned IDs, not measured cache outcomes.
+// The ordered sequence digest excludes the random cache namespace so the
+// same seed and pattern can be compared without claiming identical shard placement.
+type WorkloadPlan struct {
+	TraceVersion   string        `json:"trace_version"`
+	AccessPattern  AccessPattern `json:"access_pattern"`
+	Requests       int           `json:"requests"`
+	UniqueProfiles int           `json:"unique_profiles"`
+	RepeatRequests int           `json:"repeat_requests"`
+	HotRequests    int           `json:"hot_requests"`
+	TraceSHA256    string        `json:"trace_sha256"`
+}
+
+func workloadPlan(pattern AccessPattern, ids, warmIDs []int) WorkloadPlan {
+	h := sha256.New()
+	var raw [4]byte
+	hot := 0
+	for _, id := range ids {
+		binary.BigEndian.PutUint32(raw[:], uint32(id))
+		_, _ = h.Write(raw[:]) // hash.Hash never returns an error
+		if id < firstBenchmarkProfile+hotPopulation {
+			hot++
+		}
+	}
+	return WorkloadPlan{TraceVersion: traceVersion, AccessPattern: pattern, Requests: len(ids), UniqueProfiles: len(warmIDs), RepeatRequests: len(ids) - len(warmIDs), HotRequests: hot, TraceSHA256: hex.EncodeToString(h.Sum(nil))}
 }
 
 func unique(ids []int) []int {
@@ -174,6 +239,7 @@ type Run struct {
 	FinishedAt         string             `json:"finished_at,omitempty"`
 	Series             []PhaseSeries      `json:"series,omitempty"`
 	Topology           *Topology          `json:"topology,omitempty"`
+	WorkloadPlan       *WorkloadPlan      `json:"workload_plan,omitempty"`
 	ReplicationPlan    *ReplicationPlan   `json:"replication_plan,omitempty"`
 	WriteAck           *AckStats          `json:"write_ack,omitempty"`
 	ReplicationResults []ReplicationStats `json:"replication_results,omitempty"`
@@ -361,14 +427,20 @@ func (s *Service) start(ctx context.Context, settings Settings) (Run, bool) {
 	if s.run.State == "running" {
 		return s.run, false
 	}
-	ids := trace(settings)
-	warmIDs := unique(ids)
+	var ids, warmIDs []int
+	var plan *WorkloadPlan
+	if settings.Scenario != "replication" {
+		ids = trace(settings)
+		warmIDs = unique(ids)
+		summary := workloadPlan(settings.AccessPattern, ids, warmIDs)
+		plan = &summary
+	}
 	var nonce [16]byte
 	rand.Read(nonce[:])
 	runID := hex.EncodeToString(nonce[:])
 	namespace := "bench-" + runID
 	s.live = nil
-	s.run = Run{ID: runID, StartedAt: time.Now().UTC().Format(time.RFC3339Nano), State: "running", Phase: "warming_db", Total: len(warmIDs) + 3*len(ids), Settings: settings, Results: []Result{}}
+	s.run = Run{ID: runID, StartedAt: time.Now().UTC().Format(time.RFC3339Nano), State: "running", Phase: "warming_db", Total: len(warmIDs) + 3*len(ids), Settings: settings, Results: []Result{}, WorkloadPlan: plan}
 	if settings.Scenario == "replication" {
 		s.run.Phase = "preparing_replication"
 		s.run.Total = settings.Requests

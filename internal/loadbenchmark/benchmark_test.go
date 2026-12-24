@@ -39,13 +39,13 @@ func TestTraceReproducible(t *testing.T) {
 }
 
 func TestSettingsBounds(t *testing.T) {
-	for _, settings := range []Settings{{Requests: 99}, {Requests: 5001}, {Concurrency: 33}, {Concurrency: -1}, {RPS: 19}, {RPS: 501}, {View: "invalid"}, {RateMode: "turbo"}, {RateMode: rateUnlimited, RPS: 200}, {RateMode: rateUnlimited, RPS: -1}, {RateMode: rateUnlimited, Concurrency: 33}} {
+	for _, settings := range []Settings{{Requests: 99}, {Requests: 5001}, {Concurrency: 33}, {Concurrency: -1}, {RPS: 19}, {RPS: 501}, {View: "invalid"}, {AccessPattern: "unknown"}, {RateMode: "turbo"}, {RateMode: rateUnlimited, RPS: 200}, {RateMode: rateUnlimited, RPS: -1}, {RateMode: rateUnlimited, Concurrency: 33}} {
 		if _, err := settings.defaults(); err == nil {
 			t.Errorf("accepted %+v", settings)
 		}
 	}
 	defaults, err := (Settings{}).defaults()
-	if err != nil || !reflect.DeepEqual(defaults, Settings{Requests: 1000, Concurrency: 8, RPS: 200, Seed: 42, View: "basic", RateMode: rateFixed, Scenario: "read"}) {
+	if err != nil || !reflect.DeepEqual(defaults, Settings{Requests: 1000, Concurrency: 8, RPS: 200, Seed: 42, View: "basic", RateMode: rateFixed, Scenario: "read", AccessPattern: patternHot}) {
 		t.Fatalf("defaults: %+v %v", defaults, err)
 	}
 	maximum, err := (Settings{RateMode: rateUnlimited, Requests: 5000, Concurrency: 32}).defaults()
@@ -373,5 +373,77 @@ func TestUnlimitedFullComparison(t *testing.T) {
 	}
 	if result.Results[0].DBSelects != 100 || result.Results[1].Misses < 1 || result.Results[2].Hits != 100 || result.Results[2].DBSelects != 0 {
 		t.Fatalf("wrong comparison: %+v", result.Results)
+	}
+}
+
+func TestAccessPatternsAndTraceFingerprint(t *testing.T) {
+	settings := Settings{Requests: 5000, Seed: 42, AccessPattern: patternHot}
+	defaultIDs := trace(Settings{Requests: 5000, Seed: 42})
+	if !slices.Equal(defaultIDs, trace(settings)) {
+		t.Fatal("hot trace compatibility changed")
+	}
+	for _, pattern := range []AccessPattern{patternHot, patternUniform, patternDistinct} {
+		t.Run(string(pattern), func(t *testing.T) {
+			settings.AccessPattern = pattern
+			ids := trace(settings)
+			warmIDs := unique(ids)
+			plan := workloadPlan(pattern, ids, warmIDs)
+			if plan.TraceVersion != traceVersion || len(plan.TraceSHA256) != 64 || plan.Requests != 5000 || plan.RepeatRequests+plan.UniqueProfiles != 5000 || !slices.Equal(ids, trace(settings)) {
+				t.Fatalf("invalid trace plan %+v", plan)
+			}
+			for _, id := range ids {
+				if id < firstBenchmarkProfile || id > lastBenchmarkProfile {
+					t.Fatalf("invalid ID %d", id)
+				}
+			}
+			if pattern == patternDistinct && plan.RepeatRequests != 0 {
+				t.Fatal("distinct pattern repeated IDs")
+			}
+			if pattern == patternUniform && (plan.HotRequests < 15 || plan.HotRequests > 90) {
+				t.Fatalf("uniform draws biased to hot set: %+v", plan)
+			}
+			if pattern == patternHot && (plan.HotRequests < 3750 || plan.HotRequests > 4250) {
+				t.Fatalf("hot draws changed: %+v", plan)
+			}
+			if workloadPlan(pattern, trace(settings), warmIDs).TraceSHA256 != plan.TraceSHA256 {
+				t.Fatal("fingerprint changed on same sequence")
+			}
+			changed := settings
+			changed.Seed++
+			if workloadPlan(pattern, trace(changed), unique(trace(changed))).TraceSHA256 == plan.TraceSHA256 {
+				t.Fatal("different trace was not detected")
+			}
+		})
+	}
+}
+
+func TestDistinctProfileWorkloadReusesExactTraceAcrossPhases(t *testing.T) {
+	profiles := &fakeProfiles{cache: map[string]bool{}}
+	target := httptest.NewServer(profiles)
+	t.Cleanup(target.Close)
+	svc, err := New(target.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := (Settings{Requests: 100, Seed: 43, AccessPattern: patternDistinct, RateMode: rateUnlimited}).defaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, ok := svc.start(ctx, settings); !ok {
+		t.Fatal("not started")
+	}
+	svc.Wait()
+	run := svc.current()
+	if run.State != "done" || run.Completed != 400 || run.Total != 400 || run.WorkloadPlan == nil || run.WorkloadPlan.UniqueProfiles != 100 || run.WorkloadPlan.RepeatRequests != 0 {
+		t.Fatalf("invalid plan: %+v", run)
+	}
+	if len(run.Results) != 3 || run.Results[0].DBSelects != 100 || run.Results[1].DBSelects != 100 || run.Results[1].Hits != 0 || run.Results[2].DBSelects != 0 || run.Results[2].Hits != 100 {
+		t.Fatalf("different profile sequence: %+v", run.Results)
+	}
+	archive, ok := svc.archivedRun(run.ID)
+	if !ok || archive.WorkloadPlan == nil || *archive.WorkloadPlan != *run.WorkloadPlan {
+		t.Fatal("workload plan missing from archive")
 	}
 }

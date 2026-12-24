@@ -64,6 +64,7 @@ export function problemText(value: string, lang: Language): string {
     case 'run not found in history': return 'Прогон не найден в журнале';
     case 'invalid run ID': return 'Некорректный ID прогона';
     case 'Invalid benchmark run ID': return 'Некорректный ID прогона';
+    case 'access_pattern must be hot, uniform or distinct': return 'Выберите допустимый режим доступа к ключам';
     case 'benchmark already running': return 'Сравнение уже запущено';
     case 'Invalid demo profile ID': return 'Некорректный ID демо-профиля';
     case 'Profile dependency could not complete request': return 'Кэш или база данных не смогли обработать запрос';

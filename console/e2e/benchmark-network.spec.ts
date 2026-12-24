@@ -37,7 +37,7 @@ test('configures a WAN experiment from Russian UI and displays real results', as
   await expect(network.getByLabel(/Профили ↔ кэш/)).toHaveValue('4');
   await expect(network.getByLabel(/Профили ↔ БД/)).toHaveValue('60');
   await page.getByLabel('Запросов за этап').fill('240');
-  await page.getByLabel('Целевых запросов/с').fill('80');
+  await page.getByLabel('Целевой RPS').fill('80');
   const response=page.waitForResponse(r=>r.url().endsWith('/api/v1/benchmark/runs')&&r.request().method()==='POST');
   await page.getByRole('button',{name:'Сравнить режимы',exact:true}).click();
   expect((await response).status()).toBe(202);

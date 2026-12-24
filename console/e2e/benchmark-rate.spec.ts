@@ -13,7 +13,7 @@ test('switches fixed and unlimited dispatch while retaining the same workload an
   await page.getByRole('button',{name:'Русский',exact:true}).click();
   await page.getByRole('link',{name:'Тест кэша',exact:true}).click();
   const mode=page.getByLabel('Режим нагрузки');
-  const target=page.getByLabel('Целевых запросов/с');
+  const target=page.getByLabel('Целевой RPS');
   const start=page.getByRole('button',{name:'Сравнить режимы'});
   await expect(start).toBeEnabled();
   await page.getByLabel('Запросов за этап').fill('400');
@@ -83,6 +83,6 @@ test('switches fixed and unlimited dispatch while retaining the same workload an
   expect(await page.locator('body').evaluate(el=>el.scrollWidth)).toBeLessThanOrEqual(390);
   await page.getByRole('button',{name:'Переключить на английский'}).click();
   await expect(page.getByLabel('Rate mode')).toHaveValue('unlimited');
-  await expect(page.getByLabel('Target requests/s')).toBeDisabled();
+  await expect(page.getByLabel('Target RPS')).toBeDisabled();
   console.log(JSON.stringify(results.map(r=>({settings:r.settings,results:r.results}))));
 });
