@@ -76,14 +76,21 @@ func TestProfileReadPaths(t *testing.T) {
 		}
 		return w
 	}
-	baseline := run("/profiles/1?mode=direct", "direct", "1").Body.String()
-	if miss := run("/profiles/1?mode=cache", "miss", "1").Body.String(); miss != baseline || !cache.conditional {
-		t.Fatalf("cache fill must match DB and conditionally insert: %s", miss)
+	direct := run("/profiles/1?mode=direct", "direct", "1")
+	if direct.Header().Get("X-Profile-Cache-Key") != "" {
+		t.Fatal("direct request did not use a cache key")
+	}
+	baseline := direct.Body.String()
+	miss := run("/profiles/1?mode=cache", "miss", "1")
+	if miss.Body.String() != baseline || !cache.conditional || miss.Header().Get("X-Profile-Cache-Key") != "profile-demo:manual:1" {
+		t.Fatalf("cache fill must identify its manual key and conditionally insert: %s", miss.Body.String())
 	}
 	if hit := run("/profiles/1?mode=cache", "hit", "0").Body.String(); hit != baseline {
 		t.Fatal("cache hit mismatch")
 	}
-	run("/profiles/2?mode=cache&namespace=run-a", "miss", "1")
+	if w := run("/profiles/2?mode=cache&namespace=run-a", "miss", "1"); w.Header().Get("X-Profile-Cache-Key") != "" {
+		t.Fatal("benchmark namespaces must not be exposed")
+	}
 	run("/profiles/2?mode=cache&namespace=run-b", "miss", "1")
 	cache.conflict = true
 	run("/profiles/3?mode=cache&namespace=run-b", "miss", "1")
@@ -150,6 +157,9 @@ func TestOverviewNamespaceAndManualInvalidation(t *testing.T) {
 	}
 	basic := get("")
 	overview := get("&view=overview")
+	if basic.Header().Get("X-Profile-Cache-Key") != "profile-demo:manual:1" || overview.Header().Get("X-Profile-Cache-Key") != "profile-demo:manual:overview:1" {
+		t.Fatal("manual keys must correspond to the actual profile view")
+	}
 	if basic.Header().Get("X-Profile-Source") != "miss" || overview.Header().Get("X-Profile-Source") != "miss" || !strings.Contains(overview.Body.String(), "connections") || strings.Contains(basic.Body.String(), "connections") {
 		t.Fatal("view collision")
 	}

@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router';
-import { ArrowRight, BarChart3, Database, Play, Search, Server, Network, Monitor, Square, Gauge, LayoutDashboard, Pause } from 'lucide-react';
+import { Link, useSearchParams } from 'react-router';
+import { ArrowRight, BarChart3, Database, Play, Search, Server, Network, Monitor, Square, Gauge, LayoutDashboard, Pause, Users, MapPin, Activity } from 'lucide-react';
 import { api, message, send } from './api';
 import type { Config } from './api';
 import { Badge, Empty, Heading, Panel, Problem } from './ui';
 import { problemText, useI18n } from './i18n';
+import { isManualProfileKey, manualKeyLink } from './demo-key';
 import { PhasePlot } from './benchmark-plot';
 import { BenchmarkResults } from './benchmark-results';
 export { BenchmarkResults, resultWarnings } from './benchmark-results';
@@ -118,6 +119,24 @@ export function NetworkDiagram({network, change, disabled = false, run,topology,
     <p className="benchmark-network-foot"><Network size={15}/>{live ? t('Flow is illustrative, based on cumulative measured outcomes; dots are not individual packets.','Поток показан условно по накопленным наблюдаемым ответам; точки не являются отдельными пакетами.') : t('Configure the draft for the next run. Traffic is shown only during a measured phase.','Настройте следующий прогон. Поток показывается только на этапе измерения.')}</p>
   </section>;
 }
+function DemoProfileSummary({value,bodyBytes}:{value:unknown;bodyBytes:number}) {
+  const {t,locale}=useI18n();
+  if(!value||typeof value!=='object'||Array.isArray(value))return null;
+  const data=value as Record<string,unknown>;
+  const name=typeof data.full_name==='string'?data.full_name:undefined;
+  const city=typeof data.city==='string'?data.city:undefined;
+  const age=typeof data.age==='number'&&Number.isFinite(data.age)?data.age:undefined;
+  const connections=Array.isArray(data.connections)?data.connections.length:undefined;
+  const activity=data.activity&&typeof data.activity==='object'&&!Array.isArray(data.activity)?Object.values(data.activity):undefined;
+  const events=activity?.every(v=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=0)?(activity as number[]).reduce((sum,n)=>sum+n,0):undefined;
+  if(!name&&!city&&age===undefined&&connections===undefined&&events===undefined)return null;
+  return <section className="demo-profile-summary" aria-label={t('Actual profile response summary','Краткое содержание ответа профиля')}>
+    <div className="demo-profile-identity"><span aria-hidden="true">{name?.split(/\s+/).slice(0,2).map(s=>s[0]).join('').toUpperCase()||'P'}</span><div><b>{name??t('Demo profile','Тестовый профиль')}</b><small>{age!==undefined&&`${t('Age','Возраст')}: ${age.toLocaleString(locale)}`}{age!==undefined&&city?' · ':''}{city&&<><MapPin size={12} aria-hidden="true"/>{city}</>}</small></div></div>
+    {connections!==undefined&&<div><Users size={19} aria-hidden="true"/><strong>{connections.toLocaleString(locale)}</strong><small>{t('connections','связей')}</small></div>}
+    {events!==undefined&&<div><Activity size={19} aria-hidden="true"/><strong>{events.toLocaleString(locale)}</strong><small>{t('activity events','событий активности')}</small></div>}
+    <div><Database size={19} aria-hidden="true"/><strong>{(bodyBytes/1024).toLocaleString(locale,{maximumFractionDigits:2})}</strong><small>{t('KiB JSON body','КиБ тела JSON')}</small></div>
+  </section>;
+}
 export function AppliedNetwork({run}:{run:Run}) {
   const {t}=useI18n();
   const n=run.settings.network ?? localNetwork;
@@ -145,7 +164,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
   const [profileView, setProfileView] = useState<View>('overview');
   const [mode, setMode] = useState<'direct' | 'cache'>('cache');
   const [reading, setReading] = useState(false);
-  const [profile, setProfile] = useState<{ value: unknown; source: string; selects: string; view: View }>();
+  const [profile, setProfile] = useState<{ value: unknown; source: string; selects: string; view: View; id:number; bodyBytes:number; cacheKey?:string; region?:string }>();
   const [profileError, setProfileError] = useState('');
   const active = starting || run?.state === 'running';
   const measuredScenario: Scenario = run?.settings.scenario === 'replication' ? 'replication' : 'read';
@@ -236,7 +255,10 @@ export function BenchmarkPage({ config }: { config?: Config }) {
         const detail = await res.json().catch(() => ({})) as { error?: string };
         throw new Error(detail.error ?? `HTTP ${res.status}`);
       }
-      setProfile({ value: await res.json() as unknown, source: res.headers.get('X-Profile-Source') ?? 'unknown', selects: res.headers.get('X-DB-Queries') ?? '—', view: profileView });
+      const source=res.headers.get('X-Profile-Source')??'unknown';
+      const cacheKey=res.headers.get('X-Profile-Cache-Key');
+      const raw=await res.text();
+      setProfile({ value: JSON.parse(raw) as unknown, bodyBytes:new TextEncoder().encode(raw).length, source, selects: res.headers.get('X-DB-Queries') ?? '—', view: profileView, id:profileID, cacheKey:mode==='cache'&&(source==='hit'||source==='miss')&&isManualProfileKey(cacheKey)?cacheKey:undefined, region:topology?.regions.find(r=>r.role==='master')?.id });
     } catch (e) { setProfileError(message(e)); }
     finally { setReading(false); }
   }
@@ -303,7 +325,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
         </form>
         <p className="benchmark-note benchmark-profile-note">{t("Manual cache reads use their own namespace. Repeat a read to observe MISS → HIT. Inspection is disabled during comparison to keep database counts isolated.", "Ручные чтения используют отдельное пространство ключей. Повторите чтение для перехода MISS → HIT. Просмотр отключён во время сравнения для чистоты счётчиков БД.")}</p>
         {profileError && <Problem>{problemText(profileError, lang)}</Problem>}
-        {profile && <div className="benchmark-profile-result"><div className="row"><Badge label={sourceName(profile.source,t)} tone={profile.source === "hit" ? "good" : "neutral"} /><strong>{viewName(profile.view, t)}</strong><strong>{t("SQL SELECTs:","SQL SELECT:")} {profile.selects}</strong></div><pre>{JSON.stringify(profile.value, null, 2)}</pre></div>}
+        {profile && <div className="benchmark-profile-result"><div className="row"><Badge label={sourceName(profile.source,t)} tone={profile.source === "hit" ? "good" : "neutral"} /><strong>#{profile.id} · {viewName(profile.view, t)}</strong><strong>{t("SQL SELECTs:","SQL SELECT:")} {profile.selects}</strong>{manualKeyLink(profile.cacheKey,profile.region)&&<Link className="button subtle benchmark-inspect-key" to={manualKeyLink(profile.cacheKey,profile.region)!}>{t('Inspect cached key','Открыть ключ в кэше')}<ArrowRight size={14} aria-hidden="true"/></Link>}</div><DemoProfileSummary value={profile.value} bodyBytes={profile.bodyBytes}/><details className="profile-raw-json"><summary>{t('Complete JSON response','Полный JSON-ответ')}</summary><pre tabIndex={0} role="region" aria-label={t('Profile JSON response','JSON-ответ профиля')}>{JSON.stringify(profile.value, null, 2)}</pre></details></div>}
       </details>
     </>}
   </div>;

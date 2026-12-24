@@ -97,7 +97,7 @@ func (s *Server) benchmark(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	for _, name := range []string{"X-Profile-Source", "X-DB-Queries"} {
+	for _, name := range []string{"X-Profile-Source", "X-DB-Queries", "X-Profile-Cache-Key"} {
 		if value := res.Header.Get(name); value != "" {
 			w.Header().Set(name, value)
 		}

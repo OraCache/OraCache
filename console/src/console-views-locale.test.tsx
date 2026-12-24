@@ -108,3 +108,23 @@ it('keeps queue values and missing/ambiguous observations distinct and tied to t
   expect(view(<ReplicationProbeOverview loading={false} regionCount={1}/>)).toContain('минимум с двумя регионами');
   expect(view(<ReplicationProbeOverview loading={false} run={base}/>)).toContain(`archive=${base.id}`);
 });
+
+it('prefills only a synthetic manual profile key and distinguishes verified local region agreement', async()=>{
+  const { isManualProfileKey,manualKeyLink }=await import('./demo-key');
+  const {comparisonSummary}=await import('./data');
+  expect(isManualProfileKey('profile-demo:manual:overview:10000')).toBe(true);
+  expect(isManualProfileKey('profile-demo:manual:42')).toBe(true);
+  for(const key of ['profile-demo:manual:10001','profile-demo:run-a:42','profile-demo:manual:0','profile-demo:manual:01','private:user:key','profile-demo:manual:1\n'])expect(isManualProfileKey(key)).toBe(false);
+  expect(manualKeyLink('profile-demo:manual:42','region-a')).toBe('/data?demoKey=profile-demo%3Amanual%3A42&region=region-a');
+  expect(manualKeyLink('private:user:key')).toBeUndefined();
+  const keyPage=view(<DataPage {...empty}/>,'ru','/data?demoKey=profile-demo%3Amanual%3Aoverview%3A42');
+  expect(keyPage).toContain('Тестовый ключ профиля');expect(keyPage).toContain('value="profile-demo:manual:overview:42"');
+  expect(view(<DataPage {...empty}/>,'ru','/data?demoKey=private%3Auser%3Akey')).not.toContain('private:user:key');
+  const observed=(region:string,rev='18446744073709551615',sha256='a'.repeat(64))=>({region,rev,sha256,status:'GET_STATUS_HIT',served_by:{region},observed:'2026-12-24T00:00:00Z'});
+  expect(comparisonSummary([observed('a'),observed('b')])).toMatchObject({state:'same',observed:2,hits:2,revision:'18446744073709551615'});
+  expect(comparisonSummary([observed('a'),observed('b','2')])).toMatchObject({state:'different'});
+  expect(comparisonSummary([observed('a'),observed('b',undefined,'b'.repeat(64))])).toMatchObject({state:'different'});
+  expect(comparisonSummary([observed('a'),{...observed('b'),served_by:{region:'a',failover:true}}])).toMatchObject({state:'incomplete',observed:1});
+  expect(comparisonSummary([observed('a'),{...observed('b'),status:'GET_STATUS_MISS'}])).toMatchObject({state:'different',misses:1});
+  expect(comparisonSummary([observed('a')])).toMatchObject({state:'single'});
+});

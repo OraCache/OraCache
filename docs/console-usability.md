@@ -104,3 +104,16 @@ structured table provides sorting, filtering, scoped links and pagination while
 retaining every discovered direction. The display is supported by [Prometheus
 instant-query semantics](https://prometheus.io/docs/prometheus/latest/querying/api/#instant-queries),
 not a claim that query time equals the original scrape time.
+
+## Profile inspection and local cache evidence
+A successful cache-aside manual HTTP response carries its exact synthetic
+`X-Profile-Cache-Key` (only the manual namespace, never timed run namespaces or
+direct SQL responses). The console's profile inspector links that key into the
+Data Explorer. The validated deep link prefills an existing synthetic key; it
+never executes an automatic read or writes and does not place arbitrary cache
+keys in URLs. The subsequent GET reads the actual cache and may return MISS if
+the entry expired. The regional comparison separately reports confirmed local
+GET responses, status, observed revision, exact SHA-256 and serving Storage Node.
+Matching local observations are not an atomic global snapshot. Changing the key
+clears old actionable results; the value viewer formats a bounded JSON display
+without mutating the raw bytes, exact numeric lexemes or binary exports.

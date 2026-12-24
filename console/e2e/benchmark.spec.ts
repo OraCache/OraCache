@@ -35,7 +35,8 @@ test('reads actual profiles and compares two reproducible workloads', async ({ p
   await read.click();
   await expect(profile.getByText('direct', { exact: true })).toBeVisible();
   await expect(profile.getByText('SQL SELECTs: 1')).toBeVisible();
-  const directPayload = JSON.parse(await profile.locator('pre').innerText()) as { city: string; connections?: unknown; activity?: unknown };
+  await profile.getByText('Complete JSON response',{exact:true}).click();
+  const directPayload = JSON.parse((await profile.locator('pre').textContent())!) as { city: string; connections?: unknown; activity?: unknown };
   expect(directPayload.connections).toBeDefined();
   expect(directPayload.activity).toBeDefined();
   // Repost the same city to clear both manual cache views, without changing the sample data.
@@ -48,11 +49,11 @@ test('reads actual profiles and compares two reproducible workloads', async ({ p
   await read.click();
   await expect(profile.getByText('miss', { exact: true })).toBeVisible();
   await expect(profile.getByText('SQL SELECTs: 1')).toBeVisible();
-  expect(JSON.parse(await profile.locator('pre').innerText())).toEqual(directPayload);
+  expect(JSON.parse((await profile.locator('pre').textContent())!)).toEqual(directPayload);
   await read.click();
   await expect(profile.getByText('hit', { exact: true })).toBeVisible();
   await expect(profile.getByText('SQL SELECTs: 0')).toBeVisible();
-  expect(JSON.parse(await profile.locator('pre').innerText())).toEqual(directPayload);
+  expect(JSON.parse((await profile.locator('pre').textContent())!)).toEqual(directPayload);
   if (capture) await page.screenshot({ path: join(capture, 'profile-hit.png'), fullPage: true });
 
   await page.getByLabel('Requests / phase').fill('400');

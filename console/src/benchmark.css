@@ -676,3 +676,20 @@
 .archive-chart+.pg-work-panel,.history-detail>.pg-work-panel {border:1px solid var(--line);border-radius:7px;background:var(--panel);}
 @media(max-width:780px){.pg-work-grid {grid-template-columns:1fr;}.pg-work-panel{padding:12px;}}
 @media(prefers-reduced-motion:reduce){.pg-work-rail i{transition:none;}}
+.demo-profile-summary{display:grid;grid-template-columns:minmax(0,1.4fr) repeat(3,minmax(0,1fr));border:1px solid var(--line);border-radius:8px;background:var(--canvas);}
+.demo-profile-summary>div{display:grid;align-content:center;justify-items:start;gap:4px;padding:12px;min-width:0;}
+.demo-profile-summary>div+div{border-left:1px solid var(--line-soft);}
+.demo-profile-summary>div>svg{color:var(--accent);}
+.demo-profile-summary strong{font-size:21px;line-height:1;font-variant-numeric:tabular-nums;}
+.demo-profile-summary small{font-size:11px;color:var(--muted);overflow-wrap:anywhere;}
+.demo-profile-summary .demo-profile-identity{display:flex;align-items:center;gap:10px;}
+.demo-profile-identity>span{display:grid;place-items:center;flex:none;width:42px;height:42px;border-radius:8px;background:var(--accent-wash);border:1px solid var(--accent-line);font-weight:750;color:var(--accent);}
+.demo-profile-identity>div{min-width:0;display:grid;gap:4px;}
+.demo-profile-identity b{font-size:15px;overflow-wrap:anywhere;}
+.demo-profile-identity small{display:flex;align-items:center;gap:3px;flex-wrap:wrap;}
+.profile-raw-json{border:1px solid var(--line);border-radius:7px;}
+.profile-raw-json summary{padding:10px 12px;cursor:pointer;font-size:12px;font-weight:650;}
+.profile-raw-json[open] summary{border-bottom:1px solid var(--line-soft);}
+.profile-raw-json pre{border:0;border-radius:0 0 7px 7px;}
+.benchmark-inspect-key{margin-left:auto;}
+@media(max-width:700px){.demo-profile-summary{grid-template-columns:repeat(2,minmax(0,1fr));}.demo-profile-summary .demo-profile-identity{grid-column:1/-1;border-bottom:1px solid var(--line-soft);}.demo-profile-summary>div:nth-child(2){border-left:0;}.demo-profile-summary>div:nth-child(n+4){border-top:1px solid var(--line-soft);border-left:0;}.benchmark-inspect-key{margin-left:0;}}

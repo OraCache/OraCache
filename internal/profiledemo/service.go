@@ -253,6 +253,11 @@ func (s *service) profile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("X-Profile-Source", source)
+	// The operator can inspect the exact synthetic manual key. Do not expose
+	// per-run namespaces or add header work to measured benchmark requests.
+	if ns == "manual" && mode == "cache" {
+		w.Header().Set("X-Profile-Cache-Key", cacheKey(ns, id, v))
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(payload)
 }

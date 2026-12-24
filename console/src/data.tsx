@@ -1,10 +1,12 @@
 import { problemText, statusText, useI18n } from './i18n';
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
+import { Link, useSearchParams } from 'react-router';
 import { ArrowLeftRight, Braces, Clipboard, Database, Download, FileCode2, KeyRound, Layers3, MapPin, Pencil, Play, Plus, Search, Trash2 } from 'lucide-react';
 import type { ClusterProps } from './cluster';
 import { ApiError, message, send } from './api';
 import { Badge, bytes, clock, Details, Empty, Heading, Panel, Problem } from './ui';
 import { decodeBase64, detect, encodeValue, formatJSON, present, revision } from './value';
+import { isManualProfileKey } from './demo-key';
 import './console-views.css';
 import type { Format } from './value';
 
@@ -21,7 +23,7 @@ interface Result {
   readonly items?: readonly Result[];
 }
 interface Call { readonly transport: string; readonly duration_ms: number; readonly result: Result }
-interface Comparison {
+export interface Comparison {
   readonly region: string;
   readonly status?: string;
   readonly rev?: string;
@@ -35,14 +37,40 @@ interface Comparison {
 const statusLabel = (status: string | undefined) => status?.replace(/^(GET|PUT|DELETE)_STATUS_/, '') ?? 'UNSPECIFIED';
 const isHit = (result: Result | undefined) => statusLabel(result?.status) === 'HIT';
 const formats: readonly Format[] = ['JSON', 'Text', 'Base64', 'Hex', 'Profile'];
+export function comparisonSummary(items:readonly Comparison[]) {
+  const local=(item:Comparison)=>!item.error&&item.served_by?.region===item.region&&!item.served_by.failover;
+  const hits=items.filter(item=>local(item)&&statusLabel(item.status)==='HIT'&&!!item.rev&&!!item.sha256);
+  const misses=items.filter(item=>local(item)&&statusLabel(item.status)==='MISS');
+  const revisions=new Set(hits.map(item=>item.rev));
+  const hashes=new Set(hits.map(item=>item.sha256));
+  const complete=hits.length+misses.length===items.length;
+  const state:'single'|'different'|'incomplete'|'same'|'all-miss'=items.length<2?'single':revisions.size>1||hashes.size>1||hits.length>0&&misses.length>0?'different':!complete?'incomplete':hits.length===items.length?'same':misses.length===items.length?'all-miss':'incomplete';
+  return {state,observed:hits.length+misses.length,hits:hits.length,misses:misses.length,total:items.length,revision:hits.length>0&&revisions.size===1?hits[0]?.rev:undefined,identicalBytes:hits.length>1&&hashes.size===1};
+}
+function RegionalComparisonSummary({items,keyName}:{items:readonly Comparison[];keyName:string}) {
+  const {t}=useI18n();
+  const stats=comparisonSummary(items);
+  const labels={single:t('Single region observed','Наблюдается один регион'),different:t('Observed responses differ','Наблюдаемые ответы различаются'),incomplete:t('Incomplete local observations','Не все регионы подтверждены'),same:t('Same revision and bytes','Ревизия и байты совпадают'), 'all-miss':t('All local reads returned MISS','Все локальные чтения: MISS')};
+  return <div className="compare-summary" data-state={stats.state}>
+    <small>{keyName}</small><Badge label={labels[stats.state]} tone={stats.state==='same'?'good':stats.state==='different'?'warn':'neutral'}/>
+    <div><b>{stats.observed}/{stats.total}</b><span>{t('confirmed local responses','подтверждённых локальных ответов')}</span></div>
+    <div className="compare-summary-counts"><span>HIT <b>{stats.hits}</b></span><span>MISS <b>{stats.misses}</b></span><span>{t('Other / unknown','Другие / неизвестно')} <b>{stats.total-stats.observed}</b></span></div>
+    {stats.state==='same'&&stats.revision&&<small>{t('Revision','Ревизия')} {stats.revision}</small>}
+    <p>{t('Independent local-only reads at their observation times, not an atomic global snapshot.','Независимые локальные чтения в моменты замеров, не атомарный глобальный снимок.')}</p>
+  </div>;
+}
+
 
 export function DataPage({ config }: ClusterProps) {
   const { t, lang, locale } = useI18n();
   const tabNames = { Value: t('Value', 'Значение'), Metadata: t('Metadata', 'Метаданные'), Raw: t('Raw', 'Байты') };
   const formatName = (item: Format) => item === 'Text' ? t('Text', 'Текст') : item === 'Profile' ? t('Profile', 'Профиль') : item;
-  const [regionValue, setRegion] = useState('');
-  const region = regionValue || config?.regions[0]?.id || '';
-  const [key, setKey] = useState('');
+  const [params]=useSearchParams();
+  const requestedKey=params.get('demoKey');
+  const prefilled=isManualProfileKey(requestedKey)?requestedKey:undefined;
+  const [regionValue, setRegion] = useState(params.get('region')??'');
+  const region = config?.regions.some(item=>item.id===regionValue)?regionValue:config?.regions[0]?.id??'';
+  const [key, setKey] = useState(prefilled??'');
   const [active, setActive] = useState('');
   const [prefix, setPrefix] = useState('');
   const [known, setKnown] = useState<readonly string[]>([]);
@@ -86,9 +114,10 @@ export function DataPage({ config }: ClusterProps) {
   };
   const invoke = (method: string, body: unknown): Promise<Call> => send(`/data/${method}?region=${encodeURIComponent(region)}`, body);
   const remember = (item: string) => setKnown(old => [item, ...old.filter(previous => previous !== item)].slice(0, 80));
-  const clear = () => {
-    setResult(undefined); setCall(undefined); setVersions([]); setComparison([]); setDiff(undefined); setPrior('');
+  const clearValue = () => {
+    setResult(undefined); setCall(undefined); setVersions([]); setDiff(undefined); setPrior('');
   };
+  const clear = () => { clearValue(); setComparison([]); };
   const choose = async (next: Format, data: string): Promise<void> => {
     const output = next === 'Profile' ? await send<{ shown: string }>('/profile/decode', { data }) : { shown: present(data, next) };
     setValue(output.shown); setFormat(next);
@@ -96,8 +125,8 @@ export function DataPage({ config }: ClusterProps) {
   const read = async (selected: string, selectedRev = rev): Promise<void> => {
     const normalized = selected;
     if (!normalized) throw new Error(t("Enter a cache key.", "Введите ключ кэша."));
-    if (active !== normalized) clear();
-    setKey(normalized); setActive(normalized); setEdit(false); setTab('Value');
+    if(normalized!==key)clear();else clearValue();
+    setValue(''); setKey(normalized); setActive(normalized); setEdit(false); setTab('Value');
     const next = await invoke('get', { key: normalized, rev: revision(selectedRev || '0'), include_retained_revs: true });
     const response = next.result;
     remember(normalized); setCall(next); setResult(response);
@@ -114,7 +143,7 @@ export function DataPage({ config }: ClusterProps) {
     const next = await invoke('put', { key: target, data, ...(expected ? { expected_rev: revision(expected) } : {}) });
     setCall(next);
     if (statusLabel(next.result.status) === 'OK') {
-      setRev('');
+      setComparison([]); setRev('');
       try { await read(target, ''); }
       finally { setCall(next); setEdit(false); }
     }
@@ -123,7 +152,7 @@ export function DataPage({ config }: ClusterProps) {
     const target = key;
     const selected = revision(rev || '0');
     const next = await invoke('delete', { key: target, rev: selected });
-    setCall(next);
+    setCall(next); setComparison([]);
     try { await read(target, ''); }
     finally { setRev(''); setCall(next); }
   };
@@ -146,6 +175,9 @@ export function DataPage({ config }: ClusterProps) {
   };
   const changeKey = (next: string) => {
     setKey(next); setComparison([]); setDiff(undefined);
+    // Never leave an old value/revision actionable under a different key.
+    // An unbound new-key draft remains editable while its name is entered.
+    if(active&&next!==active){clear();setActive('');setValue('');setEdit(false);setExpected('');setRev('');}
   };
   const batchRun = (method: 'batch-get' | 'batch-put') => withAction(async () => {
     const items: unknown = JSON.parse(batchInput);
@@ -157,14 +189,15 @@ export function DataPage({ config }: ClusterProps) {
   return <>
     <Heading icon={<Database size={28} />} title={t("Data Explorer", "Данные кэша")} caption={t("Inspect cached bytes, retained revisions and regional responses", "Значения ключей, сохранённые ревизии и ответы регионов")}
       action={<button onClick={() => setBatch(!batch)}><Layers3 size={16} />{batch ? t("Close Batch", "Закрыть панель") : t("Batch operations", "Пакетные операции")}</button>} />
+    {prefilled&&key===prefilled&&!result&&<div className="manual-key-notice"><KeyRound size={18} aria-hidden="true"/><div><b>{t('Synthetic profile key','Тестовый ключ профиля')}</b><p>{t('The key is prefilled from an actual manual cache response. Press GET to read it; the entry may have expired since that response.','Ключ заполнен по фактическому ручному ответу кэша. Нажмите GET: с момента ответа запись могла истечь.')}</p></div><Link className="button" to="/benchmark?scenario=read">{t('Back to benchmark','К тесту кэша')}</Link></div>}
     <form className="data-toolbar" onSubmit={e => { e.preventDefault(); void withAction(() => read(key)); }}>
-      <label>{t("Region", "Регион")}<select value={region} disabled={busy} onChange={e => { setRegion(e.target.value); clear(); setValue(''); setEdit(false); }}>
+      <label>{t("Region", "Регион")}<select value={region} disabled={busy} onChange={e => { setRegion(e.target.value); clear(); setActive(''); setValue(''); setExpected(''); setEdit(false); }}>
         {config?.regions.map(item => <option key={item.id}>{item.id}</option>)}</select></label>
       <label className="key-field">{t("Cache key", "Ключ кэша")}<div className="search-input"><Search size={17} /><input ref={input} placeholder={t("Enter a key, e.g. profile:42", "Введите ключ, например profile:42")} value={key} onChange={e => changeKey(e.target.value)} disabled={busy} /></div></label>
       <label className="rev-field">{t("Revision", "Ревизия")}<input inputMode="numeric" placeholder={t("Latest", "Последняя")} value={rev} onChange={e => setRev(e.target.value)} disabled={busy} /></label>
       <div className="row data-actions">
-        <button type="button" className="primary" disabled={busy || !write} onClick={() => { clear(); setKey(''); setActive(''); setValue(''); setExpected('0'); setRev(''); setEdit(true); setTab('Value'); input.current?.focus(); }}><Plus size={17} />{t("Create Key", "Создать ключ")}</button>
-        <button type="submit" disabled={busy || !region || !key}><Play size={15} />GET</button>
+        <button type="button" className={write?'primary':undefined} disabled={busy || !write} onClick={() => { clear(); setKey(''); setActive(''); setValue(''); setExpected('0'); setRev(''); setEdit(true); setTab('Value'); input.current?.focus(); }}><Plus size={17} />{t("Create Key", "Создать ключ")}</button>
+        <button type="submit" className={!write?'primary':undefined} disabled={busy || !region || !key}><Play size={15} />GET</button>
         <button type="button" disabled={busy || !write || !key} onClick={() => {
           if (!edit) { setEdit(true); setTab('Value'); }
           else void withAction(put);
@@ -247,14 +280,14 @@ export function DataPage({ config }: ClusterProps) {
           <button disabled={busy || !prior || !isHit(result)} onClick={() => void withAction(compareVersions)}>{t("Compare", "Сравнить")}</button></div>}
         </Panel>
         <Panel title={t("Regional Comparison", "Сравнение регионов")} icon={<ArrowLeftRight size={17} />}>
-          {comparison.length === 0 ? <Empty>{t("Compare a key using independent local-only reads.", "Сравните ключ запросами на чтение в каждом регионе без перенаправления.")}</Empty> : <ul className="comparison-list">
+          {comparison.length === 0 ? <Empty>{t("Compare a key using independent local-only reads.", "Сравните ключ запросами на чтение в каждом регионе без перенаправления.")}</Empty> : <><RegionalComparisonSummary items={comparison} keyName={key}/><ul className="comparison-list">
             {comparison.map(item => <li key={item.region}><div className="comparison-head"><MapPin size={15} /><strong>{item.region}</strong><Badge label={item.error ? 'Unavailable' : statusLabel(item.status)} />
-              {item.latest_rev && item.latest_rev !== '0' && <span className="pill">v{item.latest_rev}</span>}</div>
+              {item.rev && item.rev !== '0' && <span className="pill">v{item.rev}</span>}</div>
               <details className="region-observation"><summary>{item.error ? t("Read error", "Ошибка чтения") : t("Observation details", "Подробности замера")}</summary><Details rows={item.error ? [[t("Error", "Ошибка"), item.error]] : [
-                [t("Revision", "Ревизия"), item.latest_rev ?? item.rev], [t("Size", "Размер"), bytes(item.bytes, locale)], ['SHA-256', item.sha256 ? <code title={item.sha256}>{item.sha256.slice(0, 12)}…</code> : '—'],
-                [t("Served by", "Ответил узел"), item.served_by?.instance], [t("Observed", "Время замера"), clock(item.observed, locale)],
+                [t("Revision", "Ревизия"), item.rev], [t("Latest revision", "Последняя ревизия"), item.latest_rev], [t("Size", "Размер"), bytes(item.bytes, locale)], ['SHA-256', item.sha256 ? <code className="break">{item.sha256}</code> : '—'],
+                [t("Served by", "Ответил узел"), item.served_by?.instance?<Link to={'/nodes?'+new URLSearchParams({region:item.region,q:item.served_by.instance})}>{item.served_by.instance}</Link>:undefined], [t("Observed", "Время замера"), clock(item.observed, locale)],
               ]} /></details></li>)}
-          </ul>}
+          </ul></>}
         </Panel>
       </aside>
     </div>
@@ -271,7 +304,11 @@ export function DataPage({ config }: ClusterProps) {
 }
 
 function CodeValue({ value, json }: { value: string; json?: boolean }) {
-  return <pre className="code-view">{value.split('\n').map((line, i) => <span key={i} className="code-line">
+  // Pretty-print only the displayed, bounded JSON; preserve the actual bytes
+  // and numeric lexemes for copying, editing, exact revisions and downloads.
+  const {t}=useI18n();
+  const shown=useMemo(()=>{if(!json||value.length>65536)return value;try{return formatJSON(value);}catch{return value;}},[json,value]);
+  return <pre className="code-view" tabIndex={0} role="region" aria-label={t('Cached value display','Представление значения кэша')}>{shown.split('\n').map((line, i) => <span key={i} className="code-line">
     <span className="line-number" aria-hidden="true">{i + 1}</span><span>{json ? colorJSON(line) : line}</span>
   </span>)}</pre>;
 }

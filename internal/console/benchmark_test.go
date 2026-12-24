@@ -47,6 +47,7 @@ func TestBenchmarkProxyBoundary(t *testing.T) {
 		}
 		w.Header().Set("X-Profile-Source", "hit")
 		w.Header().Set("X-DB-Queries", "0")
+		w.Header().Set("X-Profile-Cache-Key", "profile-demo:manual:overview:1")
 		respond(w, 200, map[string]int{"id": 1})
 	}))
 	defer profiles.Close()
@@ -68,7 +69,7 @@ func TestBenchmarkProxyBoundary(t *testing.T) {
 		return rec
 	}
 	rec := invoke(http.MethodGet, "/api/v1/benchmark/profiles/1?mode=cache&view=overview&namespace=evil&other=bad", "", 200)
-	if rec.Header().Get("X-Profile-Source") != "hit" || rec.Header().Get("X-DB-Queries") != "0" {
+	if rec.Header().Get("X-Profile-Source") != "hit" || rec.Header().Get("X-DB-Queries") != "0" || rec.Header().Get("X-Profile-Cache-Key") != "profile-demo:manual:overview:1" {
 		t.Fatal("cache headers lost")
 	}
 	invoke(http.MethodGet, "/api/v1/benchmark/profiles/1?mode=bad", "", 400)
