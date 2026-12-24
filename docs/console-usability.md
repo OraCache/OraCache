@@ -117,3 +117,17 @@ GET responses, status, observed revision, exact SHA-256 and serving Storage Node
 Matching local observations are not an atomic global snapshot. Changing the key
 clears old actionable results; the value viewer formats a bounded JSON display
 without mutating the raw bytes, exact numeric lexemes or binary exports.
+
+## Local defence-ready report
+Completed, cancelled or errored measurements can be exported from the current
+benchmark or the exact run journal as a self-contained, localized HTML document.
+It contains the measured comparison charts, absolute metrics, frozen setup and
+routing topology, request-sequence digest, actual post-ACK replication outcomes,
+interval data, explicit validity warnings and the full exact run JSON. No
+relative speedup is presented if a run is incomplete or counter-inconsistent;
+a slower measured cache remains visible. The document has no scripts or external
+assets, uses a restrictive CSP, and escapes all dynamic content. Printing uses
+[print-specific CSS](https://developer.mozilla.org/en-US/docs/Web/CSS/Guides/Media_queries/Printing)
+for a readable A4 summary; the full raw record and expandable detailed intervals
+remain in the HTML. The browser creates a temporary Blob URL only when the
+operator requests a download. This does not publish or upload the report.

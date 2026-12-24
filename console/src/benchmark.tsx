@@ -10,6 +10,7 @@ import { PhasePlot } from './benchmark-plot';
 import { BenchmarkResults } from './benchmark-results';
 export { BenchmarkResults, resultWarnings } from './benchmark-results';
 import { RunJournal } from './benchmark-history';
+import { ReportButton } from './benchmark-report';
 import { patterns, patternName, patternRule, WorkloadPlanSummary, type AccessPattern, type WorkloadPlan } from './benchmark-workload';
 import type { PGWork } from './benchmark-pgwork';
 import { CacheTopologyBlock, ReplicationMonitor, type BenchmarkTopology, type ReplicationResult, type WriteAck } from './benchmark-topology';
@@ -273,7 +274,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
   const draft: Run = {state:'idle',phase:'idle',completed:0,total:0,results:[],settings:{...settings,scenario}};
   const diagram=<NetworkDiagram network={settings.network??localNetwork} run={observedRun} topology={currentTopology} scenario={scenario} change={network=>setSettings(s=>({...s,network}))} disabled={active}/>;
   return <div className="stack benchmark-page">
-    <Heading title={t("Cache Benchmark", "Тестирование кэша")} caption={t('PostgreSQL and OraCache on the same HTTP workload','PostgreSQL и OraCache под одинаковой HTTP-нагрузкой')} icon={<BarChart3 size={24} />} action={enabled&&<RunJournal current={run}/>}/>
+    <Heading title={t("Cache Benchmark", "Тестирование кэша")} caption={t('PostgreSQL and OraCache on the same HTTP workload','PostgreSQL и OraCache под одинаковой HTTP-нагрузкой')} icon={<BarChart3 size={24} />} action={enabled&&<><ReportButton run={observedRun}/><RunJournal current={run}/></>}/>
     {!enabled ? <Panel title={t("Profile demo environment", "Демонстрационный стенд профилей")}><Empty>{config ? t('Benchmark services are not configured. Launch the profile demo stack to enable this page.', 'Сервисы тестирования не настроены. Запустите демонстрационный стенд профилей.') : t('Waiting for console configuration…', 'Ожидание конфигурации консоли…')}</Empty></Panel> : <>
       <div className="bench-launch">
         <div className="bench-experiment" role="group" aria-label={t('Experiment','Эксперимент')}>

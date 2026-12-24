@@ -5,6 +5,7 @@ import { useQuery } from './api';
 import type { Result, Run } from './benchmark';
 import type { Metric } from './benchmark-plot';
 import { BenchmarkResults } from './benchmark-results';
+import { ReportButton } from './benchmark-report';
 import { PhaseTimeline } from './benchmark-timeline';
 import { ReplicationTrace } from './benchmark-replication-trace';
 import { patternName, WorkloadPlanSummary } from './benchmark-workload';
@@ -113,6 +114,7 @@ function ArchivedDetail({run}:{run:Run}) {
   const ms=t('ms','мс');
   const value=(n:number|undefined)=>n===undefined?'—':num(locale,n)+` ${ms}`;
   if(scenario(run)==='read')return <>
+    <div className="row"><ReportButton run={run}/></div>
     {run.error&&<Problem>{problemText(run.error,lang)}</Problem>}
     {run.workload_plan&&<WorkloadPlanSummary plan={run.workload_plan}/>}
     {run.series&&run.series.length>0&&<section className="archive-chart"><label>{t('Timeline metric','Показатель динамики')}<select value={metric} onChange={event=>setMetric(event.target.value as Metric)}>
@@ -123,6 +125,7 @@ function ArchivedDetail({run}:{run:Run}) {
   </>;
   const ack=run.write_ack;
   return <>
+    <div className="row"><ReportButton run={run}/></div>
     {run.error&&<Problem>{problemText(run.error,lang)}</Problem>}
     {ack&&<div className="archive-repl-ack"><span>{t('Master ACK','ACK master')} <strong>{ack.success} / {ack.attempted}</strong></span><span>p50 <strong>{value(ack.success?ack.p50_ms:undefined)}</strong></span><span>p95 <strong>{value(ack.success?ack.p95_ms:undefined)}</strong></span><span>p99 <strong>{value(ack.success?ack.p99_ms:undefined)}</strong></span></div>}
     {!!run.write_observations?.length&&<div className="archive-chart"><ReplicationTrace run={run}/></div>}
