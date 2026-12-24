@@ -31,6 +31,32 @@ type ReplicationStats struct {
 	P99MS      float64 `json:"p99_ms"`
 }
 
+// DeliveryState describes the outcome of an individual local slave verification.
+type DeliveryState string
+
+const (
+	deliveryNotAttempted DeliveryState = "not_attempted"
+	deliveryConfirmed    DeliveryState = "delivered"
+	deliveryMismatch     DeliveryState = "mismatch"
+	deliveryTimeout      DeliveryState = "timeout"
+)
+
+// DeliveryObservation preserves an actual verification outcome. ObservedMS is
+// present only for a matching version/payload served locally by the slave.
+type DeliveryObservation struct {
+	Region     string        `json:"region"`
+	State      DeliveryState `json:"state"`
+	ObservedMS *float64      `json:"observed_ms,omitempty"`
+}
+
+// WriteObservation identifies a synthetic write by ordinal, not cache key or payload.
+type WriteObservation struct {
+	Number     int                   `json:"number"`
+	AckMS      *float64              `json:"ack_ms,omitempty"`
+	AckOK      bool                  `json:"ack_ok"`
+	Deliveries []DeliveryObservation `json:"deliveries"`
+}
+
 func percentiles(v []float64) (float64, float64, float64) {
 	sort.Float64s(v)
 	return percentile(v, 50), percentile(v, 95), percentile(v, 99)
@@ -74,6 +100,10 @@ func (s *Service) replicate(ctx context.Context, settings Settings, namespace st
 		key := fmt.Sprintf("%s-repl-%d", namespace, n)
 		payload := []byte(key)
 		ack.Attempted++
+		observation := WriteObservation{Number: n + 1, Deliveries: make([]DeliveryObservation, len(slaves))}
+		for i, region := range slaves {
+			observation.Deliveries[i] = DeliveryObservation{Region: region, State: deliveryNotAttempted}
+		}
 		start := time.Now()
 		call, cancel := context.WithTimeout(ctx, 5*time.Second)
 		put, e := clients[master].Put(call, &pb.PutRequest{Key: key, Data: payload, Hints: &pb.RoutingHints{LocalOnly: true, PreferRegion: master}})
@@ -83,7 +113,10 @@ func (s *Service) replicate(ctx context.Context, settings Settings, namespace st
 			ack.Errors++
 		} else {
 			ack.Success++
-			ackValues = append(ackValues, float64(at.Sub(start))/float64(time.Millisecond))
+			ackMS := milliseconds(at.Sub(start))
+			observation.AckOK = true
+			observation.AckMS = &ackMS
+			ackValues = append(ackValues, ackMS)
 			var wg sync.WaitGroup
 			for i, region := range slaves {
 				wg.Add(1)
@@ -100,15 +133,20 @@ func (s *Service) replicate(ctx context.Context, settings Settings, namespace st
 						if err == nil && got.GetStatus() == pb.GetStatus_GET_STATUS_HIT {
 							if got.GetServedBy().GetRegion() != region || got.GetServedBy().GetFailover() || got.GetRev() != put.GetRev() || !bytes.Equal(got.GetData(), payload) {
 								r.Mismatches++
+								observation.Deliveries[i].State = deliveryMismatch
 							} else {
 								r.Delivered++
-								lags[i] = append(lags[i], float64(time.Since(at))/float64(time.Millisecond))
+								observedMS := milliseconds(time.Since(at))
+								observation.Deliveries[i].State = deliveryConfirmed
+								observation.Deliveries[i].ObservedMS = &observedMS
+								lags[i] = append(lags[i], observedMS)
 							}
 							return
 						}
 						select {
 						case <-probe.Done():
 							r.Timeouts++
+							observation.Deliveries[i].State = deliveryTimeout
 							return
 						case <-time.After(20 * time.Millisecond):
 						}
@@ -125,6 +163,7 @@ func (s *Service) replicate(ctx context.Context, settings Settings, namespace st
 		a := ack
 		s.run.WriteAck = &a
 		s.run.ReplicationResults = append([]ReplicationStats{}, results...)
+		s.run.WriteObservations = append(s.run.WriteObservations, observation)
 		s.run.Completed = n + 1
 		s.mu.Unlock()
 	}

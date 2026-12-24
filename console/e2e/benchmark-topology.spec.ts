@@ -56,17 +56,46 @@ test('renders actual topology and measures real replication with independent RTT
   await page.keyboard.press('Escape');
   await expect(dialog).not.toBeVisible();
   await expect(cache).toBeFocused();
+  await page.getByRole('button',{name:'Чтения профилей',exact:true}).click();
   const startRead=page.getByRole('button',{name:'Сравнить режимы'});
   await expect(startRead).toBeEnabled();
-  await page.getByLabel('Запросов за этап').fill('100');
+  await page.getByLabel('Запросов за этап').fill('120');
+  await page.getByLabel('Режим нагрузки').selectOption('fixed');
+  await page.getByLabel('Целевых запросов/с').fill('30');
   await startRead.click();
+  const timeline=page.locator('.phase-timeline');
+  await expect(timeline).toBeVisible();
+  await expect(timeline.locator('.timeline-line').first()).toBeVisible();
+  if(capture){
+    await timeline.scrollIntoViewIfNeeded();
+    await page.screenshot({path:join(capture,'regional-timeline-live.png')});
+  }
   const fetchRun=async()=>(await (await page.request.get('/api/v1/benchmark/runs/current')).json()) as Run;
   await expect.poll(async()=>{const r=await fetchRun();return r.state==='done'&&r.settings.scenario==='read';},{timeout:25000}).toBe(true);
   await expect(page.locator('.rps-gauge-phases li[data-state="measured"]')).toHaveCount(3);
   const read=await fetchRun();
   expect(read.topology?.regions.length).toBe(3);
   expect(read.results?.length).toBe(3);
-  expect(read.results?.every(r=>r.success===100&&r.errors===0)).toBe(true);
+  expect(read.results?.every(r=>r.success===120&&r.errors===0)).toBe(true);
+  expect(read.id).toBeTruthy();
+  expect(read.started_at).toBeTruthy();
+  expect(read.finished_at).toBeTruthy();
+  expect(read.series).toHaveLength(3);
+  for(const series of read.series??[]){
+    expect(series.partial).toBe(false);
+    expect(series.windows.length).toBeGreaterThan(1);
+    expect(series.windows.reduce((sum,w)=>sum+w.completed,0)).toBe(120);
+    expect(series.windows.every(w=>w.end_ms>w.start_ms&&w.rps>=0)).toBe(true);
+    expect(series.windows.every(w=>w.success>0?w.p95_ms!==undefined:w.p95_ms===undefined)).toBe(true);
+  }
+  await expect(timeline.locator('.timeline-line')).toHaveCount(3);
+  await page.getByRole('button',{name:'HTTP RPS',exact:true}).click();
+  await expect(timeline.locator('.timeline-line')).toHaveCount(3);
+  await timeline.getByRole('slider').fill('1');
+  await expect(timeline.getByRole('slider')).toHaveAttribute('aria-valuetext',/1–2/);
+  await page.getByRole('button',{name:'PG QPS',exact:true}).click();
+  await expect(timeline).toContainText('границах этапов');
+  await page.getByRole('button',{name:'Задержка',exact:true}).click();
   if(capture)await page.screenshot({path:join(capture,'regional-reads.png'),fullPage:true});
   await page.getByRole('button',{name:'Записи и репликация',exact:true}).click();
   await page.getByLabel('Последовательных записей').fill('8');
@@ -99,7 +128,13 @@ test('renders actual topology and measures real replication with independent RTT
       expect(result).toMatchObject({attempted:8,delivered:8,mismatches:0,timeouts:0});
       expect(result.p99_ms).toBeGreaterThanOrEqual(result.p50_ms);
     }
+    expect(run.write_observations).toHaveLength(8);
+    expect(run.write_observations?.every(w=>w.ack_ok&&w.ack_ms!==undefined&&w.deliveries.length===2&&w.deliveries.every(d=>d.state==='delivered'&&d.observed_ms!==undefined))).toBe(true);
     await expect(page.getByRole('status').filter({hasText:'Сравнение завершено'})).toBeVisible();
+    const trace=page.locator('.replication-trace');
+    await expect(trace.locator('.trace-cell[data-state="delivered"]')).toHaveCount(24);
+    await trace.getByRole('button',{name:'Просмотреть запись 1',exact:true}).click();
+    await expect(trace.getByRole('slider')).toHaveValue('1');
     await expect(page.locator('.replication-chart-row')).toHaveCount(2);
     await expect(page.locator('.replication-chart-row').first()).toContainText('8/8');
     await page.getByText('Точные измерения репликации',{exact:true}).click();

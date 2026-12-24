@@ -173,3 +173,41 @@ it('makes the cache endpoint an accessible navigator with real region counts',()
   expect(html).toContain('region-b');
   expect(html).not.toContain('region-c');
 });
+
+describe('observed window series', () => {
+  it('uses step segments and gaps instead of inventing missing latency', async () => {
+    const { timelinePath, timelineValue, PhaseTimeline } = await import('./benchmark-timeline');
+    const base={completed:1,success:1,errors:0,rps:1,p95_ms:4,hits:1,misses:0,response_selects:0};
+    const series={mode:'warm' as const,interval_ms:1000,partial:false,windows:[
+      {...base,start_ms:0,end_ms:1000},
+      {...base,start_ms:1000,end_ms:2000,completed:0,success:0,rps:0,p95_ms:undefined},
+      {...base,start_ms:2000,end_ms:2500,p95_ms:2,rps:2}
+    ]};
+    expect(timelinePath(series,'latency',2500,4)).toBe('M 0.00 0.00 H 400.00 M 800.00 90.00 H 1000.00');
+    expect(timelineValue('qps',series.windows[0]!,'warm')).toBeUndefined();
+    expect(timelineValue('latency',series.windows[1]!,'warm')).toBeUndefined();
+    expect(timelineValue('rps',series.windows[1]!,'warm')).toBe(0);
+    const html = renderToStaticMarkup(<I18nProvider initialLang="ru"><PhaseTimeline series={[series]} metric="latency"/></I18nProvider>);
+    expect(html).toContain('Динамика замеров');
+    expect(html).toContain('data-interval-count="3"');
+    expect(html).toContain('aria-valuetext');
+    const pg = renderToStaticMarkup(<PhaseTimeline series={[series]} metric="qps"/>);
+    expect(pg).toContain('phase boundaries');
+    expect(pg).not.toContain('timeline-line');
+  });
+});
+
+it('records each write and distinguishes failed ACK, mismatch, timeout, and pending', async ()=>{
+  const {traceCell,ReplicationTrace}=await import('./benchmark-replication-trace');
+  const write={number:1,ack_ok:true,ack_ms:.7,deliveries:[{region:'region-b',state:'delivered' as const,observed_ms:25},{region:'region-c',state:'mismatch' as const}]};
+  expect(traceCell(write,'region-b')).toEqual({state:'delivered',ms:25});
+  expect(traceCell(write,'region-c').state).toBe('mismatch');
+  expect(traceCell(write,'region-d').state).toBe('not_attempted');
+  expect(traceCell(undefined).state).toBe('pending');
+  expect(traceCell({...write,ack_ok:false}).state).toBe('ack_failed');
+  const html=renderToStaticMarkup(<I18nProvider initialLang="ru"><ReplicationTrace run={{state:'running',phase:'replication',completed:1,total:2,settings:{...settings,scenario:'replication',requests:2},results:[],write_observations:[write]}}/></I18nProvider>);
+  expect(html).toContain('Ход отдельных записей');
+  expect(html).toContain('data-state="mismatch"');
+  expect(html).toContain('25,00');
+  expect(html).toContain('data-state="pending"');
+});

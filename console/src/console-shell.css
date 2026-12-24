@@ -127,3 +127,6 @@ button svg, .button svg { flex-shrink: 0; }
   .table-wrap[data-columns="6"] table { min-width:840px; }
   .table-wrap[data-columns="6"] td:nth-child(2) { white-space:nowrap; }
 }
+@container (max-width:600px) {
+  .map-region-meta > span { display:block; }
+}

@@ -3,6 +3,7 @@ import { ArrowDown, Check, ChevronDown, ChevronRight, Copy, GitBranch, Layers3, 
 import { useI18n } from './i18n';
 import type { Run } from './benchmark';
 import { Table } from './ui';
+import { ReplicationTrace } from './benchmark-replication-trace';
 
 export interface RegionTopology {
   id:string; role:string;
@@ -154,6 +155,7 @@ export function ReplicationMonitor({run,network,starting=false}:{run?:Run;networ
       {!results.length?<p className="plot-caption">{t('No completed replication observations yet.','Пока нет завершённых измерений репликации.')}</p>:results.map(r=><div className="replication-chart-row" key={r.region}><b>{r.region}<small className="replication-measured-rtt">{t('Run RTT','RTT прогона')} +{fmt(locale,run?.settings.network?.replication_rtt_ms?.[r.region]??0)} {t('ms','мс')}</small></b><div className="replication-chart-track" aria-hidden="true">{r.delivered>0&&<div style={{transform:`scaleX(${Math.min(1,r[percentile]/max)})`}}/>}</div><strong>{measured(r.delivered,r[percentile])} {t('ms','мс')}</strong><small>{fmt(locale,r.delivered)}/{fmt(locale,r.attempted)} {t('delivered','доставлено')}</small></div>)}
       <p className="plot-caption">{results.some(r=>r.delivered>0)&&<>{percentile.slice(0,3)+t('. Scale: 0–','. Шкала: 0–')}{fmt(locale,max,1)} {t('ms.','мс.')} </>}{t('A strictly local slave read observes the value; this is not network RTT.','Значение проверяется локальным чтением slave; это не сетевая RTT.')}</p>
     </div>
+    {!!run?.write_observations?.length&&<ReplicationTrace run={run}/>}
     <details className="bench-disclosure replication-detail"><summary><span>{t('Exact replication measurements','Точные измерения репликации')}</span></summary>
       <Table heads={[t('Region','Регион'),t('Attempted','Записей'),t('Delivered','Доставлено'),t('Mismatches','Расхождения'),t('Timeouts','Таймауты'),'p50 '+t('ms','мс'),'p95 '+t('ms','мс'),'p99 '+t('ms','мс')]}>
         {results.map(r=><tr key={r.region}><th scope="row">{r.region}</th><td>{r.attempted}</td><td>{r.delivered}</td><td>{r.mismatches}</td><td>{r.timeouts}</td><td>{measured(r.delivered,r.p50_ms)}</td><td>{measured(r.delivered,r.p95_ms)}</td><td>{measured(r.delivered,r.p99_ms)}</td></tr>)}

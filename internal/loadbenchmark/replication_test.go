@@ -69,6 +69,21 @@ func TestReplicationProbeValidatesLocalPayload(t *testing.T) {
 		if r.WriteAck.Success != 3 || r.Completed != 3 || len(r.ReplicationResults) != 1 {
 			t.Fatalf("unexpected probe: %+v", r)
 		}
+		if len(r.WriteObservations) != 3 {
+			t.Fatalf("missing individual observations: %+v", r.WriteObservations)
+		}
+		for i, write := range r.WriteObservations {
+			if write.Number != i+1 || !write.AckOK || write.AckMS == nil || *write.AckMS <= 0 || len(write.Deliveries) != 1 || write.Deliveries[0].Region != "region-b" {
+				t.Fatalf("invalid write observation: %+v", write)
+			}
+			delivery := write.Deliveries[0]
+			if wrong && (delivery.State != deliveryMismatch || delivery.ObservedMS != nil) {
+				t.Fatalf("mismatch was reported as delivery: %+v", delivery)
+			}
+			if !wrong && (delivery.State != deliveryConfirmed || delivery.ObservedMS == nil || *delivery.ObservedMS <= 0) {
+				t.Fatalf("delivery observation absent: %+v", delivery)
+			}
+		}
 		result := r.ReplicationResults[0]
 		if wrong {
 			if e == nil || result.Mismatches != 3 || result.Delivered != 0 {

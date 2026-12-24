@@ -161,6 +161,7 @@ type livePhase struct {
 	started      time.Time
 	ended        time.Time
 	values       []float64
+	observations []phaseObservation
 	errors       int
 	hits, misses int
 	dbSelects    int64
@@ -168,9 +169,14 @@ type livePhase struct {
 
 // Run is the published snapshot of the current or most recent experiment.
 type Run struct {
+	ID                 string             `json:"id,omitempty"`
+	StartedAt          string             `json:"started_at,omitempty"`
+	FinishedAt         string             `json:"finished_at,omitempty"`
+	Series             []PhaseSeries      `json:"series,omitempty"`
 	Topology           *Topology          `json:"topology,omitempty"`
 	WriteAck           *AckStats          `json:"write_ack,omitempty"`
 	ReplicationResults []ReplicationStats `json:"replication_results,omitempty"`
+	WriteObservations  []WriteObservation `json:"write_observations,omitempty"`
 	State              string             `json:"state"`
 	Phase              string             `json:"phase"`
 	Completed          int                `json:"completed"`
@@ -187,11 +193,12 @@ type stats struct {
 }
 
 type sample struct {
-	elapsed time.Duration
-	hash    [sha256.Size]byte
-	source  string
-	selects int64
-	err     error
+	completedAt time.Duration
+	elapsed     time.Duration
+	hash        [sha256.Size]byte
+	source      string
+	selects     int64
+	err         error
 }
 
 // Service owns the run lifecycle and only accesses the profile service over HTTP.
@@ -244,13 +251,19 @@ func (s *Service) current() Run {
 	s.mu.Lock()
 	out := s.run
 	out.Results = append([]Result{}, out.Results...)
+	out.Series = append([]PhaseSeries{}, out.Series...)
+	out.WriteObservations = append([]WriteObservation(nil), out.WriteObservations...)
 	var values []float64
+	var observations []phaseObservation
+	var liveElapsed time.Duration
 	if p := s.live; p != nil {
 		end := p.ended
 		if end.IsZero() {
 			end = time.Now()
 		}
 		elapsed := end.Sub(p.started)
+		liveElapsed = elapsed
+		observations = append([]phaseObservation(nil), p.observations...)
 		values = append([]float64(nil), p.values...)
 		completed := len(values) + p.errors
 		out.Live = &Live{Mode: p.mode, Completed: completed, Success: len(values), Errors: p.errors, ElapsedMS: float64(elapsed) / float64(time.Millisecond), Hits: p.hits, Misses: p.misses, DBSelects: p.dbSelects}
@@ -263,6 +276,7 @@ func (s *Service) current() Run {
 	if out.Live != nil {
 		sort.Float64s(values)
 		out.Live.P95MS = percentile(values, 95)
+		out.Series = append(out.Series, phaseSeries(out.Live.Mode, observations, liveElapsed, true))
 	}
 	return out
 }
@@ -277,7 +291,7 @@ func (s *Service) phase(name string) {
 func (s *Service) beginMeasurement(start time.Time, capacity int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.live = &livePhase{mode: s.run.Phase, started: start, values: make([]float64, 0, capacity)}
+	s.live = &livePhase{mode: s.run.Phase, started: start, values: make([]float64, 0, capacity), observations: make([]phaseObservation, 0, capacity)}
 }
 
 func (s *Service) endMeasurement(end time.Time) {
@@ -293,6 +307,7 @@ func (s *Service) progress(item sample, measured bool, valid bool) {
 	defer s.mu.Unlock()
 	s.run.Completed++
 	if measured && s.live != nil {
+		s.live.observations = append(s.live.observations, observe(item, valid))
 		if item.err != nil || !valid {
 			s.live.errors++
 		} else {
@@ -318,6 +333,14 @@ func (s *Service) finish(err error) {
 		s.run.State = "done"
 		s.run.Phase = "done"
 	}
+	if p := s.live; p != nil {
+		end := p.ended
+		if end.IsZero() {
+			end = time.Now()
+		}
+		s.run.Series = append(s.run.Series, phaseSeries(p.mode, p.observations, end.Sub(p.started), true))
+	}
+	s.run.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	s.live = nil
 	close(s.done)
 }
@@ -332,9 +355,10 @@ func (s *Service) start(ctx context.Context, settings Settings) (Run, bool) {
 	warmIDs := unique(ids)
 	var nonce [16]byte
 	rand.Read(nonce[:])
-	namespace := "bench-" + hex.EncodeToString(nonce[:])
+	runID := hex.EncodeToString(nonce[:])
+	namespace := "bench-" + runID
 	s.live = nil
-	s.run = Run{State: "running", Phase: "warming_db", Total: len(warmIDs) + 3*len(ids), Settings: settings, Results: []Result{}}
+	s.run = Run{ID: runID, StartedAt: time.Now().UTC().Format(time.RFC3339Nano), State: "running", Phase: "warming_db", Total: len(warmIDs) + 3*len(ids), Settings: settings, Results: []Result{}}
 	if settings.Scenario == "replication" {
 		s.run.Phase = "replication"
 		s.run.Total = settings.Requests
@@ -474,6 +498,7 @@ loop:
 		wg.Go(func() {
 			defer func() { <-sem }()
 			out[i] = s.request(ctx, mode, namespace, settings.View, id)
+			out[i].completedAt = time.Since(began)
 			valid := true
 			if reference != nil {
 				hash, ok := reference[id]
@@ -532,10 +557,12 @@ func (s *Service) execute(ctx context.Context, settings Settings, ids, warmIDs [
 		}
 		result := Result{Mode: phase, Requests: len(ids), DurationMS: float64(elapsed) / float64(time.Millisecond), DBSelects: *after.AppSelects - *before.AppSelects, PGSelects: *after.PGSelects - *before.PGSelects}
 		var values []float64
+		observations := make([]phaseObservation, 0, len(samples))
 		var headerSelects int64
 		var firstError error
 		for i, item := range samples {
 			if item.err != nil {
+				observations = append(observations, observe(item, false))
 				result.Errors++
 				if firstError == nil {
 					firstError = item.err
@@ -549,6 +576,7 @@ func (s *Service) execute(ctx context.Context, settings Settings, ids, warmIDs [
 				}
 			}
 			if hash, ok := reference[ids[i]]; !ok || hash != item.hash {
+				observations = append(observations, observe(item, false))
 				result.Errors++
 				if firstError == nil {
 					firstError = errors.New("profile response differs from direct baseline")
@@ -556,6 +584,7 @@ func (s *Service) execute(ctx context.Context, settings Settings, ids, warmIDs [
 				continue
 			}
 			result.Success++
+			observations = append(observations, observe(item, true))
 			if item.source == "hit" {
 				result.Hits++
 			}
@@ -572,8 +601,10 @@ func (s *Service) execute(ctx context.Context, settings Settings, ids, warmIDs [
 		if result.Hits+result.Misses > 0 {
 			result.HitRate = float64(result.Hits) / float64(result.Hits+result.Misses)
 		}
+		series := phaseSeries(phase, observations, elapsed, false)
 		s.mu.Lock()
 		s.run.Results = append(s.run.Results, result)
+		s.run.Series = append(s.run.Series, series)
 		s.live = nil
 		s.mu.Unlock()
 		if result.Errors > 0 {

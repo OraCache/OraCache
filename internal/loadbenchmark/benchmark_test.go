@@ -142,6 +142,24 @@ func TestBenchmarkCorrectness(t *testing.T) {
 	if first.State != "done" || len(first.Results) != 3 || first.Completed != first.Total {
 		t.Fatalf("unexpected run %+v", first)
 	}
+	if first.ID == "" || first.StartedAt == "" || first.FinishedAt == "" || len(first.Series) != 3 {
+		t.Fatalf("run identity or phase series missing: %+v", first)
+	}
+	for i, result := range first.Results {
+		series := first.Series[i]
+		var success, failed, hits, misses int
+		var selects int64
+		for _, window := range series.Windows {
+			success += window.Success
+			failed += window.Errors
+			hits += window.Hits
+			misses += window.Misses
+			selects += window.ResponseSelects
+		}
+		if series.Mode != result.Mode || series.Partial || success != result.Success || failed != result.Errors || hits != result.Hits || misses != result.Misses || selects != result.DBSelects {
+			t.Fatalf("timeline diverges from final result: %+v vs %+v", series, result)
+		}
+	}
 	r := first.Results
 	if r[0].DBSelects != 100 || r[0].PGSelects != 100 || r[1].Misses < 1 || r[1].Misses >= 100 || r[2].Hits != 100 || r[2].DBSelects != 0 || r[2].PGSelects != 0 {
 		t.Fatalf("wrong comparison %+v", r)
@@ -205,6 +223,9 @@ func TestLiveMeasurementsSnapshot(t *testing.T) {
 	got := snap.Live
 	if got == nil || got.Completed != 4 || got.Success != 2 || got.Errors != 2 || got.P95MS != 3 || got.ElapsedMS != 1000 || got.RPS != 4 || snap.Completed != 5 {
 		t.Fatalf("unexpected live snapshot: %+v, completed=%d", got, snap.Completed)
+	}
+	if len(snap.Series) != 1 || !snap.Series[0].Partial || len(snap.Series[0].Windows) != 1 || snap.Series[0].Windows[0].Completed != 4 {
+		t.Fatalf("wrong cumulative interval snapshot: %+v", snap.Series)
 	}
 	got.Success = 20
 	if svc.current().Live.Success != 2 {

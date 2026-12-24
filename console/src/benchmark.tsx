@@ -7,6 +7,7 @@ import { Badge, Empty, Heading, Panel, Problem, Table } from './ui';
 import { problemText, useI18n } from './i18n';
 import { PhasePlot, phaseLabel } from './benchmark-plot';
 import { CacheTopologyBlock, ReplicationMonitor, type BenchmarkTopology, type ReplicationResult, type WriteAck } from './benchmark-topology';
+import { ReplicationPath, type WriteObservation } from './benchmark-replication-trace';
 import './benchmark.css';
 
 type Mode = 'direct' | 'cold' | 'warm';
@@ -40,10 +41,13 @@ export interface Result {
   db_selects: number; pg_selects: number; hits: number; misses: number; hit_rate: number;
 }
 export interface LiveMeasurement { mode: Mode; completed: number; success: number; errors: number; elapsed_ms: number; rps: number; p95_ms: number; hits?: number; misses?: number; db_selects?: number }
+export interface PhaseWindow { readonly start_ms:number; readonly end_ms:number; readonly completed:number; readonly success:number; readonly errors:number; readonly rps:number; readonly p50_ms?:number; readonly p95_ms?:number; readonly p99_ms?:number; readonly hits:number; readonly misses:number; readonly response_selects:number }
+export interface PhaseSeries { readonly mode:Mode; readonly interval_ms:number; readonly partial:boolean; readonly windows:readonly PhaseWindow[] }
 export interface Run {
+  readonly id?:string; readonly started_at?:string; readonly finished_at?:string; readonly series?:readonly PhaseSeries[];
   state: 'idle' | 'running' | 'done' | 'error'; phase: string; completed: number; total: number;
   settings: Settings; results: Result[] | null; error?: string; live?: LiveMeasurement;
-  topology?:BenchmarkTopology; replication_results?:ReplicationResult[]; write_ack?:WriteAck;
+  topology?:BenchmarkTopology; replication_results?:ReplicationResult[]; write_ack?:WriteAck; readonly write_observations?:readonly WriteObservation[];
 }
 const defaultSettings: Settings = { rate_mode:'fixed', requests: 1000, concurrency: 8, rps: 200, seed: 42, view: 'overview', network:localNetwork };
 const controls = [
@@ -143,6 +147,7 @@ export function NetworkDiagram({network, change, disabled = false, run,topology,
       {link('db_rtt_ms',t('Profiles ↔ database','Профили ↔ БД'),t('observed SELECTs','наблюдаемых SELECT'))}
       <div className="benchmark-net-node net-db"><Database size={21}/><strong>PostgreSQL</strong><small>SQL</small></div>
     </div>
+    {scenario==='replication'&&<ReplicationPath topology={topology} run={run} motion={motion}/>}
     {scenario==='replication'&&<p className="benchmark-network-foot">{t('Replication probe: direct gRPC to master and slave gateways. Profile service and PostgreSQL are not on this measured path.','Тест репликации: прямой gRPC в Gateway master и slave. Сервис профилей и PostgreSQL не участвуют в измерении.')}</p>}
 
     <p className="benchmark-network-foot"><Network size={15}/>{live ? t('Flow is illustrative, based on cumulative measured outcomes; dots are not individual packets.','Поток показан условно по накопленным наблюдаемым ответам; точки не являются отдельными пакетами.') : t('Configure the draft for the next run. Traffic is shown only during a measured phase.','Настройте следующий прогон. Поток показывается только на этапе измерения.')}</p>
@@ -177,7 +182,8 @@ export function BenchmarkPage({ config }: { config?: Config }) {
   const [profile, setProfile] = useState<{ value: unknown; source: string; selects: string; view: View }>();
   const [profileError, setProfileError] = useState('');
   const active = starting || run?.state === 'running';
-  const scenario: Scenario = run?.state === 'running' ? run.settings.scenario ?? 'read' : requestedScenario ?? run?.settings.scenario ?? 'read';
+  const measuredScenario: Scenario = run?.settings.scenario === 'replication' ? 'replication' : 'read';
+  const scenario: Scenario = run?.state === 'running' ? measuredScenario : requestedScenario ?? measuredScenario;
   const setScenario = (value: Scenario) => setParams(previous => {
     const next = new URLSearchParams(previous); next.set('scenario',value); return next;
   });
@@ -194,7 +200,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
         if (!disposed && epoch === requestEpoch.current) {
           setRun(data); setError('');
           if (data.state !== 'idle') {
-            const measuredScenario = data.settings.scenario ?? 'read';
+            const measuredScenario: Scenario = data.settings.scenario === 'replication' ? 'replication' : 'read';
             setRuns(previous=>({...previous,[measuredScenario]:data}));
             if (!hydrated.current) {
               if (measuredScenario==='read') setSettings({...defaultSettings,...data.settings});
@@ -280,7 +286,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
           <label className="benchmark-view-control">{t("Workload", "Сценарий нагрузки")}<select value={settings.view} disabled={active} onChange={e => setSettings(s => ({ ...s, view: e.target.value as View }))}><option value="overview">{t("Profile overview", "Расширенный профиль")}</option><option value="basic">{t("Basic profile", "Базовый профиль")}</option></select></label>
           {controls.filter(c=>c.key!=='rps').map(c => <label key={c.key}>{t(c.title,c.ru)}<input type="number" name={c.key} required min={c.min} max={c.max} step={1} value={Number.isNaN(settings[c.key])?'':settings[c.key]} disabled={active}
             onChange={e=>setSettings(s=>({...s,[c.key]:e.target.valueAsNumber}))} aria-describedby={c.key==='concurrency'?'bench-concurrency-help':undefined}/></label>)}
-          <label>{t('Rate mode','Режим нагрузки')}<select name="rate_mode" value={settings.rate_mode??'fixed'} disabled={active} onChange={e=>setSettings(s=>({...s,rate_mode:e.target.value as RateMode}))}><option value="fixed">{t('Fixed RPS','Фиксированный RPS')}</option><option value="unlimited">{t('Unlimited RPS','Без лимита RPS')}</option></select></label>
+          <label>{t('Rate mode','Режим нагрузки')}<select name="rate_mode" value={settings.rate_mode??'fixed'} disabled={active} onChange={e=>setSettings(s=>({...s,rate_mode:e.target.value as RateMode,rps:e.target.value==='fixed'&&s.rps===0?defaultSettings.rps:s.rps}))}><option value="fixed">{t('Fixed RPS','Фиксированный RPS')}</option><option value="unlimited">{t('Unlimited RPS','Без лимита RPS')}</option></select></label>
           <label>{t('Target requests/s','Целевых запросов/с')}<input type="number" name="rps" required={!unlimited} min={20} max={500} step={1} value={unlimited||Number.isNaN(settings.rps)?'':settings.rps} placeholder={unlimited?t('No limit','Без лимита'):undefined} disabled={active||unlimited}
             onChange={e=>setSettings(s=>({...s,rps:e.target.valueAsNumber}))}/></label>
           </>:<label>{t('Sequential writes','Последовательных записей')}<input type="number" min={1} max={100} step={1} required value={Number.isNaN(writes)?'':writes} disabled={active} onChange={event=>setWrites(event.target.valueAsNumber)}/></label>}
@@ -303,7 +309,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
         <p className="benchmark-note">{t("Basic profile: one indexed lookup. Profile overview: profile plus related indexed social connections and activity data. Both use real SQL without artificial delays.", "Базовый профиль: один индексный поиск. Расширенный: профиль, связи и активность по индексам. Оба используют реальные SQL-запросы без искусственной задержки.")}</p>
         {observedRun?.topology&&<p>{t('Measured topology','Топология замера')}: {observedRun.topology.regions.length} {t('regions','регионов')} · {observedRun.topology.partition_count} {t('shards per region','шардов на регион')} · rev {observedRun.topology.revision}</p>}
         {observedRun && <><p>{observedRun.settings.scenario==='replication'?t('Sequential write replication probe','Проверка репликации последовательных записей'):viewName(observedRun.settings.view,t)} · {observedRun.settings.requests} {observedRun.settings.scenario==='replication'?t('writes','записей'):t('requests per phase','запросов за этап')} · {observedRun.settings.concurrency} {t('concurrent requests','параллельных запросов')} · {observedRun.settings.rate_mode==='unlimited'?t('Unlimited RPS','Без ограничения RPS'):`${t('target','цель')} ${observedRun.settings.rps} RPS`} · seed {observedRun.settings.seed}</p><AppliedNetwork run={observedRun}/></>}
-        <p>{t('Progress includes database preparation. The chart shows cumulative phase aggregates, not individual requests or a time series. Only successful full HTTP responses enter latency percentiles.','Общий прогресс включает подготовку БД. График сравнивает накопленные показатели этапов, а не отдельные запросы или временные ряды. В перцентили входят только полные успешные HTTP-ответы.')}</p>
+        <p>{t('Progress includes database preparation. The comparison chart shows cumulative phase aggregates; the timeline uses real completion windows recorded by the generator. Only successful full HTTP responses enter latency percentiles.','Общий прогресс включает подготовку БД. Сравнение показывает накопленные показатели этапов; динамика строится по реальным интервалам завершения запросов, записанным генератором. В перцентили входят только полные успешные HTTP-ответы.')}</p>
       </div></details>
       <details className="bench-disclosure"><summary><span>{t('Inspect a profile','Просмотр профиля')}</span><small>{t('Manual HTTP request','Ручной HTTP-запрос')}</small></summary>
         <form className="benchmark-profile" onSubmit={e => { e.preventDefault(); void inspect(); }}>

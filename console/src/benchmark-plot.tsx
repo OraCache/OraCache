@@ -1,12 +1,12 @@
 import { useState, type ReactNode } from 'react';
 import type { LiveMeasurement, Result, Run } from './benchmark';
 import { useI18n, type Translate } from './i18n';
+import { axisLimit, modes, phaseLabel, type Phase } from './benchmark-chart-utils';
+import { PhaseTimeline } from './benchmark-timeline';
+export { axisLimit, phaseLabel, type Phase } from './benchmark-chart-utils';
 
-const modes = ['direct', 'cold', 'warm'] as const;
-export type Phase = typeof modes[number];
-export const phaseLabel = (m: Phase, t: Translate) => m === 'direct' ? t('Direct', 'Напрямую') : m === 'cold' ? t('Cold cache', 'Холодный кэш') : t('Warm cache', 'Прогретый кэш');
 const metrics = ['latency', 'rps', 'sql', 'qps', 'hits', 'errors'] as const;
-type Metric = typeof metrics[number];
+export type Metric = typeof metrics[number];
 const metricLabel = (m: Metric, t: Translate) => ({ latency: t('Latency', 'Задержка'), rps: 'HTTP RPS', sql: 'SQL / 100', qps: 'PG QPS', hits: t('Hit rate', 'Попадания'), errors: t('Errors', 'Ошибки') })[m];
 const metricUnit = (m: Metric, t: Translate) => ({ latency: t('ms', 'мс'), rps: t('req/s', 'запр/с'), sql: t('SELECT / 100 successful requests', 'SELECT на 100 успешных запросов'), qps: t('PostgreSQL SELECTs/s','SELECT в PostgreSQL/с'), hits: '%', errors: t('requests', 'запросов') })[m];
 const number = (locale: string, value: number, precision = 0) => value.toLocaleString(locale, {maximumFractionDigits:precision, minimumFractionDigits:precision});
@@ -30,11 +30,6 @@ export function plottedValue(metric:Metric, row:Reading): number | undefined {
   // the complete service counters when every response is valid and PG agrees.
   if (!s.success || s.errors || s.db_selects == null || (row.final && row.final.db_selects !== row.final.pg_selects)) return undefined;
   return 100 * s.db_selects / s.success;
-}
-export function axisLimit(n:number) {
-  if (!(n > 0) || !Number.isFinite(n)) return 1;
-  const unit = 10 ** Math.floor(Math.log10(n));
-  return ([1,2,2.5,5,10].find(v=>v*unit >= n) ?? 10) * unit;
 }
 // The gauge follows only the active measured phase, never the warmup or
 // a previous phase while the next one is starting. An unavailable rate is not zero.
@@ -138,7 +133,8 @@ export function PhasePlot({run,starting=false,network}:{run?:Run;starting?:boole
       <div className="instrument-delta"><span>{t('SQL per 100 requests','SQL на 100 запросов')}</span><strong data-direction={deltaSQL==null?'':deltaSQL<0?'lower':deltaSQL>0?'higher':''}>{deltaSQL==null?'—':signature(deltaSQL,locale)}</strong></div>
       <small>{!comparing ? t('Available from the second phase.','Появится со второго этапа.') : isLive ? t('Preliminary: current sample vs the completed baseline.','Предварительно: текущая выборка и полный прямой этап.') : t('Completed phases; lower is better for both metrics.','Завершённые этапы. Меньшая задержка и меньше SELECT означают улучшение.')}</small></div>
     </aside></div>
-    {run && run.state!=='idle' && <div className="instrument-config">{run.settings.view==='basic'?t('Basic profile','Базовый профиль'):t('Profile overview','Расширенный профиль')} · {number(locale,run.settings.requests)} {t('requests per phase','запросов за этап')} · {run.settings.rate_mode==='unlimited'?t('Unlimited RPS','Без ограничения RPS'):`${t('Target','Цель')} ${number(locale,run.settings.rps)} RPS`} · RTT {Object.values({client:run.settings.network?.client_rtt_ms??0,cache:run.settings.network?.cache_rtt_ms??0,db:run.settings.network?.db_rtt_ms??0}).join(' / ')} {t('ms','мс')}{Object.keys(run.settings.network?.replication_rtt_ms??{}).length>0&&` · ${t('repl RTT','RTT репл.')} ${Object.entries(run.settings.network?.replication_rtt_ms??{}).map(([id,ms])=>id+' '+ms).join(' / ')} ${t('ms','мс')}`}{run.topology&& ` · ${run.topology.regions.length} ${t('regions','регионов')} · ${run.topology.partition_count} ${t('shards per region','шардов/регион')}`}</div>}
+    {!starting && !!run?.series?.length && <PhaseTimeline series={run.series} metric={metric}/>}
+    {run && run.state!=='idle' && <div className="instrument-config">{run.settings.view==='basic'?t('Basic profile','Базовый профиль'):t('Profile overview','Расширенный профиль')} · {number(locale,run.settings.requests)} {t('requests per phase','запросов за этап')} · {run.settings.rate_mode==='unlimited'?t('Unlimited RPS','Без ограничения RPS'):`${t('Target','Цель')} ${number(locale,run.settings.rps)} RPS`} · {number(locale,run.settings.concurrency)} {t('in flight max.','макс. параллельно')} · seed {run.settings.seed} · RTT {Object.values({client:run.settings.network?.client_rtt_ms??0,cache:run.settings.network?.cache_rtt_ms??0,db:run.settings.network?.db_rtt_ms??0}).join(' / ')} {t('ms','мс')}{Object.keys(run.settings.network?.replication_rtt_ms??{}).length>0&&` · ${t('repl RTT','RTT репл.')} ${Object.entries(run.settings.network?.replication_rtt_ms??{}).map(([id,ms])=>id+' '+ms).join(' / ')} ${t('ms','мс')}`}{run.topology&& ` · ${run.topology.regions.length} ${t('regions','регионов')} · ${run.topology.partition_count} ${t('shards per region','шардов/регион')}`}</div>}
     <footer className="instrument-readout"><b>{current?phaseLabel(current.mode,t):t('Phase','Этап')}</b><span>{t('Requests','Запросы')} <strong>{count==null?'—':number(locale,count)}</strong></span><span>HTTP p95 <strong>{single?.success?`${number(locale,single.p95_ms,2)} ${t('ms','мс')}`:'—'}</strong></span><span>RPS <strong>{single?number(locale,single.rps,1):'—'}</strong></span><span>{t('Errors','Ошибки')} <strong>{single?number(locale,single.errors):'—'}</strong></span>{!hasData && <small>{t('No latency measured yet','Задержка ещё не измеряется')}</small>}</footer>
   </section>;
 }

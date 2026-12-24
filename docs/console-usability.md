@@ -52,3 +52,17 @@ Observed issues and decisions:
 All actions are local, maintain read-only capabilities of the demo, and use
 only actual measured data. Browser screenshots/test logs are generated
 locally, not committed as assets.
+
+## Interval instrumentation
+
+Read comparisons retain all six phase aggregate metrics and the real gauge.
+The load generator now additionally records completion times, then computes
+bounded non-overlapping interval distributions outside the hot request loop.
+An interval percentile comes from the actual successful responses in that
+interval, never from averaging phase percentiles. The final phase is verified
+against the direct baseline and PostgreSQL independently. See
+[Prometheus percentile and aggregation guidance](https://prometheus.io/docs/practices/histograms/).
+The step chart keeps missing latency as a gap. On replication, an ordinal
+matrix displays each confirmation and each local slave verification without
+exposing synthetic keys or payloads. Both traces are included in run JSON.
+Native dialogs follow the W3C [HTML dialog accessibility technique](https://www.w3.org/WAI/WCAG22/Techniques/html/H102).
