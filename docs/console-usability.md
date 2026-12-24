@@ -131,3 +131,21 @@ assets, uses a restrictive CSP, and escapes all dynamic content. Printing uses
 for a readable A4 summary; the full raw record and expandable detailed intervals
 remain in the HTML. The browser creates a temporary Blob URL only when the
 operator requests a download. This does not publish or upload the report.
+
+## Replication measurement network and accessibility pass
+The actual gRPC diagram explicitly separates two generator RPC paths (`Put/ACK`
+through master Gateway and `LocalOnly GET` through slave Gateways) from the
+asynchronous sender/receiver link between Storage Nodes. The shared clickable
+OraCache topology block remains in the network visual, including real gateway,
+shard and replica counts and editable per-target RTT. HTTP/SQL links are shown
+as an inactive compact strip, not a faded or misleading measured path. Read and
+replication RTT preset changes preserve the other scenario's HTTP draft; fixed
+network values remain frozen during each measurement. Flow markers reflect
+observed completed outcomes and are not packet traces.
+
+An independent read-only audit at 320px found dim text and control-boundary
+contrast issues and narrow trace index targets. Updated semantic text/control
+colors (normal text at least 4.5:1 on the relevant surface, field borders at
+least 3:1), removed blanket opacity from inactive readable elements, expanded
+trace controls to 24px minimum, and added Home/End navigation. Both themes and
+reflow are covered by browser checks following WCAG [contrast minimum](https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum), [non-text contrast](https://www.w3.org/WAI/WCAG22/Understanding/non-text-contrast) and [target size](https://www.w3.org/WAI/WCAG22/Understanding/target-size-minimum).

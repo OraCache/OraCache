@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Link } from 'react-router';
-import { ArrowRight, Check, Clock3, GitBranch, Layers3, Monitor, RotateCcw, X } from 'lucide-react';
+import { ArrowRight, Check, Clock3, GitBranch, Layers3, Monitor, RotateCcw, Server, X } from 'lucide-react';
 import type { Run } from './benchmark';
 import type { BenchmarkTopology } from './benchmark-topology';
 import { axisLimit } from './benchmark-chart-utils';
@@ -23,20 +23,36 @@ export function traceCell(write:WriteObservation|undefined,region?:string):Cell 
   return delivery?{state:delivery.state,ms:delivery.state==='delivered'?delivery.observed_ms:undefined}:{state:'not_attempted'};
 }
 
-/** Show the path actually measured during the replication scenario, not HTTP traffic. */
-export function ReplicationPath({topology,run,motion}:{topology?:BenchmarkTopology;run?:Run;motion:boolean}) {
+/** Show client RPCs separately from asynchronous storage-to-storage delivery. */
+export function ReplicationPath({topology,run,motion,cache}:{topology?:BenchmarkTopology;run?:Run;motion:boolean;cache:ReactNode}) {
   const {t,locale}=useI18n();
   const master=topology?.regions.find(r=>r.role==='master')?.id;
   const slaves=topology?.regions.filter(r=>r.role==='slave')??[];
   const active=run?.state==='running'&&run.settings.scenario==='replication';
   const ack=active?run.write_ack:undefined;
   const delivered=active?run.replication_results?.reduce((sum,r)=>sum+r.delivered,0):undefined;
+  const attempted=active?run.replication_results?.reduce((sum,r)=>sum+r.attempted,0):undefined;
+  const edge=(label:string,destination:string,value:string,observed:boolean)=> <div className="direct-replication-edge" data-observed={observed}>
+    <div className="repl-edge-caption"><strong>{label}</strong><small>{destination}</small></div>
+    <div className="repl-edge-rail" aria-hidden="true"><i/>{active&&motion&&observed&&<span className="benchmark-packet-track"><i className="benchmark-packet"/></span>}<ArrowRight size={16}/></div>
+    <small>{value}</small>
+  </div>;
   return <section className="replication-direct-path" aria-label={t('Measured gRPC replication path','Измеряемый путь репликации gRPC')}>
-    <div><Monitor size={15} aria-hidden="true"/><strong>{t('Generator','Генератор')}</strong><small>gRPC</small></div>
-    <div className="direct-replication-edge" data-observed={!!ack?.success}><span>{t('Put / ACK','Put / ACK')}</span><div><i/>{active&&motion&&!!ack?.success&&<span className="benchmark-packet-track"><i className="benchmark-packet"/></span>}<ArrowRight size={15} aria-hidden="true"/></div><small>{ack?ack.success.toLocaleString(locale)+' '+t('ACK','ACK'):'—'}</small></div>
-    <div><Layers3 size={15} aria-hidden="true"/><strong>{master??t('Master','Master')}</strong><small>{t('Master Gateway','Gateway master')}</small></div>
-    <div className="direct-replication-edge" data-observed={!!delivered}><span>{t('Async replication','Асинхронная репликация')}</span><div><i/>{active&&motion&&!!delivered&&<span className="benchmark-packet-track"><i className="benchmark-packet"/></span>}<ArrowRight size={15} aria-hidden="true"/></div><small>{delivered===undefined?'—':delivered.toLocaleString(locale)+' '+t('verified','проверено')}</small></div>
-    <div><GitBranch size={16} aria-hidden="true"/><strong>{slaves.length?slaves.map(r=>r.id).join(', '):t('Slave regions','Регионы slave')}</strong><small>{t('Generator verifies using local GET','Генератор проверяет локальным GET')}</small></div>
+    <div className="repl-io-head"><b>{t('Measured gRPC path','Измеряемый путь gRPC')}</b><small>{t('Separate client calls','Отдельные запросы клиента')}</small></div>
+    <div className="repl-io-grid">
+      <div className="benchmark-net-node repl-generator"><Monitor size={22} aria-hidden="true"/><strong>{t('Load generator','Нагрузчик')}</strong><small>Go · gRPC</small></div>
+      <div className="repl-io-lanes">
+        {edge('Put / ACK',t('Master Gateway','Gateway master')+(master?' · '+master:''),ack?`${ack.success.toLocaleString(locale)} / ${ack.attempted.toLocaleString(locale)} ACK`:'—',!!ack?.success)}
+        {edge('LocalOnly GET',t('Slave Gateways','Gateway slave'),delivered===undefined?'—':`${delivered.toLocaleString(locale)} / ${(attempted??0).toLocaleString(locale)} ${t('verified','проверено')}`,!!delivered)}
+      </div>
+      <div className="repl-cache-slot">{cache}</div>
+    </div>
+    <div className="repl-storage-lane">
+      <div className="repl-storage-node"><Server size={19} aria-hidden="true"/><div><strong>{master??t('Master region','Master-регион')}</strong><small>{t('Storage leader · Outbox / Sender','Лидер Storage · Outbox / Sender')}</small></div></div>
+      <div className="direct-replication-edge repl-storage-edge" data-observed={!!delivered}><span>{t('Async replication · direct','Асинхронно · напрямую')}</span><div className="repl-edge-rail" aria-hidden="true"><i/>{active&&motion&&!!delivered&&<span className="benchmark-packet-track"><i className="benchmark-packet"/></span>}<ArrowRight size={16}/></div><small>{t('Configured per-slave RTT','RTT каждого slave')}</small></div>
+      <div className="repl-storage-node"><Server size={19} aria-hidden="true"/><div><strong>{slaves.length?slaves.map(r=>r.id).join(', '):t('Slave regions','Регионы slave')}</strong><small>{t('Storage leaders · Receiver','Лидеры Storage · Receiver')}</small></div></div>
+    </div>
+    <p className="repl-path-note">{t('The master and slaves have independent local Raft groups. Replication goes directly from Sender to Receiver, not through Gateway; the generator verifies delivery using separate local GETs. Arrows are illustrative, not packet traces.','Raft-группы master и slave независимы. Sender передаёт события Receiver напрямую, не через Gateway; нагрузчик проверяет доставку отдельным локальным GET. Стрелки условные, не трасса пакетов.')}</p>
   </section>;
 }
 
@@ -100,12 +116,12 @@ export function ReplicationTrace({run}:{run:Run}) {
     <ShardCoverage run={run} selected={observed.get(current)?.partition_id} onPick={setPicked}/>
     <div className="trace-legend"><span><Check size={12}/>{t('Confirmed','Подтверждено')}</span><span><X size={12}/>{t('Mismatch / ACK error','Расхождение / ошибка ACK')}</span><span><Clock3 size={12}/>{t('Timeout','Таймаут')}</span><span>○ / — {t('Pending / unverified','Ожидание / не проверено')}</span><span>■ {t('Cancelled','Прервано')}</span></div>
     <div className="trace-scroll" tabIndex={0} role="region" aria-label={t('Scrollable write grid','Прокручиваемая сетка записей')}>
-      <div className="trace-matrix" style={{minWidth:`${125+requested*22}px`}}>
-        <div className="trace-row"><span className="trace-label">{t('Write','Запись')}</span><div className="trace-cells" style={{gridTemplateColumns:`repeat(${requested},minmax(20px,1fr))`}}>
+      <div className="trace-matrix" style={{minWidth:`${125+requested*27}px`}}>
+        <div className="trace-row"><span className="trace-label">{t('Write','Запись')}</span><div className="trace-cells" style={{gridTemplateColumns:`repeat(${requested},minmax(24px,1fr))`}}>
           {columns.map(n=><button type="button" className="trace-index" key={n} aria-label={`${t('Inspect write','Просмотреть запись')} ${n}`} aria-pressed={n===current} tabIndex={n===current?0:-1}
-            onClick={()=>setPicked(n)} onKeyDown={event=>{if(event.key==='ArrowRight'||event.key==='ArrowLeft'){event.preventDefault();const next=Math.max(1,Math.min(requested,n+(event.key==='ArrowRight'?1:-1)));setPicked(next);(event.currentTarget.parentElement?.children[next-1] as HTMLElement|undefined)?.focus();}}}>{requested<=20||n===1||n%10===0||n===current?n:'·'}</button>)}
+            onClick={()=>setPicked(n)} onKeyDown={event=>{if(['ArrowRight','ArrowLeft','Home','End'].includes(event.key)){event.preventDefault();const next=event.key==='Home'?1:event.key==='End'?requested:Math.max(1,Math.min(requested,n+(event.key==='ArrowRight'?1:-1)));setPicked(next);const target=event.currentTarget.parentElement?.children[next-1] as HTMLElement|undefined;target?.focus();target?.scrollIntoView({block:'nearest',inline:'nearest'});}}}>{requested<=20||n===1||n%10===0||n===current?n:'·'}</button>)}
         </div></div>
-        {rows.map(row=><div key={row.id} className="trace-row"><span className="trace-label">{row.label}</span><div className="trace-cells" style={{gridTemplateColumns:`repeat(${requested},minmax(20px,1fr))`}}>
+        {rows.map(row=><div key={row.id} className="trace-row"><span className="trace-label">{row.label}</span><div className="trace-cells" style={{gridTemplateColumns:`repeat(${requested},minmax(24px,1fr))`}}>
           {columns.map(n=>{
             let cell=traceCell(observed.get(n),row.region);
             if(!live&&!observed.has(n))cell={state:'not_attempted'};

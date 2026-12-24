@@ -9,7 +9,8 @@
   --line-soft: #2d2723;
   --text: #f4f0ec;
   --muted: #b2a7a0;
-  --faint: #8b817a;
+  --faint: #9d948d;
+  --control-line: #83786f;
   --accent: #f88433;
   --accent-hover: #ff9b54;
   --accent-wash: #3d281b;
@@ -28,7 +29,7 @@
   color-scheme: light;
   --bg: #f5f2ee; --sidebar: #fcfaf7; --panel: #fffdf9; --raised: #f2ede7;
   --canvas: #f8f3ec; --line: #dcd3ca; --line-soft: #e9e0d7; --text: #25201c;
-  --muted: #655a52; --faint: #74665b; --accent: #a74100; --accent-hover: #843700;
+  --muted: #655a52; --faint: #716156; --control-line: #8b7b6e; --accent: #a74100; --accent-hover: #843700;
   --accent-wash: #fbe2cf; --accent-line: #bc703a;
   --green: #196a37; --green-wash: #e0f3e4; --amber: #805100; --amber-wash: #f9edcf;
   --red: #a42722; --red-wash: #f8e4e2; --shadow: rgb(60 35 20 / 10%);
@@ -55,7 +56,7 @@ button.danger { color: var(--red); }
 button.bare { background: transparent; border-color: transparent; }
 .icon-button { padding: 6px; min-width: 34px; }
 input, select, textarea {
-  min-height: 35px; border: 1px solid var(--line); background: var(--canvas);
+  min-height: 35px; border: 1px solid var(--control-line); background: var(--canvas);
   border-radius: 7px; padding: 7px 10px; min-width: 0; max-width: 100%;
 }
 input::placeholder, textarea::placeholder { color: var(--faint); }

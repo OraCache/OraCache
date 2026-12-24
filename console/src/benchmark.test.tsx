@@ -3,7 +3,7 @@ import { plottedValue, axisLimit, gaugeReading } from './benchmark-plot';
 import { I18nProvider } from './i18n';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { BenchmarkMonitor, BenchmarkPage, BenchmarkResults, resultWarnings, localNetwork, networkPresets, selectedPreset, validNetwork, NetworkDiagram } from './benchmark';
+import { BenchmarkMonitor, BenchmarkPage, BenchmarkResults, resultWarnings, localNetwork, networkPresets, selectedPreset, selectedReplicationPreset, validNetwork, validReplicationNetwork, NetworkDiagram } from './benchmark';
 import type { Result } from './benchmark';
 const direct: Result = { mode: 'direct', requests: 100, success: 100, errors: 0, duration_ms: 1000, rps: 100, p50_ms: 2, p95_ms: 3, p99_ms: 4, db_selects: 100, pg_selects: 100, hits: 0, misses: 0, hit_rate: 0 };
 const warm: Result = { ...direct, mode: 'warm', p95_ms: 4, db_selects: 0, pg_selects: 0, hits: 100, hit_rate: 1 };
@@ -68,6 +68,10 @@ it('matches only exact presets and rejects fractional or out of bounds RTT', () 
   expect(selectedPreset({...localNetwork, db_rtt_ms: 23})).toBe('custom');
   expect(validNetwork({...localNetwork, client_rtt_ms:201})).toBe(false);
   expect(validNetwork({...localNetwork, client_rtt_ms:0.5})).toBe(false);
+  expect(validReplicationNetwork({...localNetwork,client_rtt_ms:NaN,replication_rtt_ms:{b:40}})).toBe(true);
+  expect(validReplicationNetwork({...localNetwork,replication_rtt_ms:{b:201}})).toBe(false);
+  expect(selectedReplicationPreset({...networkPresets.remote_db,replication_rtt_ms:{b:40,c:40}},['b','c'])).toBe('regional');
+  expect(selectedReplicationPreset({...networkPresets.remote_db,replication_rtt_ms:{b:40,c:160}},['b','c'])).toBe('custom');
 });
 it('does not illuminate unobserved database/cache paths or show flow while idle', () => {
   const idle=renderToStaticMarkup(<NetworkDiagram network={localNetwork} change={()=>undefined}/>);
@@ -253,6 +257,12 @@ it('distinguishes the untimed control path from the measured HTTP path',()=>{
   expect(html).not.toContain('benchmark-packet-track');
   const write=renderToStaticMarkup(<NetworkDiagram network={localNetwork} scenario="replication" change={()=>undefined}/>);
   expect(write).toContain('HTTP path · inactive');
+  expect(write).toContain('LocalOnly GET');
+  expect(write).toContain('Storage leader · Outbox / Sender');
+  expect(write).toContain('Storage leaders · Receiver');
+  expect(write).toContain('not through Gateway');
+  expect(write).toContain('Topology &amp; settings');
+  expect(write).not.toContain('data-disabled=');
 });
 it('renders a bounded draft separately from the deployed topology and calculates Raft majority',()=>{
   const shape={regions:2,partitions:2,replicas:3,gateways:1};

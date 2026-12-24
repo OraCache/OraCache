@@ -35,7 +35,16 @@ const replicationPresets:Record<NetworkPreset,number>={local:0,regional:40,remot
 export function selectedPreset(network: NetworkSettings): NetworkPreset | 'custom' {
   return (Object.keys(networkPresets) as NetworkPreset[]).find(key=>Object.entries(networkPresets[key]).every(([k,v])=>network[k as keyof NetworkSettings]===v)&&Object.values(network.replication_rtt_ms??{}).every(v=>v===replicationPresets[key])) ?? 'custom';
 }
-export const validNetwork = (network: NetworkSettings) => [network.client_rtt_ms,network.cache_rtt_ms,network.db_rtt_ms,...Object.values(network.replication_rtt_ms??{})].every(value=>Number.isInteger(value) && value>=0 && value<=200);
+const validRTT=(value:number)=>Number.isInteger(value)&&value>=0&&value<=200;
+export const validNetwork = (network: NetworkSettings) => [network.client_rtt_ms,network.cache_rtt_ms,network.db_rtt_ms,...Object.values(network.replication_rtt_ms??{})].every(validRTT);
+export const validReplicationNetwork=(network:NetworkSettings)=>Object.values(network.replication_rtt_ms??{}).every(validRTT);
+export function selectedReplicationPreset(network:NetworkSettings,targets:readonly string[]):'local'|'regional'|'cross_region'|'custom' {
+  const values=targets.map(id=>network.replication_rtt_ms?.[id]??0);
+  if(values.every(v=>v===0))return 'local';
+  if(values.every(v=>v===40))return 'regional';
+  if(values.every(v=>v===120))return 'cross_region';
+  return 'custom';
+}
 
 type Translate = (en: string, ru: string) => string;
 const viewName = (view: View | undefined, t: Translate) => view === 'overview' ? t('Profile overview', 'Расширенный профиль') : t('Basic profile', 'Базовый профиль');
@@ -71,30 +80,36 @@ export function NetworkDiagram({network, change, disabled = false, run,topology,
   const {t, locale} = useI18n();
   const fmt = format(locale);
   const [custom, setCustom] = useState(false);
+  const [replicationCustom,setReplicationCustom]=useState(false);
   const [motion, setMotion] = useState(true);
   const live = run?.state === 'running' && scenario==='read' ? run.live : undefined;
   const applied = run?.state === 'running' ? run.settings.network ?? localNetwork : network;
-  const preset = disabled && run?.state === 'running' ? selectedPreset(applied) : custom ? 'custom' : selectedPreset(network);
-  const applyPreset=(key:NetworkPreset)=>({...networkPresets[key], ...(topology?.replication_targets?.length ? {replication_rtt_ms:Object.fromEntries(topology.replication_targets.map(id=>[id,replicationPresets[key]]))}: {})});
+  const replicaMode=scenario==='replication';
+  const targets=topology?.replication_targets??[];
+  const frozen=disabled&&run?.state==='running';
+  const preset=replicaMode?(replicationCustom&&!frozen?'custom':selectedReplicationPreset(applied,targets)):(custom&&!frozen?'custom':selectedPreset(applied));
+  const applyPreset=(key:NetworkPreset)=>replicaMode?{...network,replication_rtt_ms:Object.fromEntries(targets.map(id=>[id,replicationPresets[key]]))}:{...networkPresets[key], ...(targets.length ? {replication_rtt_ms:Object.fromEntries(targets.map(id=>[id,replicationPresets[key]]))}: {})};
+  const choosePreset=(key:NetworkPreset|'custom')=>{if(replicaMode)setReplicationCustom(key==='custom');else setCustom(key==='custom');if(key!=='custom')change(applyPreset(key));};
   const activeTraffic = (kind:keyof NetworkSettings) => kind==='client_rtt_ms' ? (live?.completed ?? 0) : kind==='cache_rtt_ms' ? (live?.mode === 'direct' ? 0 : (live?.hits ?? 0)+(live?.misses ?? 0)) : (live?.db_selects ?? 0);
   const link = (kind:'client_rtt_ms'|'cache_rtt_ms'|'db_rtt_ms', label:string, countLabel:string) => {
     const count=activeTraffic(kind);
     return <div className={`benchmark-net-link ${kind}`} key={kind}>
-      <label>{label}<input type="number" min={0} max={200} required step={1} value={Number.isNaN(applied[kind]) ? '' : applied[kind]} disabled={disabled||scenario==='replication'}
+      <label>{label}<input type="number" min={0} max={200} required step={1} value={Number.isNaN(applied[kind]) ? '' : applied[kind]} disabled={disabled}
         onChange={event=>{setCustom(true);change({...network,[kind]:event.target.valueAsNumber});}}/><span>{t('ms RTT','мс RTT')}</span></label>
       <div className={`benchmark-link-rail ${live && count>0?'traffic':''}`} data-link={kind} aria-hidden="true"><div className="benchmark-link-spine"/><ArrowRight size={17} aria-hidden="true"/>{live && count>0 && motion && <span className="benchmark-packet-track"><span className="benchmark-packet"/></span>}</div>
       <small>{live ? `${fmt(count)} ${countLabel}` : '—'}</small>
     </div>;
   };
-  return <section className="benchmark-network">
+  const cache=<CacheTopologyBlock topology={topology} frozen={run?.state==='running'&&!!run.topology} delays={applied.replication_rtt_ms??{}} change={next=>{const updated={...network,replication_rtt_ms:next};if(replicaMode)setReplicationCustom(selectedReplicationPreset(updated,targets)==='custom');else setCustom(selectedPreset(updated)==='custom');change(updated);}} disabled={disabled} motion={motion} replicationResults={run?.state==='running'&&run.settings.scenario==='replication'?run.replication_results:[]}/>;
+  return <section className="benchmark-network" data-scenario={scenario}>
     <div className="benchmark-network-head"><div><h3>{t('Network topology & RTT','Схема сети и RTT')}</h3><p>{t('Added round-trip delays, not measured ping.','Добавленные задержки, не измеренный ping.')}</p></div>
-      <label>{t('Network scenario','Сетевой сценарий')}<select value={preset} disabled={disabled} onChange={e=>{const key=e.target.value as NetworkPreset|'custom';if(key==='custom'){setCustom(true);}else{setCustom(false);change(applyPreset(key));}}}>
-        <option value="local">{t('Local · 0 / 0 / 0','Локальный · 0 / 0 / 0')}</option>
-        <option value="regional">{t('Regional example · 20 / 4 / 40','Пример региона · 20 / 4 / 40')}{topology?.replication_targets?.length?' · repl 40':''}</option>
-        <option value="remote_db">{t('Remote database · 4 / 4 / 60','Удалённая БД · 4 / 4 / 60')}</option>
-        <option value="cross_region">{t('Cross-region example · 40 / 80 / 120','Межрегиональный пример · 40 / 80 / 120')}{topology?.replication_targets?.length?' · repl 120':''}</option>
+      <label>{replicaMode?t('Replication network scenario','Сетевой сценарий репликации'):t('Network scenario','Сетевой сценарий')}<select aria-label={replicaMode?t('Replication network scenario','Сетевой сценарий репликации'):t('Network scenario','Сетевой сценарий')} value={preset} disabled={disabled||(replicaMode&&!targets.length)} onChange={e=>choosePreset(e.target.value as NetworkPreset|'custom')}>
+        <option value="local">{replicaMode?t('Local · 0 ms','Локальный · 0 мс'):t('Local · 0 / 0 / 0','Локальный · 0 / 0 / 0')}</option>
+        <option value="regional">{replicaMode?t('Regional · 40 ms per slave','Региональный · 40 мс на slave'):t('Regional example · 20 / 4 / 40','Пример региона · 20 / 4 / 40')+(targets.length?' · repl 40':'')}</option>
+        {!replicaMode&&<option value="remote_db">{t('Remote database · 4 / 4 / 60','Удалённая БД · 4 / 4 / 60')}</option>}
+        <option value="cross_region">{replicaMode?t('Cross-region · 120 ms per slave','Межрегиональный · 120 мс на slave'):t('Cross-region example · 40 / 80 / 120','Межрегиональный пример · 40 / 80 / 120')+(targets.length?' · repl 120':'')}</option>
         <option value="custom">{t('Custom','Вручную')}</option>
-      </select></label><button type="button" disabled={disabled||preset==='local'} onClick={()=>{setCustom(false);change(applyPreset('local'));}}>{t('Reset to zero','Сбросить задержки')}</button>
+      </select></label><button type="button" disabled={disabled||preset==='local'||(replicaMode&&!targets.length)} onClick={()=>choosePreset('local')}>{replicaMode?t('Reset replication RTT','Сбросить RTT репликации'):t('Reset to zero','Сбросить задержки')}</button>
     <div className="benchmark-net-motion"><button type="button" className="bare" aria-label={motion?t('Pause flow animation','Приостановить анимацию'):t('Resume flow animation','Возобновить анимацию')} title={motion?t('Pause flow animation','Приостановить анимацию'):t('Resume flow animation','Возобновить анимацию')} onClick={()=>setMotion(value=>!value)}>{motion?<Pause size={15} aria-hidden="true"/>:<Play size={15} aria-hidden="true"/>}</button></div></div>
     <div className="bench-control-lane">
       <div className="bench-control-caption"><b>{t('Run control','Управление прогоном')}</b><small>{t('Not timed','Не измеряется')}</small></div>
@@ -104,20 +119,21 @@ export function NetworkDiagram({network, change, disabled = false, run,topology,
         <li><ArrowRight size={13} aria-hidden="true"/><Gauge size={15} aria-hidden="true"/>Go loadgen</li>
       </ol>
     </div>
-    <div className="bench-path-caption"><span>{scenario==='read'?t('Measured HTTP path','Измеряемый путь HTTP'):t('HTTP path · inactive','Путь HTTP · не активен')}</span><small data-frozen={disabled}>{disabled?t('Frozen for run','Зафиксировано'):t('Next run settings','Настройки следующего прогона')}</small></div>
-    <div className="benchmark-net-grid" data-disabled={scenario==='replication'}>
+    <div className="bench-path-caption"><span>{replicaMode?t('Direct gRPC experiment','Прямой эксперимент gRPC'):t('Measured HTTP path','Измеряемый путь HTTP')}</span><small data-frozen={frozen}>{frozen?t('Frozen for run','Зафиксировано'):disabled?t('Settings locked','Настройки заблокированы'):t('Next run settings','Настройки следующего прогона')}</small></div>
+    {replicaMode?<>
+      <ReplicationPath topology={topology} run={run} motion={motion} cache={cache}/>
+      <div className="repl-inactive-http"><b>{t('HTTP path · inactive','Путь HTTP · не активен')}</b><span>{t('Profile service and PostgreSQL are not on the measured path.','Сервис профилей и PostgreSQL не участвуют в измерении.')}</span><div><span>{t('Client ↔ profiles','Клиент ↔ профили')} <b>{Number.isFinite(applied.client_rtt_ms)?fmt(applied.client_rtt_ms):'—'} {t('ms','мс')}</b></span><span>{t('Profiles ↔ cache','Профили ↔ кэш')} <b>{Number.isFinite(applied.cache_rtt_ms)?fmt(applied.cache_rtt_ms):'—'} {t('ms','мс')}</b></span><span>{t('Profiles ↔ database','Профили ↔ БД')} <b>{Number.isFinite(applied.db_rtt_ms)?fmt(applied.db_rtt_ms):'—'} {t('ms','мс')}</b></span></div></div>
+    </>:<div className="benchmark-net-grid">
       <div className="benchmark-net-node net-client"><Gauge size={21}/><strong>{t('Load generator','Нагрузчик')}</strong><small>Go · HTTP</small></div>
       {link('client_rtt_ms',t('Client ↔ profiles','Клиент ↔ профили'),t('completed requests','выполненных запросов'))}
       <div className="benchmark-net-node net-profiles"><Server size={21}/><strong>{t('Profile service','Сервис профилей')}</strong><small>{t('Go · HTTP API','Go · HTTP API')}</small></div>
       {link('cache_rtt_ms',t('Profiles ↔ cache','Профили ↔ кэш'),t('cache read outcomes','исходов чтения из кэша'))}
-      <CacheTopologyBlock topology={topology} frozen={run?.state==='running'&&!!run.topology} delays={applied.replication_rtt_ms??{}} change={next=>{setCustom(true);change({...network,replication_rtt_ms:next});}} disabled={disabled} motion={motion} replicationResults={run?.state==='running'&&run.settings.scenario==='replication'?run.replication_results:[]}/>
+      {cache}
       {link('db_rtt_ms',t('Profiles ↔ database','Профили ↔ БД'),t('observed SELECTs','наблюдаемых SELECT'))}
       <div className="benchmark-net-node net-db"><Database size={21}/><strong>PostgreSQL</strong><small>SQL</small></div>
-    </div>
-    {scenario==='replication'&&<ReplicationPath topology={topology} run={run} motion={motion}/>}
-    {scenario==='replication'&&<p className="benchmark-network-foot">{t('Replication probe: direct gRPC to master and slave gateways. Profile service and PostgreSQL are not on this measured path.','Тест репликации: прямой gRPC в Gateway master и slave. Сервис профилей и PostgreSQL не участвуют в измерении.')}</p>}
+    </div>}
 
-    <p className="benchmark-network-foot"><Network size={15}/>{live ? t('Flow is illustrative, based on cumulative measured outcomes; dots are not individual packets.','Поток показан условно по накопленным наблюдаемым ответам; точки не являются отдельными пакетами.') : t('Configure the draft for the next run. Traffic is shown only during a measured phase.','Настройте следующий прогон. Поток показывается только на этапе измерения.')}</p>
+    {!replicaMode&&<p className="benchmark-network-foot"><Network size={15}/>{live ? t('Flow is illustrative, based on cumulative measured outcomes; dots are not individual packets.','Поток показан условно по накопленным наблюдаемым ответам; точки не являются отдельными пакетами.') : t('Configure the draft for the next run. Traffic is shown only during a measured phase.','Настройте следующий прогон. Поток показывается только на этапе измерения.')}</p>}
   </section>;
 }
 function DemoProfileSummary({value,bodyBytes}:{value:unknown;bodyBytes:number}) {
@@ -168,6 +184,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
   const [profile, setProfile] = useState<{ value: unknown; source: string; selects: string; view: View; id:number; bodyBytes:number; cacheKey?:string; region?:string }>();
   const [profileError, setProfileError] = useState('');
   const active = starting || run?.state === 'running';
+  const settingsLocked=active||!run||!!error;
   const measuredScenario: Scenario = run?.settings.scenario === 'replication' ? 'replication' : 'read';
   const scenario: Scenario = run?.state === 'running' ? measuredScenario : requestedScenario ?? measuredScenario;
   const setScenario = (value: Scenario) => setParams(previous => {
@@ -267,14 +284,14 @@ export function BenchmarkPage({ config }: { config?: Config }) {
   const unlimited = settings.rate_mode==='unlimited';
   const canReplicate=!!topology?.ready && topology.regions.length>=2;
   const valid = (scenario==='replication'?canReplicate && Number.isInteger(writes)&&writes>=1&&writes<=100:
-    patterns.includes(settings.access_pattern??'hot') && controls.every(c => (c.key==='rps' && unlimited) || Number.isInteger(settings[c.key]) && settings[c.key] >= c.min && settings[c.key] <= c.max)) && validNetwork(settings.network ?? localNetwork);
+    patterns.includes(settings.access_pattern??'hot') && controls.every(c => (c.key==='rps' && unlimited) || Number.isInteger(settings[c.key]) && settings[c.key] >= c.min && settings[c.key] <= c.max)) && (scenario==='replication'?validReplicationNetwork(settings.network??localNetwork):validNetwork(settings.network??localNetwork));
   const available=!topology||topology.ready||(!topology.regions.length&&topology.error?.includes('not configured'));
   const currentTopology=run?.state==='running'?(run.topology??topology):topology;
   const observedRun = starting ? undefined : run?.state==='running' ? run : runs[scenario];
   const draft: Run = {state:'idle',phase:'idle',completed:0,total:0,results:[],settings:{...settings,scenario}};
-  const diagram=<NetworkDiagram network={settings.network??localNetwork} run={observedRun} topology={currentTopology} scenario={scenario} change={network=>setSettings(s=>({...s,network}))} disabled={active}/>;
+  const diagram=<NetworkDiagram network={settings.network??localNetwork} run={observedRun} topology={currentTopology} scenario={scenario} change={network=>setSettings(s=>({...s,network}))} disabled={settingsLocked}/>;
   return <div className="stack benchmark-page">
-    <Heading title={t("Cache Benchmark", "Тестирование кэша")} caption={t('PostgreSQL and OraCache on the same HTTP workload','PostgreSQL и OraCache под одинаковой HTTP-нагрузкой')} icon={<BarChart3 size={24} />} action={enabled&&<><ReportButton run={observedRun}/><RunJournal current={run}/></>}/>
+    <Heading title={t("Cache Benchmark", "Тестирование кэша")} caption={scenario==='replication'?t('Independent regional delivery measurements via gRPC','Независимые замеры межрегиональной доставки gRPC'):t('PostgreSQL and OraCache on the same HTTP workload','PostgreSQL и OraCache под одинаковой HTTP-нагрузкой')} icon={<BarChart3 size={24} />} action={enabled&&<><ReportButton run={observedRun}/><RunJournal current={run}/></>}/>
     {!enabled ? <Panel title={t("Profile demo environment", "Демонстрационный стенд профилей")}><Empty>{config ? t('Benchmark services are not configured. Launch the profile demo stack to enable this page.', 'Сервисы тестирования не настроены. Запустите демонстрационный стенд профилей.') : t('Waiting for console configuration…', 'Ожидание конфигурации консоли…')}</Empty></Panel> : <>
       <div className="bench-launch">
         <div className="bench-experiment" role="group" aria-label={t('Experiment','Эксперимент')}>
@@ -284,14 +301,14 @@ export function BenchmarkPage({ config }: { config?: Config }) {
         </div>
         <form className={scenario==='read'?'benchmark-form':'benchmark-form replication-form'} onSubmit={e => { e.preventDefault(); void start(); }}>
           {scenario==='read'?<>
-          <label className="benchmark-view-control">{t("Workload", "Сценарий нагрузки")}<select value={settings.view} disabled={active} onChange={e => setSettings(s => ({ ...s, view: e.target.value as View }))}><option value="overview">{t("Profile overview", "Расширенный профиль")}</option><option value="basic">{t("Basic profile", "Базовый профиль")}</option></select></label>
-          <label>{t('Key access','Доступ к ключам')}<select name="access_pattern" value={settings.access_pattern??'hot'} disabled={active} aria-describedby="bench-pattern-rule" onChange={event=>setSettings(s=>({...s,access_pattern:event.target.value as AccessPattern}))}>{patterns.map(pattern=><option key={pattern} value={pattern}>{patternName(pattern,t)}</option>)}</select></label>
-          {controls.filter(c=>c.key!=='rps').map(c => <label key={c.key}>{c.key==='seed'?'Seed':t(c.title,c.ru)}<input aria-label={c.key==='seed'?t(c.title,c.ru):undefined} title={c.key==='seed'?t(c.title,c.ru):undefined} type="number" name={c.key} required min={c.min} max={c.max} step={1} value={Number.isNaN(settings[c.key])?'':settings[c.key]} disabled={active}
+          <label className="benchmark-view-control">{t("Workload", "Сценарий нагрузки")}<select value={settings.view} disabled={settingsLocked} onChange={e => setSettings(s => ({ ...s, view: e.target.value as View }))}><option value="overview">{t("Profile overview", "Расширенный профиль")}</option><option value="basic">{t("Basic profile", "Базовый профиль")}</option></select></label>
+          <label>{t('Key access','Доступ к ключам')}<select name="access_pattern" value={settings.access_pattern??'hot'} disabled={settingsLocked} aria-describedby="bench-pattern-rule" onChange={event=>setSettings(s=>({...s,access_pattern:event.target.value as AccessPattern}))}>{patterns.map(pattern=><option key={pattern} value={pattern}>{patternName(pattern,t)}</option>)}</select></label>
+          {controls.filter(c=>c.key!=='rps').map(c => <label key={c.key}>{c.key==='seed'?'Seed':t(c.title,c.ru)}<input aria-label={c.key==='seed'?t(c.title,c.ru):undefined} title={c.key==='seed'?t(c.title,c.ru):undefined} type="number" name={c.key} required min={c.min} max={c.max} step={1} value={Number.isNaN(settings[c.key])?'':settings[c.key]} disabled={settingsLocked}
             onChange={e=>setSettings(s=>({...s,[c.key]:e.target.valueAsNumber}))} aria-describedby={c.key==='concurrency'?'bench-concurrency-help':undefined}/></label>)}
-          <label>{t('Rate mode','Режим нагрузки')}<select name="rate_mode" value={settings.rate_mode??'fixed'} disabled={active} onChange={e=>setSettings(s=>({...s,rate_mode:e.target.value as RateMode,rps:e.target.value==='fixed'&&s.rps===0?defaultSettings.rps:s.rps}))}><option value="fixed">{t('Fixed RPS','Фиксированный RPS')}</option><option value="unlimited">{t('Unlimited RPS','Без лимита RPS')}</option></select></label>
-          <label>{t('Target RPS','Целевой RPS')}<input type="number" name="rps" required={!unlimited} min={20} max={500} step={1} value={unlimited||Number.isNaN(settings.rps)?'':settings.rps} placeholder={unlimited?t('No limit','Без лимита'):undefined} disabled={active||unlimited}
+          <label>{t('Rate mode','Режим нагрузки')}<select name="rate_mode" value={settings.rate_mode??'fixed'} disabled={settingsLocked} onChange={e=>setSettings(s=>({...s,rate_mode:e.target.value as RateMode,rps:e.target.value==='fixed'&&s.rps===0?defaultSettings.rps:s.rps}))}><option value="fixed">{t('Fixed RPS','Фиксированный RPS')}</option><option value="unlimited">{t('Unlimited RPS','Без лимита RPS')}</option></select></label>
+          <label>{t('Target RPS','Целевой RPS')}<input type="number" name="rps" required={!unlimited} min={20} max={500} step={1} value={unlimited||Number.isNaN(settings.rps)?'':settings.rps} placeholder={unlimited?t('No limit','Без лимита'):undefined} disabled={settingsLocked||unlimited}
             onChange={e=>setSettings(s=>({...s,rps:e.target.valueAsNumber}))}/></label>
-          </>:<label>{t('Sequential writes','Последовательных записей')}<input type="number" min={1} max={100} step={1} required value={Number.isNaN(writes)?'':writes} disabled={active} onChange={event=>setWrites(event.target.valueAsNumber)}/></label>}
+          </>:<label>{t('Sequential writes','Последовательных записей')}<input type="number" min={1} max={100} step={1} required value={Number.isNaN(writes)?'':writes} disabled={settingsLocked} onChange={event=>setWrites(event.target.valueAsNumber)}/></label>}
           {run?.state==='running'?<button type="button" className="bench-stop" disabled={!run.id||stopping} onClick={()=>{void stop();}}><Square size={15} aria-hidden="true"/>{stopping?t('Stopping…','Остановка…'):t('Stop run','Остановить прогон')}</button>:
           <button type="submit" className="primary" disabled={!valid || !available || active || reading || !run || !!error}><Play size={16} aria-hidden="true"/>{active ? t('Running…', 'Выполняется…') : scenario==='replication'?t('Measure replication','Проверить репликацию'):t('Compare modes', 'Сравнить режимы')}</button>}
         </form>
