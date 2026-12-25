@@ -1,8 +1,26 @@
-import {expect,test} from '@playwright/test';
-import type {Run} from '../src/benchmark';
+import {expect,test,type Page} from '@playwright/test';
+import {fileURLToPath} from 'node:url';
+import type {Run,Result,PhaseSeries} from '../src/benchmark';
 import type {BenchmarkTopology} from '../src/benchmark-topology';
 import {demoPresetSettings} from '../src/benchmark-demo-presets';
 import {openAdvanced,selectBenchmarkMode} from './benchmark-controls';
+import type {PulseResult} from '../src/benchmark-pulse';
+
+// Serve the already-built bundle entirely through Playwright's browser route.
+// No server, worker or access to a running OraCache deployment is required.
+const fixtureOrigin='http://oracache-ui-fixture.test';
+async function staticBundle(page:Page) {
+  await page.route('**/*',async route=>{
+    const url=new URL(route.request().url());
+    if(url.origin!==fixtureOrigin||url.pathname.startsWith('/api/'))return route.abort();
+    const asset=/^\/(?:assets\/[A-Za-z0-9._-]+|logo\.svg|favicon\.ico)$/.test(url.pathname)?url.pathname:'/index.html';
+    try {return await route.fulfill({path:fileURLToPath(new URL('../dist'+asset,import.meta.url))});}
+    catch {return route.fulfill({status:404,body:'Fixture resource not found'});}
+  });
+}
+const configFixture={benchmark_enabled:true,profile:'Local Docker',regions:[],grafana:'',version:'fixture',write_enabled:false,docker_writes:false,image:'',network:''};
+const snapshotFixture=()=>({at:new Date().toISOString(),topology_at:new Date().toISOString(),control:'connecting',docker:'',monitoring:'',grafana:'',config:null,routes:null,metrics:null,containers:null,events:[]});
+const topologyFixture:BenchmarkTopology={ready:true,revision:1,partition_count:1,regions:[{id:'region-a',role:'master',gateways:[{id:'gw-a',ready:true}],partitions:[{id:0,group_id:'group-a',leader:'node-a',replicas:[{id:'node-a',ready:true,role:'leader'}]}]}],replication_targets:[]};
 
 // Browser-only fixture: every API call is intercepted. No Compose deployment,
 // data changes, or actual benchmark requests. Real measurement specs are separate.
@@ -10,14 +28,15 @@ test('one compact mode selector, honest presets, locking and topology access',as
   const errors:string[]=[];
   page.on('pageerror',error=>errors.push(error.message));
   await page.addInitScript(()=>localStorage.setItem('oracache-language','ru'));
-  const topology:BenchmarkTopology={ready:true,revision:1,partition_count:1,regions:[{id:'region-a',role:'master',gateways:[{id:'gw-a',ready:true}],partitions:[{id:0,group_id:'group-a',leader:'node-a',replicas:[{id:'node-a',ready:true,role:'leader'}]}]}],replication_targets:[]};
+  await staticBundle(page);
+  const topology=topologyFixture;
   let current:Run={state:'idle',phase:'idle',completed:0,total:0,settings:demoPresetSettings('local_overview',[]),results:[]};
   const posts:string[]=[];
   await page.route('**/api/v1/**',async route=>{
     const path=new URL(route.request().url()).pathname;
     switch(path){
-      case '/api/v1/config':return route.fulfill({json:{benchmark_enabled:true,profile:'Local Docker',regions:[],grafana:'',version:'fixture',write_enabled:false,docker_writes:false,image:'',network:''}});
-      case '/api/v1/snapshot':return route.fulfill({json:{at:new Date().toISOString(),topology_at:new Date().toISOString(),control:'connecting',docker:'',monitoring:'',grafana:'',config:null,routes:null,metrics:null,containers:null,events:[]}});
+      case '/api/v1/config':return route.fulfill({json:configFixture});
+      case '/api/v1/snapshot':return route.fulfill({json:snapshotFixture()});
       case '/api/v1/benchmark/runs/current':return route.fulfill({json:current});
       case '/api/v1/benchmark/runs/history':return route.fulfill({json:[]});
       case '/api/v1/benchmark/topology':return route.fulfill({json:topology});
@@ -30,7 +49,7 @@ test('one compact mode selector, honest presets, locking and topology access',as
       default:return route.fulfill({status:404,json:{error:'Fixture does not implement this route'}});
     }
   });
-  await page.goto('/benchmark');
+  await page.goto(fixtureOrigin+'/benchmark');
   const mode=page.getByRole('combobox',{name:'Что тестируем',exact:true});
   const preset=page.getByRole('combobox',{name:'Сценарий',exact:true});
   const read=page.getByRole('spinbutton',{name:'Чтение, запр./с'});
@@ -43,7 +62,11 @@ test('one compact mode selector, honest presets, locking and topology access',as
   await expect(page.locator('.benchmark-network')).not.toBeVisible();
   await expect(page.locator('.pulse-more')).not.toHaveAttribute('open','');
   await expect(page.locator('.cockpit-details-drawer')).not.toHaveAttribute('open','');
+  await expect(preset).toHaveValue('local_overview');
+  await preset.selectOption('intense');
+  await expect(page.locator('.demo-short-window')).toBeVisible();
   await preset.selectOption('database_wan');
+  await expect(page.locator('.demo-short-window')).toHaveCount(0);
   await expect(preset).toHaveValue('database_wan');
   await expect(page.getByRole('spinbutton',{name:'Задержка БД'})).toHaveValue('60');
   await read.fill('101');
@@ -55,6 +78,31 @@ test('one compact mode selector, honest presets, locking and topology access',as
   expect(posts).toHaveLength(0);
   await openAdvanced(page);
   await expect(page.getByLabel('Запросов на каждый этап')).toHaveValue('1000');
+  const feedback=page.locator('#benchmark-launch-feedback');
+  await expect(feedback).toBeEmpty();
+  await read.fill('0');
+  await write.fill('0');
+  await expect(start).toBeDisabled();
+  await expect(read).toHaveAttribute('aria-invalid','true');
+  await expect(write).toHaveAttribute('aria-invalid','true');
+  await expect(feedback).toContainText('больше нуля');
+  await read.fill('10001');
+  await expect(feedback).toContainText('предел нагрузчика, а не кэша');
+  await read.fill('1');
+  await expect(feedback).toContainText('300 с');
+  await read.fill('200');
+  await expect(start).toBeEnabled();
+  const seed=page.getByLabel('Номер последовательности запросов');
+  await seed.fill('0');
+  await expect(seed).toHaveAttribute('aria-invalid','true');
+  await expect(feedback).toContainText('номер последовательности');
+  await seed.fill('42');
+  const rtt=page.getByRole('spinbutton',{name:'Задержка БД'});
+  await rtt.fill('201');
+  await expect(start).toBeDisabled();
+  await expect(feedback).toContainText('задержки RTT');
+  await rtt.fill('0');
+  await expect(feedback).toBeEmpty();
   await expect(page.locator('select[name="auto_concurrency"]')).toHaveValue('auto');
   await expect(page.locator('input[name="concurrency"]')).toHaveCount(0);
   await page.getByLabel('Выбор профилей').selectOption('uniform');
@@ -63,7 +111,20 @@ test('one compact mode selector, honest presets, locking and topology access',as
   await expect(page.locator('.benchmark-network')).toBeVisible();
   await expect(page.locator('.benchmark-network').locator('..').locator(':scope > summary')).toBeFocused();
   await selectBenchmarkMode(page,'stress');
-  await expect(page.getByRole('button',{name:'Запустить стресс-тест'})).toBeVisible();
+  const stressStart=page.getByRole('button',{name:'Запустить стресс-тест'});
+  await expect(stressStart).toBeVisible();
+  const duration=page.locator('input[name="stress_duration_sec"]');
+  await duration.fill('31');
+  await expect(stressStart).toBeDisabled();
+  await expect(duration).toHaveAttribute('aria-invalid','true');
+  await expect(feedback).toContainText('длительность от 1 до 30');
+  await duration.fill('30');
+  await page.locator('input[name="stress_read_rps"]').fill('20000');
+  await expect(feedback).toContainText('Лимит нагрузчика');
+  await expect(stressStart).toBeDisabled();
+  await page.getByRole('button',{name:'Короткая проверка'}).click();
+  await expect(stressStart).toBeEnabled();
+  await expect(feedback).toBeEmpty();
   await page.getByRole('button',{name:'К настройкам стенда'}).click();
   await expect(mode).toHaveValue('read');
   await preset.selectOption('local_overview');
@@ -78,5 +139,96 @@ test('one compact mode selector, honest presets, locking and topology access',as
   await expect(start).toBeEnabled();
   await page.setViewportSize({width:390,height:844});
   expect(await page.locator('body').evaluate(body=>body.scrollWidth)).toBeLessThanOrEqual(390);
+  expect(errors).toEqual([]);
+});
+
+
+// Deliberately incomplete, browser-only measurements exercise the distinction
+// between a measured zero and an absent sample; they are not benchmark claims.
+function mixedPhaseFixture():Run {
+  const phases=['direct','cold','warm'] as const;
+  const results:Result[]=phases.map((mode,i)=>{
+    const read95=[11,22,33][i]!,write95=[101,202,undefined][i];
+    const selects=[80,22,0][i]!,updates=i===2?undefined:20;
+    const pulse:PulseResult={
+      read:{sent:80,success:80,errors:0,late:0,capacity:0,p50_ms:1,p95_ms:read95,p99_ms:read95+1},
+      write:{sent:20,success:20,errors:0,late:0,capacity:0,p50_ms:write95===undefined?undefined:2,p95_ms:write95,p99_ms:write95===undefined?undefined:write95+1},
+      ops:{select:selects,update:updates??0,get:i?80:0,fill:i===1?22:0,invalidate:i?20:0},
+      missing:i===2?1:0,peak_in_flight:5,limit:256,verified_writes:20,pg_updates:updates,
+    };
+    return {mode,requests:100,success:100,errors:0,duration_ms:1000,rps:100,p50_ms:1,p95_ms:999,p99_ms:1000,db_selects:selects,pg_selects:selects,hits:i?80-selects:0,misses:i?selects:0,hit_rate:i?(80-selects)/80:0,pulse};
+  });
+  const series:PhaseSeries[]=results.map(r=>({mode:r.mode,interval_ms:1000,partial:false,windows:[{start_ms:0,end_ms:1000,completed:100,success:100,errors:0,rps:100,p50_ms:1,p95_ms:r.p95_ms,p99_ms:r.p99_ms,hits:r.hits,misses:r.misses,response_selects:r.pg_selects,pulse:r.pulse}]}));
+  return {id:'phase-fixture-only',state:'done',phase:'done',completed:300,total:300,settings:{...demoPresetSettings('mixed',[]),requests:100},topology:topologyFixture,topology_status:'matched',results,series};
+}
+
+test('phase matrix isolates read and write samples and filters all charts by keyboard',async({page})=>{
+  const errors:string[]=[];page.on('pageerror',error=>errors.push(error.message));
+  await page.addInitScript(()=>localStorage.setItem('oracache-language','ru'));
+  await staticBundle(page);
+  const current=mixedPhaseFixture();
+  await page.route('**/api/v1/**',async route=>{
+    expect(route.request().method()).toBe('GET');
+    switch(new URL(route.request().url()).pathname){
+      case '/api/v1/config':return route.fulfill({json:configFixture});
+      case '/api/v1/snapshot':return route.fulfill({json:snapshotFixture()});
+      case '/api/v1/benchmark/runs/current':return route.fulfill({json:current});
+      case '/api/v1/benchmark/runs/history':return route.fulfill({json:[]});
+      case '/api/v1/benchmark/topology':return route.fulfill({json:topologyFixture});
+      default:return route.fulfill({status:404,json:{error:'Fixture does not implement this route'}});
+    }
+  });
+  await page.goto(fixtureOrigin+'/benchmark');
+  const matrix=page.locator('.phase-evidence');
+  const read=matrix.getByRole('button',{name:'Чтение',exact:true});
+  const write=matrix.getByRole('button',{name:'Запись',exact:true});
+  const all=matrix.getByRole('button',{name:'Все этапы',exact:true});
+  const cold=matrix.locator('.phase-row.phase-cold button');
+  const warm=matrix.locator('.phase-row.phase-warm button');
+  const cells=(mode:string)=>matrix.locator('.phase-row.phase-'+mode+' td b');
+  const charts=page.locator('.pulse-charts');
+  await expect(matrix).toBeVisible();
+  await expect(read).toHaveAttribute('aria-pressed','true');
+  await expect(write).toHaveAttribute('aria-pressed','false');
+  await expect(cells('direct')).toHaveText(['11 мс','80']);
+  await expect(cells('cold')).toHaveText(['22 мс','22']);
+  await expect(cells('warm')).toHaveText(['33 мс','0']);
+  // HTTP aggregate p95=999 in the fixture; it must never replace per-op p95.
+  await expect(matrix).not.toContainText('999');
+  await expect(matrix.locator('.phase-change')).toHaveCount(0);
+  await write.focus();await write.press('Space');
+  await expect(write).toBeFocused();
+  await expect(write).toHaveAttribute('aria-pressed','true');
+  await expect(read).toHaveAttribute('aria-pressed','false');
+  await expect(cells('direct')).toHaveText(['101 мс','20']);
+  await expect(cells('cold')).toHaveText(['202 мс','20']);
+  await expect(cells('warm')).toHaveText(['—','—']);
+  await expect(all).toHaveAttribute('aria-pressed','true');
+  await expect(charts.locator('[data-series]')).toHaveCount(12);
+  await cold.focus();await cold.press('Enter');
+  await expect(cold).toBeFocused();
+  await expect(cold).toHaveAttribute('aria-pressed','true');
+  await expect(all).toHaveAttribute('aria-pressed','false');
+  await expect(charts.locator('[data-series]')).toHaveCount(4);
+  await expect(charts.locator('[data-series="cold"]')).toHaveCount(4);
+  await expect(charts.locator('[data-series="direct"], [data-series="warm"]')).toHaveCount(0);
+  await warm.click();
+  await expect(warm).toHaveAttribute('aria-pressed','true');
+  await expect(cold).toHaveAttribute('aria-pressed','false');
+  await expect(charts.locator('[data-series="warm"]')).toHaveCount(4);
+  await read.focus();await read.press('Enter');
+  await expect(cells('warm')).toHaveText(['33 мс','0']);
+  await expect(warm).toHaveAttribute('aria-pressed','true');
+  await all.focus();await all.press('Space');
+  await expect(all).toBeFocused();
+  await expect(all).toHaveAttribute('aria-pressed','true');
+  await expect(warm).toHaveAttribute('aria-pressed','false');
+  await expect(charts.locator('[data-series]')).toHaveCount(12);
+  for(const phase of ['direct','cold','warm'])await expect(charts.locator('[data-series="'+phase+'"]')).toHaveCount(4);
+  await page.setViewportSize({width:390,height:844});
+  await expect(matrix).toBeVisible();
+  await expect(charts).toBeVisible();
+  expect(await page.locator('body').evaluate(el=>el.scrollWidth)).toBeLessThanOrEqual(390);
+  expect(await matrix.evaluate(el=>el.scrollWidth)).toBeLessThanOrEqual(await matrix.evaluate(el=>el.clientWidth));
   expect(errors).toEqual([]);
 });

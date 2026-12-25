@@ -13,14 +13,14 @@ python3 scripts/profile-stand-manager.py
 ```
 
 Перейдите по ссылке **[4090/benchmark](http://127.0.0.1:4090/benchmark)**,
-при первом запуске нажмите **Apply and start**. Дождитесь готовности и
+при первом запуске нажмите **Start stand / Запустить стенд**. Дождитесь готовности и
 запустите сравнение или другой вид измерения из интерфейса.
 На уже работающем стенде просто откройте ссылку. Не запускайте одновременно
 второй менеджер или прежние стенды на 4088/4089 для этой демонстрации.
 Первый запуск требует сети для загрузки образов и зависимостей.
 
 EN: After cloning the repository, start Docker and run one of these commands.
-Open the local URL, press **Apply and start** on first launch, wait for the UI,
+Open the local URL, press **Start stand / Запустить стенд** on first launch, wait for the UI,
 and start a test. Keep the manager terminal running throughout the demo.
 Select EN/RU in the console. Stop the stand from its own UI, then press Ctrl+C
 in the manager terminal. Stopping does not delete database volumes or results.
@@ -71,7 +71,7 @@ flowchart LR
 После запуска менеджера по инструкции выше откройте 4090/benchmark.
 Пока контейнеры не готовы, на этом адресе остаётся панель запуска. После
 проверки готовности открывается консоль. В сетевой схеме откройте настройки
-OraCache или PostgreSQL, выберите параметры и подтвердите действие. «Применить и запустить» только поднимает стенд,
+OraCache или PostgreSQL, выберите параметры и подтвердите действие. «Применить конфигурацию» перезапускает стенд без теста,
 «Запустить стенд и тест» дополнительно запускает выбранный HTTP-тест ровно один
 раз после успешной проверки; обычный ручной старт остаётся. Перезапуск и
 остановка недоступны при активном замере.
@@ -152,9 +152,7 @@ Compose provider не создаёт.
 из `pg_stat_statements` появляется только после окончания этапа. Сводка сопоставляет
 текущий этап с прямым: частичная выборка помечена как предварительная; отсутствие
 данных не считается нулём. В разделе «Результаты измерений» доступны таблица и
-JSON со всеми точными результатами, ID/временем прогона, интервалами и настройками. Над графиком показана схема сети с изменяемыми RTT и спидометр RPS
-текущего измеряемого этапа (после завершения — последнего завершённого этапа).
-Скорость берётся из фактической телеметрии, а не из заданной нагрузки.
+JSON со всеми точными результатами, ID/временем прогона, интервалами и настройками. Над графиком показана схема сети с изменяемыми RTT и шестью спидометрами: начатые запросы генератора, операции PostgreSQL и OraCache, раздельно по чтению и записи. Цель не подменяет измеренное значение.
 Ручной просмотр профиля раскрывается отдельно.
 
 ## Pulse Flow: сравнительное HTTP-чтение и запись
@@ -525,7 +523,7 @@ Docker-томе `benchmark-journal`; история доступна после 
   `cancel_requested` во время остановки и `cancelled` после cleanup.
 
 ### Reading the live instrument
-The browser sends run-control requests through Console API to the Go load generator. That control lane is not part of the measured HTTP latency. The read experiment measures the Go generator → profile service → PostgreSQL/OraCache path; the write/replication experiment instead uses the direct gRPC gateways and leaves the HTTP path inactive. The speedometer shows the active measured phase's average completed requests per second, and the two differences beneath the phase indicators compare measured HTTP p95 and normalized SQL per 100 successful requests with direct reads. During a phase the differences are preliminary; the full percentile/counter table and interval charts remain available.
+The browser controls a server-side Go generator; its control calls are outside measured latency. HTTP comparison (reads, writes or both) exercises the profile service directly against PostgreSQL, then with cold and warm cache. Native stress and regional delivery use the gateways without the profile HTTP path. In comparison, the generator dials count **started** HTTP operations/s, PostgreSQL dials show SELECT/UPDATE per second, and cache dials show GET and fill/invalidate RPCs/s. Live values are the last measured interval; completed-phase values are its averages. These are not interchangeable with the configured targets or the number of successful responses. The comparison matrix shows per-operation p95 and measured database totals; select a stage to filter plots or switch between read and write. Warm-vs-direct percentage changes require complete comparable phases. Raw observations are still available if the comparison is inconclusive.
 
 The cache dialog distinguishes the CP snapshot frozen at run start from the live topology. Its separate dashed deployment preview describes **not-yet-deployed** counts and Raft majority, not readiness or elected leaders. Presets and "Use live counts" set only the proposed configuration; the latter is offered only for uniform supported topologies. The generated start command remains the explicit bounded local fixture workflow. No browser-side Docker control or live resharding is attempted.
 

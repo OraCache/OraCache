@@ -1,4 +1,5 @@
-import {Check, Circle, LoaderCircle} from 'lucide-react';
+import {Circle, LoaderCircle, Square, Triangle} from 'lucide-react';
+import {useState} from 'react';
 import type {Run, Result} from './benchmark';
 import {modes, phaseLabel, type Phase} from './benchmark-chart-utils';
 import {useI18n} from './i18n';
@@ -29,58 +30,55 @@ export function phaseEvidenceComparable(run?: Run): boolean {
   });
 }
 
-function Comparison({label, unit, values, showChange, help}: {
-  label: string; unit?: string; values: Slots; showChange: boolean; help?: string;
-}) {
-  const {t,locale} = useI18n();
-  const max = Math.max(0,...values.map(v => v ?? 0));
-  const [direct,,warm] = values;
-  const pct = !showChange || warm === undefined || !direct ? undefined : (warm-direct)/direct*100;
-  const format = (n: number) => n.toLocaleString(locale,{maximumFractionDigits:unit?2:0});
-  return <section className="phase-measure">
-    <header><h4 title={help}>{label}</h4>{pct !== undefined &&
-      <span className="phase-change" data-sign={Math.abs(pct)<0.05?'same':pct<0?'lower':'higher'} title={t('Warm cache vs direct database','Прогретый кэш относительно прямой БД')}>
-        {Math.abs(pct)<0.05?'0':(pct<0?'−':'+')+Math.abs(pct).toLocaleString(locale,{maximumFractionDigits:1})}%</span>}
-    </header>
-    <dl>{modes.map((phase,i) => {
-      const n = values[i];
-      return <div key={phase} className={'phase-row phase-'+phase}>
-        <dt>{phaseLabel(phase,t)}</dt>
-        <dd><div className="phase-track" aria-hidden="true"><i style={{transform:'scaleX('+(n === undefined || !max ? 0 : n/max)+')'}}/></div>
-          <b>{n === undefined?'—':format(n)}{n !== undefined&&unit&&<small> {unit}</small>}</b></dd>
-      </div>;
-    })}</dl>
-  </section>;
+type Filter=Phase|'all';
+function Change({values,allowed}:{values:Slots;allowed:boolean}){
+  const {t,locale}=useI18n();
+  const [direct,,warm]=values;
+  if(!allowed||!direct||warm===undefined)return null;
+  const pct=(warm-direct)/direct*100;
+  const sign=Math.abs(pct)<0.05?'same':pct<0?'lower':'higher';
+  return <span className="phase-change" data-sign={sign} title={t('Warm cache vs direct database','Прогретый кэш относительно прямой БД')}>{sign==='same'?'0':(pct<0?'−':'+')+Math.abs(pct).toLocaleString(locale,{maximumFractionDigits:1})}%</span>;
 }
 
-export function PhaseEvidence({run,showWrite,showRead=true}: {run?: Run;showWrite:boolean;showRead?:boolean}) {
-  const {t} = useI18n();
+export function PhaseEvidence({run,showWrite,showRead=true,filter='all',setFilter}: {
+  run?:Run;showWrite:boolean;showRead?:boolean;filter?:Filter;setFilter?:(v:Filter)=>void
+}){
+  const {t,locale}=useI18n();
+  const [choice,choose]=useState<'read'|'write'>('read');
+  const op=showRead&&showWrite?choice:showWrite?'write':'read';
   const rows=modes.map(m=>run?.results?.find(r=>r.mode===m));
-  const has=rows.some(Boolean);
-  const completed=run?.state==='done' && rows.every(Boolean);
+  const finished=run?.state==='done'&&rows.every(Boolean);
   const comparable=phaseEvidenceComparable(run);
-  const values=(metric:Metric):Slots=>[measure(rows[0],metric),measure(rows[1],metric),measure(rows[2],metric)];
   const current=(m:Phase)=>run?.state==='running'&&run.phase===m;
+  const values=(metric:Metric):Slots=>modes.map((phase,i)=>{
+    const live=current(phase)&&run?.live?.mode===phase?run.live:undefined;
+    if(!rows[i]&&live&&(metric==='read'||metric==='write')){
+      const measured=live.pulse?.[metric];
+      return measured?.success?finite(measured.p95_ms):undefined;
+    }
+    return measure(rows[i],metric);
+  }) as Slots;
+  const ms=t('ms','мс');
+  const columns=[{key:op,label:op==='read'?t('Read latency · p95','Задержка чтения · p95'):t('Write latency · p95','Задержка записи · p95'),values:values(op),unit:ms},
+    {key:'sql',label:op==='read'?t('Database reads','Чтений в БД'):t('Database writes','Записей в БД'),values:values(op==='read'?'select':'update'),unit:''}];
   return <div className="phase-evidence">
-    <ol className="phase-ribbon" aria-label={t('Test progress','Ход теста')}>{modes.map((m,i)=>{
-      const state=rows[i]?'done':current(m)?'active':'waiting';
-      const Icon=state==='done'?Check:state==='active'?LoaderCircle:Circle;
-      const expected=run?.settings.requests??0;
-      const observed=current(m)&&run?.live?.mode===m?run.live.completed:undefined;
-      const pct=observed!==undefined&&expected>0?Math.min(100,100*observed/expected):undefined;
-      return <li key={m} className={'phase-'+m} data-state={state} aria-current={current(m)?'step':undefined}>
-        <Icon size={14} aria-hidden="true"/><span>{phaseLabel(m,t)}</span>
-        {pct!==undefined&&<span className="phase-fill" role="progressbar" aria-label={phaseLabel(m,t)} aria-valuemin={0} aria-valuemax={expected} aria-valuenow={observed} title={observed+' / '+expected}><i style={{transform:'scaleX('+pct/100+')'}}/></span>}
-        <span className="sr-only"> · {state==='done'?t('Measured','Замер получен'):state==='active'?t('In progress','Идёт замер'):t('Waiting','Ожидание')}</span>
-      </li>;
-    })}</ol>
-    {has&&<div className="phase-comparisons">
-      {showRead&&<Comparison label={t('Read latency · p95','Задержка чтения · p95')} help={t('95% of successful reads completed within this time','За это время завершились 95% успешных чтений')} unit={t('ms','мс')} values={values('read')} showChange={comparable}/>}
-      {showWrite&&<Comparison label={t('Write latency · p95','Задержка записи · p95')} unit={t('ms','мс')} values={values('write')} showChange={comparable}/>}
-      {showRead&&<Comparison label={t('Database reads','Чтений в БД')} values={values('select')} showChange={comparable}/>}
-      {showWrite&&<Comparison label={t('Database writes','Записей в БД')} values={values('update')} showChange={comparable}/>}
-    </div>}
-    {completed&&<p className={'phase-basis'+(comparable?'':' note')}>{comparable?
+    {showRead&&showWrite&&<div className="phase-op" role="group" aria-label={t('Compare operation','Сравнить операцию')}>{(['read','write'] as const).map(x=><button type="button" key={x} aria-pressed={x===op} onClick={()=>choose(x)}>{x==='read'?t('Read','Чтение'):t('Write','Запись')}</button>)}</div>}
+    <table className="phase-grid"><caption className="sr-only">{t('Compare measured phases. Select a row to filter the charts.','Сравнение этапов. Нажмите название этапа, чтобы отфильтровать графики.')}</caption>
+      <thead><tr><th scope="col"><button type="button" aria-pressed={filter==='all'} className="phase-all" onClick={()=>setFilter?.('all')} title={t('Show all phases in charts','Показать на графиках все этапы')}>{t('All stages','Все этапы')}</button></th>
+        {columns.map(col=><th key={col.key} scope="col"><span title={col.unit?t('95% of successful responses completed within this time','За это время завершились 95% успешных ответов'):undefined}>{col.label}</span><Change values={col.values} allowed={comparable}/></th>)}</tr></thead>
+      <tbody>{modes.map((phase,i)=>{
+        const active=current(phase), Icon=active?LoaderCircle:phase==='direct'?Circle:phase==='cold'?Square:Triangle;
+        const expected=run?.settings.requests??0;
+        const seen=active&&run?.live?.mode===phase?run.live.completed:undefined;
+        const pct=seen!==undefined&&expected>0?Math.min(1,seen/expected):undefined;
+        return <tr className={'phase-row phase-'+phase} key={phase} data-active={active}>
+          <th scope="row"><button type="button" aria-pressed={filter===phase} aria-current={active?'step':undefined} title={t('Filter charts','Фильтровать графики')+': '+phaseLabel(phase,t)} onClick={()=>setFilter?.(phase)}><Icon size={12} aria-hidden="true"/>{phaseLabel(phase,t)}</button>
+          {pct!==undefined&&<span className="phase-fill" role="progressbar" aria-label={phaseLabel(phase,t)} aria-valuemin={0} aria-valuemax={expected} aria-valuenow={seen} title={seen+' / '+expected}><i style={{transform:'scaleX('+pct+')'}}/></span>}</th>
+          {columns.map(col=>{const n=col.values[i],max=Math.max(0,...col.values.map(v=>v??0));
+            return <td key={col.key}><span className="phase-cell"><span className="phase-track" aria-hidden="true"><i style={{transform:'scaleX('+(n===undefined||max===0?0:n/max)+')'}}/></span><b>{n===undefined?'—':n.toLocaleString(locale,{maximumFractionDigits:col.unit?2:0})}{n!==undefined&&col.unit&&<small> {col.unit}</small>}</b></span></td>;
+          })}</tr>;
+      })}</tbody></table>
+    {finished&&<p className={'phase-basis'+(comparable?'':' note')}>{comparable?
       t('Change: warm cache vs direct database.','Изменение: прогретый кэш относительно прямой БД.'):
       t('Raw measurements only: equal workload and stable conditions were not confirmed.','Только замеры: равная нагрузка и неизменные условия не подтверждены.')}</p>}
   </div>;

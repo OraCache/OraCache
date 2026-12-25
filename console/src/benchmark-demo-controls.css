@@ -14,3 +14,12 @@
   .benchmark-page .pulse-more > summary { min-height: 44px; line-height: 44px; }
 }
 .benchmark-page .demo-stand-route { justify-self: start; font-size: 12px; min-height: 34px; }
+.demo-short-window{order:10;flex:1 0 100%;font-size:12px;color:var(--muted)}
+@container(max-width:500px){
+ .pulse-chart-tools select{min-height:36px}
+ .pulse-map .stand-open{min-height:30px;min-width:30px}
+}
+
+.benchmark-page .benchmark-launch-feedback { color: var(--text); font-size: 12px; line-height: 1.45; border-inline-start: 2px solid var(--bench-amber); padding: 6px 9px; background: var(--bench-amber-surface); border-radius: 0 5px 5px 0; }
+.benchmark-page .benchmark-launch-feedback:empty { padding: 0; border: 0; margin: 0; height: 0; }
+.benchmark-page input[aria-invalid=true],.benchmark-page select[aria-invalid=true] { border-color: var(--bench-amber); outline: 1px solid var(--bench-amber); }

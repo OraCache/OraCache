@@ -2,6 +2,7 @@ import {useManagedStandGate,type DatabaseMetrics} from './benchmark-stand';
 import {PulseDashboard,type PulseWindow,type PulseResult} from './benchmark-pulse';
 import type {NetworkCheck} from './benchmark-network-evidence';
 import {NetworkObservations} from './benchmark-network-observations';
+import {workloadKey} from './benchmark-provenance';
 import {currentDemoPreset,demoPresetSettings,type DemoPreset} from './benchmark-demo-presets';
 import { TopologyObservation } from './benchmark-topology-observation';
 import { ProfileFreshness } from './benchmark-freshness';
@@ -31,7 +32,8 @@ import { FlowLatencyPanel } from './benchmark-flow-summary';
 import { Settings2 } from 'lucide-react';
 import './benchmark-cockpit-layout.css';
 import './benchmark-demo-controls.css';
-import { defaultStressSettings, validStressSettings, type StressSettings, type StressResult } from './benchmark-stress-types';
+import { defaultStressSettings, stressIssue, type StressSettings, type StressResult } from './benchmark-stress-types';
+import {profileControls as controls,profileIssue,replicationIssue,issue,httpLimits,replicationBounds,rttBounds,validRTT,validNetwork as networkValid} from './benchmark-validation';
 
 type Mode = 'direct' | 'cold' | 'warm';
 type View = 'basic' | 'overview';
@@ -52,9 +54,8 @@ const replicationPresets:Record<NetworkPreset,number>={local:0,regional:40,remot
 export function selectedPreset(network: NetworkSettings): NetworkPreset | 'custom' {
   return (Object.keys(networkPresets) as NetworkPreset[]).find(key=>Object.entries(networkPresets[key]).every(([k,v])=>network[k as keyof NetworkSettings]===v)&&Object.values(network.replication_rtt_ms??{}).every(v=>v===replicationPresets[key])) ?? 'custom';
 }
-const validRTT=(value:number)=>Number.isInteger(value)&&value>=0&&value<=200;
-export const validNetwork = (network: NetworkSettings) => [network.client_rtt_ms,network.cache_rtt_ms,network.db_rtt_ms,...Object.values(network.replication_rtt_ms??{})].every(validRTT);
-export const validReplicationNetwork=(network:NetworkSettings)=>Object.values(network.replication_rtt_ms??{}).every(validRTT);
+export const validNetwork=(network:NetworkSettings)=>networkValid(network);
+export const validReplicationNetwork=(network:NetworkSettings)=>networkValid(network,true);
 export function selectedReplicationPreset(network:NetworkSettings,targets:readonly string[]):'local'|'regional'|'cross_region'|'custom' {
   const values=targets.map(id=>network.replication_rtt_ms?.[id]??0);
   if(values.every(v=>v===0))return 'local';
@@ -85,13 +86,8 @@ export interface Run {
   stress?:StressResult;
   topology?:BenchmarkTopology; readonly topology_start_at?:string; readonly topology_end?:BenchmarkTopology; readonly topology_end_at?:string; readonly topology_status?:'start_only'|'matched'|'changed'|'unavailable'; readonly workload_plan?:WorkloadPlan; readonly replication_plan?:ReplicationPlan; replication_results?:ReplicationResult[]; write_ack?:WriteAck; readonly write_observations?:readonly WriteObservation[];
 }
-const defaultSettings: Settings = { pulse:{write_rps:0,auto_concurrency:true}, rate_mode:'fixed', requests: 1000, concurrency: 8, rps: 200, seed: 42, view: 'overview', access_pattern:'hot', network:localNetwork };
-const controls = [
-  { key: 'requests', title: 'Requests / phase', ru: 'Запросов за этап', min: 100, max: 5000 },
-  { key: 'concurrency', title: 'Concurrent requests', ru: 'Параллельные запросы', min: 1, max: 32 },
-  { key: 'rps', title: 'Target RPS', ru: 'Целевой RPS', min: 20, max: 10000 },
-  { key: 'seed', title: 'Trace seed', ru: 'Seed последовательности', min: 1, max: 2147483647 },
-] as const;
+// A fresh stand opens with an actual named preset, not a misleading 'Custom' draft.
+const defaultSettings: Settings = demoPresetSettings('local_overview', []);
 const format = (locale: string) => (n: number, precision = 0) => n.toLocaleString(locale, { maximumFractionDigits: precision, minimumFractionDigits: precision });
 export const BenchmarkMonitor=PhasePlot;
 
@@ -115,7 +111,7 @@ export function NetworkDiagram({network, change, disabled = false, run,topology,
   const link = (kind:'client_rtt_ms'|'cache_rtt_ms'|'db_rtt_ms', label:string, countLabel:string) => {
     const count=activeTraffic(kind);
     return <div className={`benchmark-net-link ${kind}`} key={kind}>
-      <label>{label}<input type="number" min={0} max={200} required step={1} value={Number.isNaN(applied[kind]) ? '' : applied[kind]} disabled={disabled}
+      <label>{label}<input type="number" min={rttBounds.min} max={rttBounds.max} aria-invalid={!validRTT(applied[kind])||undefined} required step={1} value={Number.isNaN(applied[kind]) ? '' : applied[kind]} disabled={disabled}
         onChange={event=>{const updated={...network,[kind]:event.target.valueAsNumber};setCustom(updated);change(updated);}}/><span>{t('ms RTT','мс RTT')}</span></label>
       <div className={`benchmark-link-rail ${live && count>0?'traffic':''}`} data-link={kind} aria-hidden="true"><div className="benchmark-link-spine"/><ArrowRight size={17} aria-hidden="true"/>{live && count>0 && motion && <span className="benchmark-packet-track"><span className="benchmark-packet"/></span>}</div>
       <small>{live ? `${fmt(count)} ${countLabel}` : '—'}</small>
@@ -183,7 +179,7 @@ export function AppliedNetwork({run}:{run:Run}) {
 }
 
 export function BenchmarkPage({ config }: { config?: Config }) {
-  const { t, lang } = useI18n();
+  const { t, lang, locale } = useI18n();
   const [settings, setSettings] = useState<Settings>(defaultSettings);
   const networkDrawer=useRef<HTMLDetailsElement>(null);
   const detailDrawer=useRef<HTMLDetailsElement>(null);
@@ -369,10 +365,14 @@ export function BenchmarkPage({ config }: { config?: Config }) {
   const stopping = run?.state==='running' && (run.cancel_requested || (!!run.id&&stopID===run.id));
   const unlimited = settings.rate_mode==='unlimited';
   const canReplicate=!!topology?.ready && topology.regions.length>=2;
-  const valid = scenario==='stress'?!!topology?.ready&&validStressSettings(stressSettings,topology.regions.map(r=>r.id)):(scenario==='replication'?canReplicate && Number.isInteger(writes)&&writes>=1&&writes<=100:
-    (unlimited||(!settings.pulse||(Number.isInteger(settings.pulse.write_rps)&&settings.pulse.write_rps>=0&&settings.pulse.write_rps<=2000&&settings.rps+settings.pulse.write_rps>0&&settings.requests<=300*(settings.rps+settings.pulse.write_rps)))) && patterns.includes(settings.access_pattern??'hot') && controls.every(c => (c.key==='rps' && unlimited) || Number.isInteger(settings[c.key]) && settings[c.key] >= (c.key==='rps'&&settings.pulse?0:c.min) && settings[c.key] <= c.max)) && (scenario==='replication'?validReplicationNetwork(settings.network??localNetwork):validNetwork(settings.network??localNetwork));
+  const validation=scenario==='stress'?(topology?.ready?stressIssue(stressSettings,topology.regions.map(r=>r.id)):issue([],'Wait until the stand topology is ready.','Дождитесь готовности топологии стенда.')):scenario==='replication'?replicationIssue(writes,settings.network??localNetwork,!!topology?.ready,topology?.regions.length??0):profileIssue(settings);
+  const valid=!validation;
+  const invalid=(field:string)=>validation?.fields.includes(field)||undefined;
+  const hintId='benchmark-launch-feedback';
   const httpBenchmarkRequest={...settings,profile_count:undefined,network:{...settings.network??localNetwork,replication_rtt_ms:undefined},scenario:'read' as const,pulse:settings.rate_mode==='unlimited'?{auto_concurrency:false,write_rps:0}:settings.pulse??{auto_concurrency:true,write_rps:0},rps:settings.rate_mode==='unlimited'?0:settings.rps};
   const available=!standGate.blocked&&(!topology||topology.ready||(!topology.regions.length&&topology.error?.includes('not configured')));
+  const availabilityIssue=standGate.blocked?issue([],'The stand is busy or not ready. Wait or open stand settings.','Стенд занят или не готов. Дождитесь запуска или откройте настройки стенда.'):!available?issue([],'The topology is not ready. Check stand settings.','Топология не готова. Проверьте настройки стенда.'):!run&&!error?issue([],'Connecting to the test service…','Подключаемся к сервису тестирования…'):reading||freshnessBusy?issue([],'Finish the manual profile check first.','Сначала завершите ручную проверку профиля.'):undefined;
+  const launchFeedback=!active&&!error?(availabilityIssue??validation):undefined;
   const currentTopology=run?.state==='running'?(run.topology??topology):topology;
   const observedRun = starting ? undefined : run?.state==='running' ? run : runs[scenario];
   const retained=observedRun?.id&&observedRun.state!=='running'&&observedRun.id!==run?.id;
@@ -380,6 +380,12 @@ export function BenchmarkPage({ config }: { config?: Config }) {
   const draftTopology=recordedTopologyKey(topology);
   const sameDraftTopology=sourceTopology!==undefined&&draftTopology!==undefined&&sourceTopology===draftTopology;
   const draft: Run = {state:'idle',phase:'idle',completed:0,total:0,results:[],topology:currentTopology,settings:{...settings,scenario,...(scenario==='stress'?{stress:stressSettings}:scenario==='replication'?{requests:writes}: {})}};
+  const recorded=observedRun?.id&&observedRun.state!=='running'?observedRun:undefined;
+  const draftChanged=!!recorded&&workloadKey(recorded.settings,scenario)!==workloadKey(draft.settings,scenario);
+  const oldSettings=recorded?.settings;
+  const oldRate=oldSettings?.rate_mode==='unlimited'?t('Unlimited reads','Чтение без лимита'):
+    (scenario==='stress'?(oldSettings?.stress?.read_rps??0):oldSettings?.rps??0).toLocaleString(locale)+' / '+
+    (scenario==='stress'?(oldSettings?.stress?.write_rps??0):oldSettings?.pulse?.write_rps??0).toLocaleString(locale)+' RPS';
   const diagram=scenario==='stress'?<StressPath run={observedRun} settings={stressSettings} topology={currentTopology} active={active}/>:<NetworkDiagram network={settings.network??localNetwork} run={observedRun} topology={currentTopology} scenario={scenario} change={network=>setSettings(s=>({...s,network}))} disabled={settingsLocked}/>;
   return <div className={"stack benchmark-page benchmark-cockpit-page"+(scenario==="read"?" pulse-page":"")} data-mode={scenario}>
     <Heading title={t("Cache Benchmark", "Демонстрация OraCache")} caption={scenario==='read'?t('Compare PostgreSQL with and without OraCache','Сравнение PostgreSQL с кэшем и без него'):scenario==='stress'?t('Direct cache load','Прямая нагрузка на кэш'):t('Regional replication','Межрегиональная репликация')} icon={<BarChart3 size={24} />} action={enabled&&<><button type="button" className="button cockpit-details-button" onClick={()=>{if(detailDrawer.current){detailDrawer.current.open=true;detailDrawer.current.scrollIntoView({block:'start'});detailDrawer.current.querySelector('summary')?.focus();}}}><BarChart3 size={16} aria-hidden="true"/>{t('Details','Детали')}</button><ReportButton run={observedRun}/><RunJournal current={run} prepare={reuseSettings} canPrepare={!settingsLocked&&!reading&&!freshnessBusy&&!!topology}/></>}/>
@@ -393,28 +399,30 @@ export function BenchmarkPage({ config }: { config?: Config }) {
           <option value="replication" disabled={!canReplicate}>{t('Replication check','Проверка репликации')}{!canReplicate&&t(' (2+ regions required)',' (нужно 2+ региона)')}</option>
         </select></label>
         {scenario!=='read'&&<button type="button" className="button demo-stand-route" disabled={active||reading||freshnessBusy} onClick={()=>setScenario('read')}><Settings2 size={15} aria-hidden="true"/>{t('Go to stand settings','К настройкам стенда')}</button>}
-        {scenario==='stress'?<StressControls settings={stressSettings} onChange={next=>{initializedStressRegions.current=true;setStressSettings(next);}} topology={currentTopology} locked={settingsLocked||reading||freshnessBusy} valid={valid} active={run?.state==='running'} stopping={!!stopping} start={()=>{void start();}} stop={()=>{void stop();}}/>:<>
+        {scenario==='stress'?<StressControls settings={stressSettings} onChange={next=>{initializedStressRegions.current=true;setStressSettings(next);}} topology={currentTopology} locked={settingsLocked||reading||freshnessBusy} valid={valid} validation={validation} hintId={hintId} active={run?.state==='running'} stopping={!!stopping} start={()=>{void start();}} stop={()=>{void stop();}}/>:<>
         <form className={scenario==='read'?'benchmark-form':'benchmark-form replication-form'} onSubmit={e => { e.preventDefault(); void start(); }}>
           {scenario==='read'?<>
           <label className="demo-preset">{t('Scenario','Сценарий')}<select value={currentDemoPreset(settings)} disabled={settingsLocked||reading||freshnessBusy||!topology} onChange={e=>{if(e.target.value)prepareExperiment(e.target.value as DemoPreset);}}><option value="" disabled>{t('Custom settings','Свои настройки')}</option><option value="local_overview">{t('Local database','Локальная БД')}</option><option value="database_wan">{t('Remote database (+60 ms)','Удалённая БД (+60 мс)')}</option><option value="indexed_local">{t('Simple lookup','Простой запрос')}</option><option value="mixed">{t('Mixed workload (200 / 20)','Смешанная (200 / 20)')}</option><option value="intense">{t('High load (10k / 500)','Высокая (10 000 / 500)')}</option></select></label>
-          <label>{t('Read requests / sec','Чтение, запр./с')}<input type="number" name="rps" required={!unlimited} min={0} max={10000} step={1} value={unlimited||Number.isNaN(settings.rps)?'':settings.rps} placeholder={unlimited?t('No limit','Без лимита'):undefined} disabled={settingsLocked||unlimited}
+          <label>{t('Read requests / sec','Чтение, запр./с')}<input type="number" name="rps" aria-invalid={invalid('rps')} aria-describedby={invalid('rps')?hintId:undefined} required={!unlimited} min={settings.pulse?0:controls[2].min} max={controls[2].max} step={1} value={unlimited||Number.isNaN(settings.rps)?'':settings.rps} placeholder={unlimited?t('No limit','Без лимита'):undefined} disabled={settingsLocked||unlimited}
             onChange={e=>setSettings(s=>({...s,rps:e.target.valueAsNumber}))}/></label>
-          <label>{t('Write requests / sec','Запись, запр./с')}<input type="number" name="write_rps" required={!unlimited} min={0} max={2000} step={1} value={unlimited||Number.isNaN(settings.pulse?.write_rps)?'':settings.pulse?.write_rps??0} disabled={settingsLocked||unlimited} onChange={e=>setSettings(s=>({...s,pulse:{auto_concurrency:s.pulse?.auto_concurrency??true,write_rps:e.target.valueAsNumber}}))}/></label>
+          <label>{t('Write requests / sec','Запись, запр./с')}<input type="number" name="write_rps" aria-invalid={invalid('write_rps')} aria-describedby={invalid('write_rps')?hintId:undefined} required={!unlimited} min={0} max={httpLimits.writeRPS} step={1} value={unlimited||Number.isNaN(settings.pulse?.write_rps)?'':settings.pulse?.write_rps??0} disabled={settingsLocked||unlimited} onChange={e=>setSettings(s=>({...s,pulse:{auto_concurrency:s.pulse?.auto_concurrency??true,write_rps:e.target.valueAsNumber}}))}/></label>
+          {!unlimited&&settings.requests>0&&settings.requests/(settings.rps+(settings.pulse?.write_rps??0))<1&&<small className="demo-short-window">{t('Short burst: under one second of scheduled traffic per phase. Not a sustained rate.','Короткий пик: подача нагрузки меньше секунды на этап. Это не устойчивый RPS.')}</small>}
           <details className="pulse-more"><summary>{t('Advanced settings','Расширенные настройки')}</summary><div className="pulse-other">
-          {!unlimited&&<label>{t('In-flight requests','Одновременные запросы')}<select name="auto_concurrency" disabled={settingsLocked} value={settings.pulse?.auto_concurrency===false?'manual':'auto'} onChange={e=>setSettings(s=>({...s,pulse:{write_rps:s.pulse?.write_rps??0,auto_concurrency:e.target.value==='auto'}}))}><option value="auto">{t('Automatic · up to 256','Авто · до 256')}</option><option value="manual">{t('Manual limit','Ручной лимит')}</option></select></label>}
+          {!unlimited&&<label>{t('In-flight requests','Одновременные запросы')}<select name="auto_concurrency" disabled={settingsLocked} value={settings.pulse?.auto_concurrency===false?'manual':'auto'} onChange={e=>setSettings(s=>({...s,concurrency:e.target.value==='auto'?defaultSettings.concurrency:s.concurrency,pulse:{write_rps:s.pulse?.write_rps??0,auto_concurrency:e.target.value==='auto'}}))}><option value="auto">{t('Automatic · up to 256','Авто · до 256')}</option><option value="manual">{t('Manual limit','Ручной лимит')}</option></select></label>}
           <label className="benchmark-view-control">{t("Workload", "Сценарий нагрузки")}<select value={settings.view} disabled={settingsLocked} onChange={e => setSettings(s => ({ ...s, view: e.target.value as View }))}><option value="overview">{t("Profile overview", "Расширенный профиль")}</option><option value="basic">{t("Basic profile", "Базовый профиль")}</option></select></label>
-          <label>{t('Profile selection','Выбор профилей')}<select name="access_pattern" value={settings.access_pattern??'hot'} disabled={settingsLocked} aria-describedby="bench-pattern-rule" onChange={event=>setSettings(s=>({...s,access_pattern:event.target.value as AccessPattern}))}>{patterns.map(pattern=><option key={pattern} value={pattern}>{patternName(pattern,t)}</option>)}</select></label>
+          <label>{t('Profile selection','Выбор профилей')}<select name="access_pattern" aria-invalid={invalid('access_pattern')} value={settings.access_pattern??'hot'} disabled={settingsLocked} aria-describedby="bench-pattern-rule" onChange={event=>setSettings(s=>({...s,access_pattern:event.target.value as AccessPattern}))}>{patterns.map(pattern=><option key={pattern} value={pattern}>{patternName(pattern,t)}</option>)}</select></label>
           <small id="bench-pattern-rule" className="demo-control-help">{patternRule(settings.access_pattern,t)}</small>
-          {controls.filter(c=>c.key!=='rps'&&(c.key!=='concurrency'||unlimited||settings.pulse?.auto_concurrency===false)).map(c => <label key={c.key}>{c.key==='seed'?t('Request sequence number','Номер последовательности запросов'):c.key==='requests'?t('Requests per stage','Запросов на каждый этап'):t(c.title,c.ru)}<input aria-label={c.key==='seed'?t('Request sequence number','Номер последовательности запросов'):undefined} title={c.key==='seed'?t('Same number repeats the same selection of profile IDs.','Один номер повторяет выбор тех же ID профилей.'):undefined} type="number" name={c.key} required min={c.min} max={c.max} step={1} value={Number.isNaN(settings[c.key])?'':settings[c.key]} disabled={settingsLocked}
-            onChange={e=>setSettings(s=>({...s,[c.key]:e.target.valueAsNumber}))} aria-describedby={c.key==='concurrency'?'bench-concurrency-help':undefined}/></label>)}
-          <label>{t('Rate mode','Режим нагрузки')}<select name="rate_mode" value={settings.rate_mode??'fixed'} disabled={settingsLocked} onChange={e=>setSettings(s=>({...s,rate_mode:e.target.value as RateMode,rps:e.target.value==='fixed'&&s.rps===0?defaultSettings.rps:s.rps}))}><option value="fixed">{t('Fixed RPS','Фиксированный RPS')}</option><option value="unlimited">{t('Unlimited RPS','Без лимита RPS')}</option></select></label>
+          {controls.filter(c=>c.key!=='rps'&&(c.key!=='concurrency'||unlimited||settings.pulse?.auto_concurrency===false)).map(c => <label key={c.key}>{c.key==='seed'?t('Request sequence number','Номер последовательности запросов'):c.key==='requests'?t('Requests per stage','Запросов на каждый этап'):t(c.title,c.ru)}<input aria-label={c.key==='seed'?t('Request sequence number','Номер последовательности запросов'):undefined} title={c.key==='seed'?t('Same number repeats the same selection of profile IDs.','Один номер повторяет выбор тех же ID профилей.'):undefined} type="number" name={c.key} aria-invalid={invalid(c.key)} required min={c.min} max={c.max} step={1} value={Number.isNaN(settings[c.key])?'':settings[c.key]} disabled={settingsLocked}
+            onChange={e=>setSettings(s=>({...s,[c.key]:e.target.valueAsNumber}))} aria-describedby={invalid(c.key)?hintId:c.key==='concurrency'?'bench-concurrency-help':undefined}/></label>)}
+          <label>{t('Rate mode','Режим нагрузки')}<select name="rate_mode" value={settings.rate_mode??'fixed'} disabled={settingsLocked} onChange={e=>setSettings(s=>({...s,rate_mode:e.target.value as RateMode,rps:e.target.value==='fixed'&&s.rps===0?defaultSettings.rps:s.rps}))}><option value="fixed">{t('Fixed RPS','Фиксированный RPS')}</option><option value="unlimited">{t('Unlimited reads (no writes)','Чтение без лимита (без записи)')}</option></select></label>
           <small id="bench-concurrency-help" className="demo-control-help">{unlimited?t('Up to 32 simultaneous requests, sent as fast as responses arrive.','До 32 одновременных запросов, без пауз между ответом и следующим запросом.'):t('Auto mode permits up to 256 simultaneous requests; any excess is counted as skipped.','Авто: до 256 одновременных запросов; остальные учитываются как пропущенные.')}</small></div></details>
-          </>:<label>{t('Sequential writes','Последовательных записей')}<input type="number" min={1} max={100} step={1} required value={Number.isNaN(writes)?'':writes} disabled={settingsLocked} onChange={event=>setWrites(event.target.valueAsNumber)}/></label>}
+          </>:<label>{t('Sequential writes','Последовательных записей')}<input type="number" aria-invalid={invalid('writes')} aria-describedby={invalid('writes')?hintId:undefined} min={replicationBounds.min} max={replicationBounds.max} step={1} required value={Number.isNaN(writes)?'':writes} disabled={settingsLocked} onChange={event=>setWrites(event.target.valueAsNumber)}/></label>}
           {run?.state==='running'?<button type="button" className="bench-stop" disabled={!run.id||stopping} onClick={()=>{void stop();}}><Square size={15} aria-hidden="true"/>{stopping?t('Stopping…','Остановка…'):t('Stop run','Остановить прогон')}</button>:
-          <button type="submit" className="primary" disabled={!valid || !available || active || reading || freshnessBusy || !run || !!error}><Play size={16} aria-hidden="true"/>{active ? t('Running…', 'Выполняется…') : scenario==='replication'?t('Measure replication','Проверить репликацию'):t('Compare modes', 'Запустить сравнение')}</button>}
+          <button type="submit" className="primary" aria-describedby={launchFeedback?hintId:undefined} disabled={!valid || !available || active || reading || freshnessBusy || !run || !!error}><Play size={16} aria-hidden="true"/>{active ? t('Running…', 'Выполняется…') : scenario==='replication'?t('Measure replication','Проверить репликацию'):t('Compare modes', 'Запустить сравнение')}</button>}
         </form>
 
         </>}
+        <small id={hintId} role="status" aria-live="polite" aria-atomic="true" className="benchmark-launch-feedback">{launchFeedback?t(launchFeedback.en,launchFeedback.ru):null}</small>
         {prepared&&experimentScenario(prepared.source)===scenario&&<div className="benchmark-draft-banner" role="status"><RotateCcw size={16} aria-hidden="true"/><div><strong>{t('Draft from run','Черновик из прогона')} #{prepared.source.id?.slice(0,8)}</strong><small>{t('Review and start manually.','Проверьте настройки и запустите вручную.')} {sameDraftTopology?t('Recorded topology matches the current snapshot.','Текущая топология совпадает с зафиксированной.'):t('Current topology is different or unverified; deployment is unchanged.','Текущая топология отличается или не подтверждена; развёртывание не менялось.')}
           {prepared.removed.length>0&&` · ${t('Unavailable replication targets omitted','Недоступные направления репликации исключены')}: ${prepared.removed.join(', ')}`}
           {prepared.added.length>0&&` · ${t('New targets at zero RTT','Новые направления с нулевой RTT')}: ${prepared.added.join(', ')}`}</small></div><button type="button" className="button" onClick={()=>setPrepared(undefined)}>{t('Dismiss','Скрыть')}</button></div>}
@@ -426,8 +434,9 @@ export function BenchmarkPage({ config }: { config?: Config }) {
         {observedRun?.error && <Problem>{problemText(observedRun.error, lang)}</Problem>}
       </section>
       <div className="bench-instrument cockpit-instrument-shell">
+        {recorded&&(retained||draftChanged)&&<div className={'benchmark-retained cockpit-retained demo-record'+(draftChanged?' pulse-provenance':'')}><History size={15} aria-hidden="true"/><div><strong>{draftChanged?t('Previous measurement','Предыдущий замер'):t('Recorded result','Сохранённый результат')} #{recorded.id!.slice(0,8)}</strong><small>{scenario==='replication'?recorded.settings.requests+' '+t('writes','записей'):t('Read/write','Чтение/запись')+' '+oldRate}{scenario==='read'?' · RTT '+t('DB','БД')+' '+(recorded.settings.network?.db_rtt_ms??0)+' '+t('ms','мс'):''}{draftChanged?' · '+t('New settings have not run yet.','Новые настройки ещё не запускались.'):''}</small></div><Link className="button" to={`/benchmark?scenario=${scenario}&archive=${recorded.id}`}>{t('Open record','Открыть запись')}</Link></div>}
         {scenario==='read'?<PulseDashboard run={observedRun} draft={draft} standLocked={active||reading||freshnessBusy} benchmarkRequest={scenario==='read'&&valid?httpBenchmarkRequest:undefined} network={settings.network??localNetwork} changeNetwork={network=>setSettings(s=>({...s,network}))} networkLocked={settingsLocked} settingsLink={()=>{if(networkDrawer.current){if(detailDrawer.current)detailDrawer.current.open=true;networkDrawer.current.open=true;networkDrawer.current.scrollIntoView({block:'start'});networkDrawer.current.querySelector('summary')?.focus();}}}/>:<CockpitInstrument scenario={scenario} run={observedRun} draft={draft} starting={starting}/>}
-        {retained&&<div className="benchmark-retained cockpit-retained"><History size={17} aria-hidden="true"/><div><strong>{t('Recorded result','Сохранённый результат')} #{observedRun.id?.slice(0,8)}</strong><small>{t('Results from history; controls are the next-run draft.','Результаты из журнала; настройки относятся к следующему прогону.')}</small></div><Link className="button" to={`/benchmark?scenario=${scenario}&archive=${observedRun.id}`}>{t('Open record','Открыть запись')}</Link></div>}
+
       </div>
       {scenario==='read'?null:(      <div className="cockpit-flow-deck">
         <div className="cockpit-flow-map">{diagram}</div>

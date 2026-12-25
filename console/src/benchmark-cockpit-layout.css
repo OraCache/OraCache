@@ -10,12 +10,8 @@
   font-variant-numeric:tabular-nums;
 }
 :root[data-theme="light"] .benchmark-cockpit-page {
-  --panel:#f8fbff;--canvas:#eef3f8;--raised:#ffffff;--line:#c5d1df;--line-soft:#dce4ec;
-  --control-line:#7890a6;--text:#202d3d;--muted:#44576c;--faint:#52657a;
-  --accent:#995011;--accent-hover:#823e04;--accent-wash:#f5e5cf;--accent-line:#af7339;
-  --green:#096c5c;--green-wash:#dcf4ea;--amber:#8f4c0c;--amber-wash:#f9ecd4;
-  --bench-teal:#087769;--bench-teal-border:#349482;--bench-teal-surface:#e6f4f1;
-  --bench-amber:#a05a0e;--bench-amber-border:#ba8a50;--bench-amber-surface:#fff2de;
+  /* Inherit the console's warm paper, ink and button colours in light mode too. */
+  --bench-teal:#076b73;--bench-teal-border:#4c8988;--bench-teal-surface:#edf6f1;
 }
 .benchmark-cockpit-page .heading {margin-bottom:0;}
 .benchmark-cockpit-page .heading-icon {border-color:var(--bench-amber-border);background:var(--bench-amber-surface);}

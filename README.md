@@ -858,7 +858,7 @@ python3 scripts/profile-stand-manager.py
 ```
 
 Откройте **[локальный стенд](http://127.0.0.1:4090/benchmark)**,
-нажмите **Apply and start** на странице первого запуска и дождитесь консоли.
+нажмите **Start stand / Запустить стенд** на странице первого запуска и дождитесь консоли.
 В ней можно переключить EN/RU, настроить топологию и базу прямо из схемы,
 сравнить задержку и нагрузку на БД в трёх этапах, выполнить смешанный
 тест чтения/записи, стресс-тест кэша или проверить репликацию.
@@ -872,7 +872,7 @@ python3 scripts/profile-stand-manager.py
 
 **EN:** Start Docker, run `python3 scripts/profile-stand-manager.py`
 (add `--context colima` when required), then open the
-[local demo](http://127.0.0.1:4090/benchmark) and click **Apply and start**.
+[local demo](http://127.0.0.1:4090/benchmark) and click **Start stand / Запустить стенд**.
 The browser provides database/cache comparison, workload and topology controls,
 native cache load and replication checks. Stop the stand in the UI before
 stopping the manager with `Ctrl+C`. No separate Go/Node/PostgreSQL install.

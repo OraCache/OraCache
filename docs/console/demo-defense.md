@@ -2,9 +2,7 @@
 
 ## Запуск / Start
 
-После `git clone` и перехода на ветку с реализацией: Python 3, запущенный
-Docker с Compose 2.24.4+, macOS или Linux. Go, Node и PostgreSQL не нужны
-на хосте. Выполнять из корня репозитория:
+Откройте копию на нужной ревизии `feat/oracache-console-benchmark` (или `main` после слияния). Нужны Python 3, работающий Docker с Compose 2.24.4+ и macOS или Linux. Go, Node и PostgreSQL устанавливать на хост не нужно. Из корня репозитория:
 
 ```bash
 python3 scripts/profile-stand-manager.py
@@ -18,17 +16,26 @@ python3 scripts/profile-stand-manager.py --context colima
 ```
 
 Откройте **[4090/benchmark](http://127.0.0.1:4090/benchmark)**. При первом
-запуске нажмите **Apply and start**; первая сборка скачивает зависимости.
+запуске нажмите **Start stand / Запустить стенд**; первая сборка скачивает зависимости.
 После готовности откроется консоль. EN/RU переключает язык. На работающем
-стенде просто откройте ссылку: другие стенды не запускайте.
+стенде просто откройте ссылку: другие стенды не запускайте. Оставьте терминал менеджера открытым.
+
+<details><summary>Если стенд не запускается</summary>
+
+- `docker info` и `docker compose version` должны завершаться без ошибок. Для Colima используйте `docker --context colima info`.
+- До первого запуска нужны свободные локальные порты **4090** (экран) и **4092** (внутренний сервис). Открывать их в интернете не нужно.
+- Для начальной конфигурации менеджер проверяет не менее **2240 МиБ** памяти Docker и **3 ГиБ** свободного диска; для первой сборки оставьте запас под образы. С ростом числа узлов и данных минимум повышается.
+- Если из другой копии проекта уже работает управляемый стенд, используйте его адрес или остановите его **в той копии**, прежде чем менять рабочую папку. Чужой Compose-проект менеджер не заменяет.
+
+</details>
 
 ## Основной показ / Comparison
 
 1. Выберите сравнение приложения с кэшем и без кэша, локальный сценарий.
    Запустите сравнение. Система повторяет одну и ту же нагрузку в трёх этапах:
    напрямую в PostgreSQL, с пустым кэшем и после его прогрева.
-2. Покажите p95 задержки чтения (95% ответов не медленнее), фактический
-   RPS и количество запросов к PostgreSQL. Шкалы и графики отражают измерения.
+2. Покажите p95 чтения (95% **успешных** чтений завершились не медленнее) и число SQL-чтений. Нажмите строку этапа, чтобы оставить только его графики; «Все этапы» возвращает сравнение.
+   На схеме генератор показывает **начатые HTTP-запросы/с**, PostgreSQL — **SQL-операции/с**, OraCache — **RPC/с**. Это разные счётчики; ошибки и пропуски показываются отдельно.
 3. Выберите сценарий удалённой БД (+60 мс), повторите тест.
    RTT добавляется прокси; профиль запросов остаётся тем же.
 4. Попробуйте одновременное чтение/запись с двумя целями RPS. Сравните
@@ -66,7 +73,7 @@ python3 scripts/profile-stand-manager.py --context colima
 
 Start Docker, run `python3 scripts/profile-stand-manager.py` (add
 `--context colima` when required), open the local URL above, and click
-**Apply and start** if needed. Run the default application comparison;
+**Start stand / Запустить стенд** if needed. Run the default application comparison;
 compare measured read latency and SQL load across direct / cold / warm.
 Choose a remote database preset to see the effect of added RTT. Mixed reads
 and writes, native cache stress, replication, topology and database settings

@@ -52,7 +52,7 @@ test('defense walkthrough: compare a profile, configure nodes, stress the cache 
   await expect(page.locator('.stand-manager fieldset:visible').first()).toContainText('Регионы');
   await page.getByRole('button',{name:'Настройка PostgreSQL',exact:true}).click();
   await expect(page.getByLabel('Количество профилей')).toHaveValue(String(status.actual.profile_count));
-  await expect(page.getByLabel('shared_buffers',{exact:true})).toHaveValue(String(status.actual.shared_buffers_mb));
+  await expect(page.getByRole('combobox',{name:'shared_buffers',exact:true})).toHaveValue(String(status.actual.shared_buffers_mb));
   await page.getByRole('button',{name:'Настройка PostgreSQL',exact:true}).click();
   await expect(page.locator('.stand-manager')).toBeHidden();
   const read=await start(page,'Запустить сравнение',info);
