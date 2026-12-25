@@ -3,14 +3,11 @@ package cpapi
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
 	spb "github.com/OraCache/oracache/gen/sharding/v1"
-	"github.com/OraCache/oracache/internal/cpconfig"
 	"github.com/OraCache/oracache/internal/sharding"
-	"github.com/OraCache/oracache/internal/warmup"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -23,28 +20,6 @@ type shardAdmin struct {
 	spb.UnimplementedShardAdminServer
 	controller *sharding.Cluster
 	groups     map[string]*remoteGroup
-}
-
-// Bundle files are partitioned by hash % N. The corresponding groups
-// must form a contiguous prefix and use one generation across all regions.
-func initialShards(cfg *cpconfig.Config) (uint32, error) {
-	var generation string
-	var n uint32
-	for _, p := range cfg.Partitions {
-		if path, ok := strings.CutPrefix(p.GroupID, warmup.GroupIDPrefix); ok {
-			g, _, ok := strings.Cut(path, "/")
-			if !ok || g == "" || generation != "" && generation != g {
-				return 0, fmt.Errorf("inconsistent warmup generation for %q", p.GroupID)
-			}
-			generation, n = g, max(n, p.PartitionID+1)
-		}
-	}
-	for _, p := range cfg.Partitions {
-		if p.PartitionID < n && p.GroupID != warmup.GroupID(generation, p.Region, p.PartitionID) {
-			return 0, fmt.Errorf("expected warmup group for %s/%d", p.Region, p.PartitionID)
-		}
-	}
-	return max(1, n), nil
 }
 
 // RegisterShards binds the coordinator and its recovery workers to the CP lifetime.
@@ -67,7 +42,7 @@ func (s *Server) RegisterShards(ctx context.Context, server grpc.ServiceRegistra
 		if len(clients) != len(cfg.Partitions) {
 			return fmt.Errorf("each assignment requires a distinct group_id")
 		}
-		initial, err := initialShards(cfg)
+		initial, err := cfg.BootstrapShards()
 		if err != nil {
 			return err
 		}
