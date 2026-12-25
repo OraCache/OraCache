@@ -64,6 +64,7 @@ func main() {
 	flag.StringVar(&cfg.NodeID, "node-id", "", "Control Plane node ID, e.g. node-1")
 	flag.StringVar(&cfg.Region, "region", "region-a", "region ID")
 	flag.StringVar(&cfg.GroupID, "group-id", "region-a/shard-0/poc-1", "Raft group incarnation ID; identical on all members")
+	flag.BoolVar(&cfg.BoundedReplication, "raft-bounded-replication", false, "limit outstanding Raft appends to four per peer and use 32 queue slots")
 	flag.Uint64Var(&cfg.PeerID, "peer-id", 0, "this member's Raft ID")
 	flag.BoolVar(&cfg.Join, "join", false, "join an existing group with a NEW peer ID; wait for AddLearner instead of bootstrapping")
 	flag.StringVar(&cfg.BootstrapSnapshot, "bootstrap-snapshot", "", "Store checkpoint file for a new single-voter Raft group")

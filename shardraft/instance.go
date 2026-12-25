@@ -180,14 +180,21 @@ func NewInstance(cfg Config, cache StateMachine, transport Transport) (*Instance
 		}
 	}
 	storage := raft.NewMemoryStorage()
-	raw, err := raft.NewRawNode(&raft.Config{
+	rc := &raft.Config{
 		ID: cfg.PeerID, Storage: storage,
 		ElectionTick: cfg.ElectionTicks, HeartbeatTick: cfg.HeartbeatTicks,
 		MaxSizePerMsg: 1 << 20, MaxCommittedSizePerReady: 16 << 20,
 		MaxUncommittedEntriesSize: 64 << 20, MaxInflightMsgs: 64,
 		CheckQuorum: true, PreVote: true, ReadOnlyOption: raft.ReadOnlySafe,
 		DisableProposalForwarding: true, Logger: cfg.Logger,
-	})
+	}
+	if cfg.BoundedReplication {
+		// Heartbeats and empty appends don't count against the inflight window.
+		rc.MaxInflightMsgs = 4
+		rc.MaxInflightBytes = 128 << 20
+		rc.MaxUncommittedEntriesSize = 128 << 20
+	}
+	raw, err := raft.NewRawNode(rc)
 	if err != nil {
 		return nil, err
 	}
@@ -223,7 +230,7 @@ func NewInstance(cfg Config, cache StateMachine, transport Transport) (*Instance
 		}
 		initial = append(initial, raft.Peer{ID: p.ID, Context: data})
 		if p.ID != cfg.PeerID {
-			n.outbound[p.ID] = make(chan outgoing, 8)
+			n.outbound[p.ID] = make(chan outgoing, cfg.peerQueueSize())
 		}
 	}
 	if !cfg.Join {
@@ -784,6 +791,9 @@ func (n *Instance) processReady() error {
 					n.sendingImage[m.To] = true
 				}
 			default:
+				if o, ok := n.cfg.Observer.(interface{ RecordQueueDrop(int) }); ok {
+					o.RecordQueueDrop(len(data))
+				}
 				n.raw.ReportUnreachable(m.To)
 				if m.Type == raftpb.MsgSnap {
 					n.raw.ReportSnapshot(m.To, raft.SnapshotFailure)

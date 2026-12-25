@@ -66,6 +66,8 @@ type Config struct {
 	Join     bool               // Peers are seeds; start empty and wait for AddLearner.
 	ReadMode shardraft.ReadMode // zero value: Linearizable
 
+	BoundedReplication bool
+
 	// Listen addresses; ignored when the matching Listener is supplied.
 	GRPCAddr     string
 	RaftAddr     string
@@ -272,7 +274,8 @@ func New(cfg Config) (*Node, error) {
 		registerOutboxMetrics(metrics.Prometheus(), n)
 	}
 	n.inst, err = shardraft.NewInstance(shardraft.Config{
-		RegionID: cfg.Region, ShardID: cfg.ShardID, GroupID: cfg.GroupID,
+		BoundedReplication: cfg.BoundedReplication,
+		RegionID:           cfg.Region, ShardID: cfg.ShardID, GroupID: cfg.GroupID,
 		PeerID: cfg.PeerID, Peers: raftPeers, Join: cfg.Join, ReadMode: cfg.ReadMode,
 		MaxPending:   cfg.MaxPending,
 		TickInterval: cfg.TickInterval, ElectionTicks: cfg.ElectionTicks,
