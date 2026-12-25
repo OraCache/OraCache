@@ -76,7 +76,7 @@ func checkArena(t *testing.T, s *Store) {
 	for _, e := range s.entries {
 		for _, v := range e.versions {
 			r := v.ref
-			if int(r.off)+int(r.n) > r.seg.used || binary.LittleEndian.Uint64(r.record()) != v.Rev || string(r.key()) != e.key {
+			if int(r.off)+int(r.n) > r.seg.used || recordRevision(r.record()) != v.Rev || string(r.key()) != e.key {
 				t.Fatalf("key %q rev %d has a corrupt ref", e.key, v.Rev)
 			}
 			live[r.seg] += int(r.n)

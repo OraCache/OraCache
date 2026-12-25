@@ -16,10 +16,13 @@ import (
 // There are no per-record reference counts. The arena registers a sealed
 // segment only while it still has live bytes, so a fully dead segment is
 // collectable as soon as the last view of it is gone.
+// A zero revision (never assigned) marks an extended record. Its trailer
+// holds the real revision and the source version, both little-endian.
 const (
-	recordHeader = 16
-	segmentBytes = 256 << 10
-	maxRecord    = math.MaxUint32
+	versionTrailer = 16
+	recordHeader   = 16
+	segmentBytes   = 256 << 10
+	maxRecord      = math.MaxUint32
 )
 
 // segment buf is allocated once at full length and never reassigned, so a
@@ -46,9 +49,32 @@ func (r ref) key() []byte {
 	return b[recordHeader : recordHeader+binary.LittleEndian.Uint32(b[8:])]
 }
 
+func trailerSize(header []byte) int {
+	if binary.LittleEndian.Uint64(header) == 0 {
+		return versionTrailer
+	}
+	return 0
+}
+
+func recordRevision(b []byte) uint64 {
+	if trailerSize(b) != 0 {
+		return binary.LittleEndian.Uint64(b[len(b)-versionTrailer:])
+	}
+	return binary.LittleEndian.Uint64(b)
+}
+
+func (r ref) sourceVersion() *int64 {
+	b := r.record()
+	if trailerSize(b) == 0 {
+		return nil
+	}
+	return new(int64(binary.LittleEndian.Uint64(b[len(b)-8:])))
+}
+
 func (r ref) data() []byte {
 	b := r.record()
-	data := b[recordHeader+binary.LittleEndian.Uint32(b[8:]):]
+	end := len(b) - trailerSize(b)
+	data := b[recordHeader+binary.LittleEndian.Uint32(b[8:]) : end : end]
 	if len(data) == 0 {
 		return nil
 	} // Keep empty payloads encoded as null in JSON checkpoints.
@@ -62,7 +88,21 @@ type stored struct {
 	ref ref
 }
 
-func (v stored) dataLen() int { return int(v.ref.n) - recordHeader - len(v.ref.key()) }
+func (v stored) size() int64 {
+	return int64(versionOverhead + int(v.ref.n) - recordHeader - len(v.ref.key()))
+}
+
+func recordSize(key string, data []byte, version *int64) int64 {
+	return recordHeader + int64(len(key)) + payloadSize(data, version)
+}
+
+func payloadSize(data []byte, version *int64) int64 {
+	n := int64(len(data))
+	if version != nil {
+		n += versionTrailer
+	}
+	return n
+}
 
 // loc is an immutable item of the location tree: one live record, ordered by
 // the physical position (segment id, offset). The tree is the arena's index of
@@ -91,6 +131,7 @@ type arena struct {
 
 	locs      *btree.BTreeG[loc] // every live record; Len is the record count
 	liveBytes int64              // sum of n over locs
+	versioned int                // live records with a source version; snapshot capture stays O(1)
 }
 
 func newArena(segSize int) arena {
@@ -101,6 +142,9 @@ func newArena(segSize int) arena {
 func (a *arena) track(r ref) {
 	a.locs.ReplaceOrInsert(loc{r.seg, r.off, r.n})
 	a.liveBytes += int64(r.n)
+	if trailerSize(r.record()) != 0 {
+		a.versioned++
+	}
 }
 
 // segmentSizeFor leaves tail waste below 1/8 of a segment for ordinary records.
@@ -146,10 +190,15 @@ func (a *arena) markSparse(seg *segment) {
 }
 
 // add appends a record for (key, rev, data).
-func (a *arena) add(key string, rev uint64, data []byte) ref {
-	n := recordHeader + len(key) + len(data)
+func (a *arena) add(key string, rev uint64, data []byte, version *int64) ref {
+	n := int(recordSize(key, data, version))
 	seg, off := a.reserve(n)
 	b := seg.buf[off : off+n]
+	if version != nil {
+		binary.LittleEndian.PutUint64(b[n-versionTrailer:], rev)
+		binary.LittleEndian.PutUint64(b[n-8:], uint64(*version))
+		rev = 0
+	}
 	binary.LittleEndian.PutUint64(b, rev)
 	binary.LittleEndian.PutUint32(b[8:], uint32(len(key)))
 	binary.LittleEndian.PutUint32(b[12:], uint32(len(data)))
@@ -173,6 +222,9 @@ func (a *arena) addRaw(rec []byte) ref {
 func (a *arena) drop(r ref) {
 	a.locs.Delete(loc{r.seg, r.off, r.n})
 	a.liveBytes -= int64(r.n)
+	if trailerSize(r.record()) != 0 {
+		a.versioned--
+	}
 	seg := r.seg
 	seg.live -= int(r.n)
 	if seg == a.active {
@@ -205,8 +257,8 @@ func (s *Store) reclaim() {
 			rec := seg.buf[off:]
 			klen := int(binary.LittleEndian.Uint32(rec[8:]))
 			dlen := int(binary.LittleEndian.Uint32(rec[12:]))
-			n := recordHeader + klen + dlen
-			rev := binary.LittleEndian.Uint64(rec)
+			n := recordHeader + klen + dlen + trailerSize(rec)
+			rev := recordRevision(rec[:n])
 			if e := s.entries[string(rec[recordHeader:recordHeader+klen])]; e != nil {
 				for i, v := range e.versions {
 					if v.Rev == rev && v.ref.seg == seg && int(v.ref.off) == off {

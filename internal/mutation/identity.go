@@ -47,7 +47,7 @@ func RecordCost(responseBytes int) int64 {
 }
 
 func canonicalPut(r *pb.PutRequest) *pb.PutRequest {
-	return &pb.PutRequest{Key: r.Key, Data: r.Data, ExpectedRev: r.ExpectedRev}
+	return &pb.PutRequest{Key: r.Key, Data: r.Data, ExpectedRev: r.ExpectedRev, Version: r.Version}
 }
 
 type Request struct {

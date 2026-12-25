@@ -406,10 +406,19 @@ func (n *Instance) execute(message proto.Message, borrow bool) (response proto.M
 				return nil, err
 			}
 		}
+		// A repeated source version returns OK without allocating a revision.
+		counter, counted := n.cache.(interface{ LastRevision() uint64 })
+		var start uint64
+		if counted {
+			start = counter.LastRevision()
+		}
 		out := &pb.BatchPutResponse{Items: make([]*pb.PutResponse, 0, len(r.Items))}
 		for _, item := range r.Items {
 			response, err := n.cache.Put(ctx, item)
 			if err != nil {
+				if counted {
+					return nil, PartialBatchError(len(out.Items), int(counter.LastRevision()-start), err)
+				}
 				return nil, BatchPutError(out.Items, err)
 			}
 			if response == nil {

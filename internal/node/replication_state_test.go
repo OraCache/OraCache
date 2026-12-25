@@ -114,6 +114,27 @@ func TestOutboxOverflowOnlyCountsSuccessfulChanges(t *testing.T) {
 	}
 }
 
+func TestReplicatedSourceVersion(t *testing.T) {
+	src, dst := replicationMachine(t, true, 10), replicationMachine(t, false, 10)
+	put, err := src.Put(t.Context(), &pb.PutRequest{Key: "k", Version: new(int64)})
+	if err != nil || put.Status != pb.PutStatus_PUT_STATUS_OK {
+		t.Fatal(put, err)
+	}
+	out, err := src.ReadOutbox(&rpb.ReadOutboxRequest{TargetRegion: "b"})
+	if err != nil || out.Entry == nil {
+		t.Fatal(out, err)
+	}
+	req := incoming(out.Entry.Id)
+	req.Entry = out.Entry
+	if _, err := dst.Replicate(req); err != nil {
+		t.Fatal(err)
+	}
+	got, err := dst.GetBorrowed(t.Context(), &pb.GetRequest{Key: "k"})
+	if err != nil || got.Rev != put.Rev || got.Version == nil || *got.Version != 0 {
+		t.Fatal(got, err)
+	}
+}
+
 func TestReplicatedMutationsReproduceEviction(t *testing.T) {
 	ctx := context.Background()
 	m := replicationMachine(t, true, 10)

@@ -16,6 +16,13 @@ func ptr(v uint64) *uint64 { return &v }
 
 func TestLocalCacheRejectsKeyedMutationsBeforeWriting(t *testing.T) {
 	s := New()
+	versioned := &pb.PutRequest{Key: "key", Version: new(int64)}
+	if _, err := s.Put(t.Context(), versioned); status.Code(err) != codes.Unimplemented {
+		t.Fatalf("versioned Put: %v", err)
+	}
+	if _, err := s.BatchPut(t.Context(), &pb.BatchPutRequest{Items: []*pb.PutRequest{{Key: "key"}, versioned}}); status.Code(err) != codes.Unimplemented {
+		t.Fatalf("versioned BatchPut: %v", err)
+	}
 	if _, err := s.Put(t.Context(), &pb.PutRequest{Key: "key", IdempotencyKey: new("put")}); status.Code(err) != codes.Unimplemented {
 		t.Fatalf("keyed Put: %v", err)
 	}

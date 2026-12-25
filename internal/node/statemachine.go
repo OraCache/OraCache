@@ -69,6 +69,12 @@ func newStateMachine(s *store.Store, replication *replication.State, reads *ttl.
 		reads: reads, observeIdempotency: func(string) {}}
 }
 
+// Older voters would silently drop version and apply stale writes.
+func (m *StateMachine) RaftConfig() string {
+	c := m.s.Config()
+	return fmt.Sprintf("fixed/source-version/v1 %d %d %d", c.MaxBytes, c.MaxVersions, c.MaxValueBytes)
+}
+
 func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOption) (*pb.GetResponse, error) {
 	return m.get(r, m.s.Peek)
 }
@@ -88,7 +94,7 @@ func (m *StateMachine) get(r *pb.GetRequest, peek func(string, uint64) store.Get
 	switch res.Status {
 	case store.GetHit:
 		m.reads.Record(r.Key, res.Version.Rev)
-		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_HIT, Rev: res.Version.Rev, Data: res.Version.Data, LatestRev: res.LatestRev}, nil
+		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_HIT, Rev: res.Version.Rev, Data: res.Version.Data, LatestRev: res.LatestRev, Version: res.Version.SourceVersion}, nil
 	case store.GetVersionNotFound:
 		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_VERSION_NOT_FOUND, LatestRev: res.LatestRev}, nil
 	default:
@@ -105,7 +111,7 @@ func (m *StateMachine) put(r *pb.PutRequest, expiresAt int64) (*pb.PutResponse, 
 		return nil, errEmptyKey
 	}
 	// Reject oversized keys before reserving replication capacity.
-	if store.SingleVersionBytes(r.Key, r.Data) > m.s.Config().MaxBytes {
+	if store.SingleVersionBytes(r.Key, r.Data, r.Version) > m.s.Config().MaxBytes {
 		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_TOO_LARGE}, nil
 	}
 	if err := m.replication.CanWrite(); err != nil {
@@ -114,10 +120,10 @@ func (m *StateMachine) put(r *pb.PutRequest, expiresAt int64) (*pb.PutResponse, 
 	var admit func(store.PutPlan) error
 	if len(m.outboxPending) != 0 {
 		admit = func(p store.PutPlan) error {
-			return m.replication.EnqueuePut(r.Key, p.Rev, r.Data, p.Evicted, p.Trimmed)
+			return m.replication.EnqueuePut(r.Key, p.Rev, r.Data, r.Version, p.Evicted, p.Trimmed)
 		}
 	}
-	res, err := m.s.PutPlanned(r.Key, r.Data, r.ExpectedRev, expiresAt, admit)
+	res, err := m.s.PutPlanned(store.Write{Key: r.Key, Data: r.Data, ExpectedRev: r.ExpectedRev, Version: r.Version}, expiresAt, admit)
 	if err != nil {
 		if errors.Is(err, store.ErrRevisionsExhausted) {
 			return nil, status.Error(codes.ResourceExhausted, err.Error())
@@ -137,7 +143,7 @@ func (m *StateMachine) put(r *pb.PutRequest, expiresAt int64) (*pb.PutResponse, 
 
 func (m *StateMachine) putTooLarge(r *pb.PutRequest) bool {
 	cfg := m.s.Config()
-	return len(r.Data) > cfg.MaxValueBytes || store.SingleVersionBytes(r.Key, r.Data) > cfg.MaxBytes
+	return len(r.Data) > cfg.MaxValueBytes || store.SingleVersionBytes(r.Key, r.Data, r.Version) > cfg.MaxBytes
 }
 
 func (m *StateMachine) Delete(_ context.Context, r *pb.DeleteRequest, _ ...grpc.CallOption) (*pb.DeleteResponse, error) {
@@ -243,7 +249,7 @@ func (m *StateMachine) Restore(data []byte) error {
 		return err
 	}
 	bare := len(c.Store) == 0
-	if bare && (c.Format == 1 || c.Format == 2 || c.Format == 4) {
+	if bare && (c.Format == 1 || c.Format == 2 || c.Format == 4 || c.Format == 6) {
 		// Store checkpoints are bare; only V1 was supported for a legacy
 		// upgrade into a replication-configured group.
 		if !m.replication.Configured() || c.Format == 1 {

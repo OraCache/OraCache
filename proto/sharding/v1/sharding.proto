@@ -125,6 +125,7 @@ message Event {
   // Number of versions retained by the source after a Put.
   uint32 retained = 7;
   int64 expires_at_unix_ms = 8;
+  optional int64 version = 9;
 }
 
 message Ack {

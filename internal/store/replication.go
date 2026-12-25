@@ -30,7 +30,7 @@ func (c ReplicaChange) apply(versions []Version, cfg Config) ([]Version, error) 
 		return slices.Delete(versions, i, i+1), nil
 	}
 	keep := int(c.Retained)
-	if c.ExpiresAt < 0 || v.Rev == 0 || int64(len(c.Key))+int64(len(v.Data))+recordHeader > maxRecord || len(v.Data) > cfg.MaxValueBytes || keep < 1 || keep > cfg.MaxVersions ||
+	if c.ExpiresAt < 0 || v.Rev == 0 || recordSize(c.Key, v.Data, v.SourceVersion) > maxRecord || len(v.Data) > cfg.MaxValueBytes || keep < 1 || keep > cfg.MaxVersions ||
 		keep > len(versions)+1 || len(versions) > 0 && v.Rev <= versions[len(versions)-1].Rev {
 		return nil, fmt.Errorf("store: invalid replica version")
 	}
@@ -63,7 +63,7 @@ func (s *Store) ApplyReplicaBatch(changes []ReplicaChange) error {
 				// Payloads are immutable. Detach the slice before deleting a version.
 				versions = make([]Version, len(old.versions))
 				for i, v := range old.versions {
-					versions[i] = Version{Rev: v.Rev, Data: v.ref.data()}
+					versions[i] = Version{Rev: v.Rev, Data: v.ref.data(), SourceVersion: v.ref.sourceVersion()}
 				}
 				p.latestRev = old.latestRev
 				used -= old.size
@@ -93,7 +93,7 @@ func (s *Store) ApplyReplicaBatch(changes []ReplicaChange) error {
 		if p.latestRev != 0 {
 			used += int64(keyOverhead + len(key))
 			for _, v := range versions {
-				used += int64(versionOverhead + len(v.Data))
+				used += versionOverhead + payloadSize(v.Data, v.SourceVersion)
 			}
 		}
 	}
@@ -138,7 +138,7 @@ func (s *Store) ApplyReplicaBatch(changes []ReplicaChange) error {
 // PutReplicated applies a source-assigned version. The source sends evictions
 // separately, because its LRU also accounts for reads.
 func (s *Store) PutReplicated(key string, version Version) error {
-	if key == "" || int64(len(key))+int64(len(version.Data))+recordHeader > maxRecord || len(version.Data) > s.cfg.MaxValueBytes {
+	if key == "" || recordSize(key, version.Data, version.SourceVersion) > maxRecord || len(version.Data) > s.cfg.MaxValueBytes {
 		return fmt.Errorf("store: invalid replicated key or value size")
 	}
 	s.mu.Lock()
@@ -159,7 +159,7 @@ func (s *Store) PutReplicated(key string, version Version) error {
 		s.arena.drop(e.versions[0].ref)
 		e.versions = e.versions[1:]
 	}
-	e.versions = append(slices.Clip(e.versions), stored{Rev: version.Rev, ref: s.arena.add(key, version.Rev, version.Data)})
+	e.versions = append(slices.Clip(e.versions), stored{Rev: version.Rev, ref: s.arena.add(key, version.Rev, version.Data, version.SourceVersion)})
 	s.resize(e)
 	s.seq = version.Rev
 	s.reclaim()
@@ -172,7 +172,7 @@ func (s *Store) Versions(key string) []Version {
 	var out []Version
 	if e := s.entries[key]; e != nil {
 		for _, v := range e.versions {
-			out = append(out, Version{Rev: v.Rev, Data: clone(v.ref.data())})
+			out = append(out, Version{Rev: v.Rev, Data: clone(v.ref.data()), SourceVersion: v.ref.sourceVersion()})
 		}
 	}
 	return out
@@ -185,7 +185,7 @@ func (s *Store) ReplaceVersions(key string, versions []Version) error {
 	var prev uint64
 
 	for _, v := range versions {
-		if v.Rev <= prev || len(v.Data) > s.cfg.MaxValueBytes || int64(len(key))+int64(len(v.Data))+recordHeader > maxRecord {
+		if v.Rev <= prev || len(v.Data) > s.cfg.MaxValueBytes || recordSize(key, v.Data, v.SourceVersion) > maxRecord {
 			return fmt.Errorf("store: invalid replacement version")
 		}
 		prev = v.Rev
@@ -214,7 +214,7 @@ func (s *Store) ReplaceVersions(key string, versions []Version) error {
 func (s *Store) storeVersions(key string, versions []Version) []stored {
 	out := make([]stored, len(versions))
 	for i, v := range versions {
-		out[i] = stored{Rev: v.Rev, ref: s.arena.add(key, v.Rev, v.Data)}
+		out[i] = stored{Rev: v.Rev, ref: s.arena.add(key, v.Rev, v.Data, v.SourceVersion)}
 	}
 	return out
 }

@@ -19,7 +19,7 @@ import (
 // live Store (writable) or read from a stream (installable). Encoding, little
 // endian (version 1 without deadlines, version 2 with them):
 //
-//	header 64 bytes: "ORACARN1", "ORACARN2" or "ORACARN3", MaxVersions u32, MaxValueBytes u32,
+//	header 64 bytes: "ORACARN1", "ORACARN2", "ORACARN3" or "ORACARN5" (source versions), MaxVersions u32, MaxValueBytes u32,
 //	  MaxBytes u64, seq u64, keys u64, records u64, recordBytes u64, orderBytes u64
 //	order table, orderBytes: keys from LRU front to back, each [len u32][deadline i64 since v2][latest revision u64 since v3][key]
 //	records, recordBytes: the arena records of live versions, copied verbatim in
@@ -40,6 +40,7 @@ type Image struct {
 	recordBytes, orderBytes int64
 	size                    int64
 	writable                bool
+	versioned               bool
 	detached                atomic.Pointer[detachedState]
 }
 
@@ -50,10 +51,11 @@ type detachedState struct {
 }
 
 const (
-	imageMagic    = "ORACARN1"
-	imageMagicTTL = "ORACARN2"
-	imageMagicCAS = "ORACARN3"
-	imageHeader   = 64
+	imageMagic       = "ORACARN1"
+	imageMagicTTL    = "ORACARN2"
+	imageMagicCAS    = "ORACARN3"
+	imageMagicSource = "ORACARN5"
+	imageHeader      = 64
 )
 
 // Size is the exact encoded length.
@@ -94,6 +96,7 @@ func (s *Store) CapturePages(keep func(string) bool, target, limit int64) ([]*Im
 		page.order.ReplaceOrInsert(it)
 		for _, v := range versions {
 			page.locs.ReplaceOrInsert(loc(v.ref))
+			page.versioned = page.versioned || trailerSize(v.ref.record()) != 0
 		}
 		page.keys++
 		page.records += int64(len(versions))
@@ -155,6 +158,7 @@ func (s *Store) CaptureImage() *Image {
 		keys:        int64(len(s.entries)),
 		records:     int64(a.locs.Len()),
 		recordBytes: a.liveBytes,
+		versioned:   a.versioned != 0,
 		orderBytes:  s.orderBytes,
 		writable:    true,
 	}
@@ -170,7 +174,11 @@ func (img *Image) WriteImage(ctx context.Context, w io.Writer) error {
 	}
 	bw := bufio.NewWriterSize(w, 64<<10)
 	var h [imageHeader]byte
-	copy(h[:], imageMagicCAS)
+	if img.versioned {
+		copy(h[:], imageMagicSource)
+	} else {
+		copy(h[:], imageMagicCAS)
+	}
 	binary.LittleEndian.PutUint32(h[8:], uint32(img.cfg.MaxVersions))
 	binary.LittleEndian.PutUint32(h[12:], uint32(img.cfg.MaxValueBytes))
 	binary.LittleEndian.PutUint64(h[16:], uint64(img.cfg.MaxBytes))
@@ -276,7 +284,10 @@ func (s *Store) ReleaseForRestore() {
 	s.state = newState(s.cfg)
 }
 
-type imageLayout struct{ prefix, seq, keys, records, recordBytes, orderBytes uint64 }
+type imageLayout struct {
+	prefix, seq, keys, records, recordBytes, orderBytes uint64
+	versioned                                           bool
+}
 
 func (s *Store) readHeader(r io.Reader, size int64) (imageLayout, error) {
 	cfg := s.cfg
@@ -289,7 +300,8 @@ func (s *Store) readHeader(r io.Reader, size int64) (imageLayout, error) {
 	}
 	u32, u64 := binary.LittleEndian.Uint32, binary.LittleEndian.Uint64
 	prefix := uint64(4)
-	if string(h[:8]) == imageMagicCAS {
+	versioned := string(h[:8]) == imageMagicSource
+	if versioned || string(h[:8]) == imageMagicCAS {
 		prefix = 20
 	} else if string(h[:8]) == imageMagicTTL {
 		prefix += 8
@@ -306,7 +318,7 @@ func (s *Store) readHeader(r io.Reader, size int64) (imageLayout, error) {
 		return imageLayout{}, errors.New("inconsistent image section lengths")
 	}
 
-	return imageLayout{prefix, seq, keys, records, recordBytes, orderBytes}, nil
+	return imageLayout{prefix, seq, keys, records, recordBytes, orderBytes, versioned}, nil
 }
 
 func (s *Store) readImage(r io.Reader, size int64, page []byte) (*Image, error) {
@@ -378,9 +390,13 @@ func (s *Store) readImage(r io.Reader, size int64, page []byte) (*Image, error) 
 		} else if _, err := io.ReadFull(r, rh[:]); err != nil {
 			return nil, err
 		}
-		rev, klen, dlen := u64(rh[:]), uint64(u32(rh[8:])), uint64(u32(rh[12:]))
-		n := recordHeader + klen + dlen
-		if klen == 0 || klen > maxKey || dlen > uint64(cfg.MaxValueBytes) || n > left || n > maxRecord || rev == 0 || rev > seq {
+		klen, dlen := uint64(u32(rh[8:])), uint64(u32(rh[12:]))
+		trailer := trailerSize(rh[:])
+		if trailer != 0 && !h.versioned {
+			return nil, errors.New("zero revision in legacy record")
+		}
+		n := recordHeader + klen + dlen + uint64(trailer)
+		if klen == 0 || klen > maxKey || dlen > uint64(cfg.MaxValueBytes) || n > left || n > maxRecord {
 			return nil, errors.New("invalid record")
 		}
 		if seg == nil {
@@ -395,6 +411,10 @@ func (s *Store) readImage(r io.Reader, size int64, page []byte) (*Image, error) 
 			return nil, errors.New("record for a key outside the order table")
 		}
 		r := ref{seg, uint32(off), uint32(n)}
+		rev := recordRevision(r.record())
+		if rev == 0 || rev > seq {
+			return nil, errors.New("invalid record revision")
+		}
 		st.arena.track(r)
 		e.versions = append(e.versions, stored{Rev: rev, ref: r})
 		left -= n

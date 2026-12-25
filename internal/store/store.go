@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -56,8 +57,9 @@ func (c Config) validate() error {
 }
 
 type Version struct {
-	Rev  uint64
-	Data []byte
+	SourceVersion *int64
+	Rev           uint64
+	Data          []byte
 }
 
 type GetStatus int
@@ -122,14 +124,14 @@ func lessRecency(a, b recency) bool { return a.rec < b.rec }
 const treeDegree = 32
 
 // SingleVersionBytes is the minimum memory budget needed to store a write.
-func SingleVersionBytes(key string, data []byte) int64 {
-	return keyOverhead + int64(len(key)) + versionOverhead + int64(len(data))
+func SingleVersionBytes(key string, data []byte, version *int64) int64 {
+	return keyOverhead + int64(len(key)) + versionOverhead + payloadSize(data, version)
 }
 
 func (e *entry) computeSize() int64 {
 	size := int64(keyOverhead + len(e.key))
 	for _, v := range e.versions {
-		size += int64(versionOverhead + v.dataLen())
+		size += v.size()
 	}
 	return size
 }
@@ -227,6 +229,11 @@ func (s *Store) Peek(key string, rev uint64) GetResult {
 	return s.lookup(key, rev, false, false)
 }
 
+// Deleting the latest revision leaves history and a CAS token, but no head.
+func (e *entry) hasHead() bool {
+	return e != nil && len(e.versions) != 0 && e.versions[len(e.versions)-1].Rev == e.latestRev
+}
+
 func (s *Store) lookup(key string, rev uint64, touch, borrow bool) GetResult {
 	e := s.entries[key]
 	if e == nil {
@@ -234,7 +241,7 @@ func (s *Store) lookup(key string, rev uint64, touch, borrow bool) GetResult {
 	}
 	latest := e.latestRev
 	if rev == 0 {
-		if len(e.versions) == 0 || e.versions[len(e.versions)-1].Rev != latest {
+		if !e.hasHead() {
 			return GetResult{Status: GetMiss, LatestRev: latest}
 		}
 		rev = latest
@@ -250,7 +257,7 @@ func (s *Store) lookup(key string, rev uint64, touch, borrow bool) GetResult {
 			} else {
 				data = clone(data)
 			}
-			return GetResult{Status: GetHit, Version: Version{Rev: v.Rev, Data: data}, LatestRev: latest}
+			return GetResult{Status: GetHit, Version: Version{Rev: v.Rev, Data: data, SourceVersion: v.ref.sourceVersion()}, LatestRev: latest}
 		}
 	}
 	return GetResult{Status: GetVersionNotFound, LatestRev: latest}
@@ -266,7 +273,7 @@ func (s *Store) CanAllocateRevisions(count int) bool {
 
 // Put stores data without expiration metadata.
 func (s *Store) Put(key string, data []byte, expectedRev *uint64) (PutResult, error) {
-	return s.PutPlanned(key, data, expectedRev, 0, nil)
+	return s.PutPlanned(Write{Key: key, Data: data, ExpectedRev: expectedRev}, 0, nil)
 }
 
 // PutWithExpiration uses a replicated absolute deadline shared by all versions.
@@ -274,7 +281,7 @@ func (s *Store) PutWithExpiration(key string, data []byte, expectedRev *uint64, 
 	if expiresAt <= 0 {
 		return PutResult{}, fmt.Errorf("store: expiration deadline must be positive")
 	}
-	return s.PutPlanned(key, data, expectedRev, expiresAt, nil)
+	return s.PutPlanned(Write{Key: key, Data: data, ExpectedRev: expectedRev}, expiresAt, nil)
 }
 
 // PutPlan describes a write before it commits. Evicted keys are in LRU order.
@@ -292,18 +299,19 @@ type PutPlan struct {
 // PutPlanned calls admit under the store lock before changing values, revision
 // or LRU. The callback must treat the plan as read-only and not reenter Store.
 // A zero deadline requests no extension. The plan reports the effective deadline.
-func (s *Store) PutPlanned(key string, data []byte, expectedRev *uint64, deadline int64, admit func(PutPlan) error) (PutResult, error) {
+func (s *Store) PutPlanned(w Write, deadline int64, admit func(PutPlan) error) (PutResult, error) {
 	if deadline < 0 {
 		return PutResult{}, fmt.Errorf("store: invalid expiration deadline")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.putLocked(key, data, expectedRev, deadline, admit, nil)
+	return s.putLocked(w, deadline, admit, nil)
 }
 
-func (s *Store) putLocked(key string, data []byte, expectedRev *uint64, expiresAt int64, admit func(PutPlan) error, saveForBatch func(*entry)) (PutResult, error) {
+func (s *Store) putLocked(w Write, expiresAt int64, admit func(PutPlan) error, saveForBatch func(*entry)) (PutResult, error) {
+	key, data, expectedRev := w.Key, w.Data, w.ExpectedRev
 	// Even a single version must fit. A long key must not bypass MaxBytes.
-	if len(data) > s.cfg.MaxValueBytes || int64(len(key))+int64(len(data))+recordHeader > maxRecord || SingleVersionBytes(key, data) > s.cfg.MaxBytes {
+	if len(data) > s.cfg.MaxValueBytes || recordSize(key, data, w.Version) > maxRecord || SingleVersionBytes(key, data, w.Version) > s.cfg.MaxBytes {
 		return PutResult{Status: PutTooLarge}, nil
 	}
 
@@ -315,11 +323,20 @@ func (s *Store) putLocked(key string, data []byte, expectedRev *uint64, expiresA
 	if expectedRev != nil && *expectedRev != latest {
 		return PutResult{Status: PutConflict, Rev: latest}, nil
 	}
+	if w.Version != nil && e.hasHead() {
+		head := e.versions[len(e.versions)-1]
+		if v := head.ref.sourceVersion(); v != nil && *w.Version <= *v {
+			if *w.Version == *v && bytes.Equal(data, head.ref.data()) {
+				return PutResult{Status: PutOK, Rev: latest}, nil
+			}
+			return PutResult{Status: PutConflict, Rev: latest}, nil
+		}
+	}
 	if s.seq == math.MaxUint64 {
 		return PutResult{}, ErrRevisionsExhausted
 	}
 	rev := s.seq + 1
-	size := int64(versionOverhead + len(data))
+	size := versionOverhead + payloadSize(data, w.Version)
 	used := s.used
 	var old []stored
 	if e == nil {
@@ -332,7 +349,7 @@ func (s *Store) putLocked(key string, data []byte, expectedRev *uint64, expiresA
 	}
 	first := 0
 	dropOldest := func() {
-		size -= int64(versionOverhead + old[first].dataLen())
+		size -= old[first].size()
 		first++
 	}
 	if len(old) == s.cfg.MaxVersions {
@@ -388,7 +405,7 @@ func (s *Store) putLocked(key string, data []byte, expectedRev *uint64, expiresA
 	s.dropVersions(old[:first])
 	e.versions = make([]stored, retained)
 	copy(e.versions, old[first:])
-	e.versions[retained-1] = stored{Rev: rev, ref: s.arena.add(key, rev, data)}
+	e.versions[retained-1] = stored{Rev: rev, ref: s.arena.add(key, rev, data, w.Version)}
 	s.used = used + size
 	e.size = size
 	s.seq = rev
@@ -424,7 +441,7 @@ func (s *Store) DeletePlanned(key string, rev uint64, admit func(onImport []stri
 		if i < 0 {
 			return false, nil
 		}
-		remaining = e.size - int64(versionOverhead+e.versions[i].dataLen())
+		remaining = e.size - e.versions[i].size()
 	}
 	if admit != nil {
 		onImport := s.importVictims(s.used-e.size+remaining, recency{}, lruChange{old: e, remaining: remaining})
@@ -441,6 +458,13 @@ func (s *Store) DeletePlanned(key string, rev uint64, admit func(onImport []stri
 	}
 	s.reclaim()
 	return true, nil
+}
+
+// LastRevision counts committed writes, not successful no-op retries.
+func (s *Store) LastRevision() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.seq
 }
 
 func (s *Store) Stats() Stats {

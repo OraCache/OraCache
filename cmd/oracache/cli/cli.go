@@ -94,7 +94,8 @@ type arguments struct {
 		Key   string `arg:"" help:"Nonempty cache key."`
 		Value string `arg:"" help:"Literal bytes, @path for a file, @- for stdin, @@text for literal @text."`
 		writeOptions
-		ExpectedRev *uint64 `help:"Conditional write: omitted is unconditional; 0 is create only."`
+		ExpectedRev *uint64 `help:"CAS revision: omit to skip CAS; 0 requires latest_rev=0."`
+		Version     *int64  `help:"Source version, for example a database row version."`
 	} `cmd:"" help:"Write a value and return its assigned revision."`
 	Delete struct {
 		revisionCommand
@@ -229,7 +230,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		}
 		switch command {
 		case "put":
-			response, err = protected.Put(ctx, &pb.PutRequest{Key: key, Data: data, ExpectedRev: opts.Put.ExpectedRev}, id)
+			response, err = protected.Put(ctx, &pb.PutRequest{Key: key, Data: data, ExpectedRev: opts.Put.ExpectedRev, Version: opts.Put.Version}, id)
 		case "delete":
 			response, err = protected.Delete(ctx, &pb.DeleteRequest{Key: key, Rev: opts.Delete.Rev}, id)
 		case "batch-put":
@@ -265,7 +266,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		case "delete":
 			response, err = client.Delete(ctx, &pb.DeleteRequest{Key: key, Rev: opts.Delete.Rev})
 		case "put":
-			response, err = client.Put(ctx, &pb.PutRequest{Key: key, Data: data, ExpectedRev: opts.Put.ExpectedRev})
+			response, err = client.Put(ctx, &pb.PutRequest{Key: key, Data: data, ExpectedRev: opts.Put.ExpectedRev, Version: opts.Put.Version})
 		}
 	}
 	if err != nil {

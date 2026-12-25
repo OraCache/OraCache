@@ -101,6 +101,7 @@ message GetResponse {
   google.protobuf.Timestamp hard_expires_at = 6;
 
   ServedBy served_by = 7;
+  optional int64 version = 8;   // версия данных при HIT, если она известна; не токен CAS
 }
 
 // ============================================================
@@ -111,7 +112,7 @@ message PutRequest {
   string key = 1;
   bytes data = 2;               // упакованный Profile, до 10 КБ
 
-  // Без поля запись безусловна. Иначе expected_rev должен совпадать с latest_rev.
+  // Без поля нет проверки CAS. Иначе expected_rev должен совпадать с latest_rev.
   // Для заполнения после MISS передавайте latest_rev из ответа Get, включая 0.
   // Удаление конкретной версии не меняет latest_rev, даже если версий больше нет.
   optional uint64 expected_rev = 3;
@@ -121,18 +122,26 @@ message PutRequest {
   // Use 1..128 UTF-8 bytes to identify one mutation in the master Partition's
   // Raft Group. Use the same key and mutation on retry. Omit for a plain write.
   optional string idempotency_key = 5;
+
+  // Версия данных из источника, например счётчик обновлений строки в БД.
+  // Ноль — явная версия. Для CAS отдельно передавайте expected_rev из Get.latest_rev.
+  // При совпадении CAS или без CAS сравниваем версии, если обе заданы.
+  // Меньшая версия или другие данные при той же версии дают CONFLICT.
+  // Точный повтор возвращает прежнюю rev без записи и продления TTL.
+  // После MISS и при записи без version сравнения с прежними данными нет.
+  optional int64 version = 6;
 }
 
 enum PutStatus {
   PUT_STATUS_UNSPECIFIED = 0;
   PUT_STATUS_OK = 1;            // записано, rev — назначенный номер
-  PUT_STATUS_CONFLICT = 2;      // expected_rev не совпал: кто-то записал раньше
+  PUT_STATUS_CONFLICT = 2;      // не совпал expected_rev или конфликт версий данных
   PUT_STATUS_TOO_LARGE = 3;     // data больше 10 КБ
 }
 
 message PutResponse {
   PutStatus status = 1;
-  uint64 rev = 2;               // при OK — номер новой версии;
+  uint64 rev = 2;               // при OK — ревизия принятого значения, включая повтор;
                                 // при CONFLICT — текущий latest_rev
   ServedBy served_by = 3;
 

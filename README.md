@@ -640,7 +640,7 @@ printf '%s' 'bytes from stdin' | ./bin/oracache put other:key @-
 
 ```text
 oracache get    [--rev=N] [--timeout=5s] KEY
-oracache put    [--expected-rev=N] [--timeout=5s] KEY VALUE
+oracache put    [--expected-rev=N] [--version=N] [--timeout=5s] KEY VALUE
 oracache delete [--rev=N] [--timeout=5s] KEY
 ```
 
@@ -723,6 +723,20 @@ return commitOffset(ctx, message, out) // Приложение учитывае�
 Стабильный Kafka ID защищает в пределах окна той же master Raft Group.
 Порядок включения и границы гарантии описаны в
 [ADR-006](docs/ADR-006-idempotent-mutations.md).
+
+### Версия данных из БД
+
+В кластере `Put` и каждый элемент `BatchPut` принимают `version` из источника. Например, при `Get.latestRev=42` и версии строки `7`:
+
+```sh
+oracache put profile:42 @profile.bin --expected-rev=42 --version=7
+```
+
+Сначала OraCache проверяет `expected_rev`. Если проверка прошла или клиент не запросил CAS, OraCache сравнивает версии данных. Если в кэше уже версия `8`, запись вернёт `PUT_STATUS_CONFLICT`. Для версии `7` с другими байтами результат тот же. Точный повтор возвращает `OK` и прежнюю ревизию, не продлевая TTL.
+
+`Get` возвращает `version` вместе со значением. Ноль считается версией. Если клиент пропустил поле, OraCache не сравнивает версии и не присваивает свою. После `MISS` сравнивать не с чем: для заполнения возьмите свежие данные из БД и `latestRev` из ответа кэша. Локальный сервер без Raft отклоняет записи с `version` (`Unimplemented`).
+
+Не смешивайте старые и новые узлы в группе Raft. Обновите оба региона до первой записи с `version`.
 
 ### Семантика локального кэша
 

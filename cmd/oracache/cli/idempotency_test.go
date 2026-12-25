@@ -30,7 +30,7 @@ func TestProtectedCLIPrintsIDBeforeFirstRPC(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"put", "key", "value", "--idempotency-key=saved", "--expected-rev=0"}, "PUT_STATUS_OK"},
+		{[]string{"put", "key", "value", "--idempotency-key=saved", "--expected-rev=0", "--version=0"}, "PUT_STATUS_OK"},
 		{[]string{"delete", "key", "--idempotency-key=saved", "--rev=2"}, "DELETE_STATUS_DELETED"},
 		{[]string{"batch-put", "--idempotency-key=saved", `{"items":[{"key":"key","data":"dmFsdWU="}]}`}, "PUT_STATUS_OK"},
 		{[]string{"batch-put", `{"idempotencyKey":"saved","items":[{"key":"key","data":"dmFsdWU="}]}`}, "PUT_STATUS_OK"},
@@ -44,7 +44,7 @@ func TestProtectedCLIPrintsIDBeforeFirstRPC(t *testing.T) {
 				}
 				switch r := req.(type) {
 				case *pb.PutRequest:
-					if r.GetIdempotencyKey() != "saved" || r.ExpectedRev == nil || *r.ExpectedRev != 0 {
+					if r.GetIdempotencyKey() != "saved" || r.ExpectedRev == nil || *r.ExpectedRev != 0 || r.Version == nil || *r.Version != 0 {
 						t.Errorf("unexpected put request: %v", r)
 					}
 					return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_OK, Rev: 1}, nil
