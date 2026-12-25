@@ -605,3 +605,30 @@ func TestAutomaticSaturationAdaptiveTelemetryReconciles(t *testing.T) {
 		}
 	}
 }
+
+func TestPulseDependencyAccountingRejectsInvalidEvidenceWithoutWeakeningLegacy(t *testing.T) {
+	p := PulseResult{PulseWindow: PulseWindow{Read: PulseOp{Sent: 2, Success: 1, Errors: 1}, Write: PulseOp{Sent: 1, Errors: 1}, Ops: PulseCounts{Select: 1}}}
+	baseline := PulseAccounting{StartedRead: 2, CompletedRead: 2, FailedRead: 1, StartedWrite: 1, CompletedWrite: 1, FailedWrite: 1, SelectAttempts: 1, Ops: PulseCounts{Select: 1}}
+	if e := baseline.reconcile(p, 1, 1, 0); e != nil {
+		t.Fatalf("legacy evidence rejected: %v", e)
+	}
+	for _, tc := range []struct {
+		json string
+		want bool
+	}{
+		{`{"dependency_error_version":"dependency-v1","dependency_errors":[{"operation":"read","stage":"cache_get","cause":"grpc_unavailable","count":1},{"operation":"write","stage":"db_update","cause":"deadline","count":1}]}`, true},
+		{`{"dependency_error_version":"dependency-v1","dependency_errors":[{"operation":"read","stage":"cache_get","cause":"grpc_unavailable","count":1}]}`, false},
+		{`{"dependency_error_version":"dependency-v1","dependency_errors":[{"operation":"read","stage":"unbounded-server-secret","cause":"grpc_unavailable","count":1},{"operation":"write","stage":"db_update","cause":"deadline","count":1}]}`, false},
+		{`{"dependency_error_version":"dependency-v1","dependency_errors":[{"operation":"read","stage":"cache_get","cause":"grpc_unavailable","count":1},{"operation":"read","stage":"cache_get","cause":"grpc_unavailable","count":1}]}`, false},
+		{`{"dependency_error_version":"unknown"}`, false},
+	} {
+		a := baseline
+		if e := json.Unmarshal([]byte(tc.json), &a); e != nil {
+			t.Fatal(e)
+		}
+		e := a.reconcile(p, 1, 1, 0)
+		if (e == nil) != tc.want {
+			t.Fatalf("%s reconcile=%v want valid=%v", tc.json, e, tc.want)
+		}
+	}
+}

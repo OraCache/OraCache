@@ -15,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/OraCache/oracache/internal/profiledemo"
 )
 
 // Pulse selects the comparative open-loop HTTP protocol. Old clients and
@@ -88,30 +90,35 @@ type PulsePoolStats struct {
 	WaitMS    float64 `json:"wait_ms"`
 }
 type PulseAccounting struct {
-	Verified             bool            `json:"verified"`
-	WrittenKeys          int             `json:"written_keys"`
-	Pool                 *PulsePoolStats `json:"pool,omitempty"`
-	ReadTimeouts         int             `json:"read_timeouts"`
-	WriteTimeouts        int             `json:"write_timeouts"`
-	ReadTransportErrors  int             `json:"read_transport_errors"`
-	WriteTransportErrors int             `json:"write_transport_errors"`
-	ReadHTTPErrors       int             `json:"read_http_errors"`
-	WriteHTTPErrors      int             `json:"write_http_errors"`
-	StartedRead          int             `json:"started_read"`
-	StartedWrite         int             `json:"started_write"`
-	CompletedRead        int             `json:"completed_read"`
-	CompletedWrite       int             `json:"completed_write"`
-	FailedRead           int             `json:"failed_read"`
-	FailedWrite          int             `json:"failed_write"`
-	IntegrityFailures    int             `json:"integrity_failures"`
-	ResponseWriteErrors  int             `json:"response_write_errors"`
-	SelectAttempts       int             `json:"select_attempts"`
-	UpdateAttempts       int             `json:"update_attempts"`
-	Ops                  PulseCounts     `json:"ops"`
-	WrittenIDs           []int           `json:"written_ids,omitempty"`
+	Verified               bool                               `json:"verified"`
+	WrittenKeys            int                                `json:"written_keys"`
+	Pool                   *PulsePoolStats                    `json:"pool,omitempty"`
+	ReadTimeouts           int                                `json:"read_timeouts"`
+	WriteTimeouts          int                                `json:"write_timeouts"`
+	ReadTransportErrors    int                                `json:"read_transport_errors"`
+	WriteTransportErrors   int                                `json:"write_transport_errors"`
+	ReadHTTPErrors         int                                `json:"read_http_errors"`
+	WriteHTTPErrors        int                                `json:"write_http_errors"`
+	StartedRead            int                                `json:"started_read"`
+	StartedWrite           int                                `json:"started_write"`
+	CompletedRead          int                                `json:"completed_read"`
+	CompletedWrite         int                                `json:"completed_write"`
+	FailedRead             int                                `json:"failed_read"`
+	FailedWrite            int                                `json:"failed_write"`
+	IntegrityFailures      int                                `json:"integrity_failures"`
+	ResponseWriteErrors    int                                `json:"response_write_errors"`
+	SelectAttempts         int                                `json:"select_attempts"`
+	UpdateAttempts         int                                `json:"update_attempts"`
+	Ops                    PulseCounts                        `json:"ops"`
+	WrittenIDs             []int                              `json:"written_ids,omitempty"`
+	DependencyErrorVersion string                             `json:"dependency_error_version,omitempty"`
+	DependencyErrors       []profiledemo.PulseDependencyError `json:"dependency_errors,omitempty"`
 }
 
 func (a PulseAccounting) reconcile(p PulseResult, attempts, pgSelects, pgWrites int64) error {
+	if !profiledemo.ValidatePulseDependencyErrors(a.DependencyErrorVersion, a.DependencyErrors, a.FailedRead, a.FailedWrite) {
+		return errors.New("phase dependency error accounting is incomplete or invalid")
+	}
 	if a.IntegrityFailures != 0 {
 		return errors.New("server reported profile integrity failure")
 	}
@@ -334,8 +341,13 @@ func (s *Service) drainPulse(ctx context.Context, ns string) (PulseAccounting, e
 		return PulseAccounting{}, fmt.Errorf("phase drain HTTP %d", r.StatusCode)
 	}
 	var a PulseAccounting
-	e = json.NewDecoder(io.LimitReader(r.Body, 8<<20)).Decode(&a)
-	return a, e
+	if e = json.NewDecoder(io.LimitReader(r.Body, 8<<20)).Decode(&a); e != nil {
+		return PulseAccounting{}, errors.New("invalid phase accounting response")
+	}
+	if !profiledemo.ValidatePulseDependencyErrors(a.DependencyErrorVersion, a.DependencyErrors, a.FailedRead, a.FailedWrite) {
+		return PulseAccounting{}, errors.New("invalid phase dependency error evidence")
+	}
+	return a, nil
 }
 func pulseParallel(ctx context.Context, ids []int, f func(int) error) error {
 	var wg sync.WaitGroup
@@ -407,6 +419,12 @@ func (s *Service) executePulse(ctx context.Context, cfg Settings, ids, uids []in
 			})
 			if e != nil {
 				return e
+			}
+		}
+		if phase == "warm" {
+			s.waitWarmPreparation(ctx)
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 		}
 		if phase == "direct" {

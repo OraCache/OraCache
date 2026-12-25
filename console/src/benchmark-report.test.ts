@@ -126,3 +126,12 @@ describe('Pulse mixed HTTP reports',()=>{
   });
 
 });
+
+
+it('reports pending warm preparation and raw dependency classes without a relative result',()=>{
+ const run:Run={...read,warm_preparation:{status:'pending',wait_ms:500,samples:3,expected_queues:2,first_pending:5,last_pending:1}};
+ const html=benchmarkReport(run,'en');expect(html).toContain('No valid relative comparison');expect(html).toContain('Replication queues still had pending work');expect(html).toContain('not proof of cache data residency');expect(html).toContain('<dt>Last pending</dt><dd>1</dd>');
+ const op={sent:100,success:99,errors:1,late:0,capacity:0},ops={select:100,update:0,get:100,fill:0,invalidate:0};
+ const row={...phase('warm',14,100),errors:1,success:99,pulse:{read:op,write:{sent:0,success:0,errors:0,late:0,capacity:0},ops,missing:1,peak_in_flight:10,limit:32,verified_writes:0,pg_updates:0,accounting:{verified:true,started_read:100,started_write:0,completed_read:100,completed_write:0,failed_read:1,failed_write:0,response_write_errors:0,select_attempts:100,update_attempts:0,ops,dependency_error_version:'dependency-v1',dependency_errors:[{operation:'read' as const,stage:'cache_get',cause:'grpc_deadline_exceeded',count:1}]}}};
+ const report=benchmarkReport({...run,settings:{...run.settings,pulse:{auto_concurrency:true,write_rps:0}},results:[row]},'en');expect(report).toContain('Failed server handlers');expect(report).toContain('gRPC deadline exceeded');expect(report).toContain('>1</td>');
+});

@@ -1,3 +1,4 @@
+import type {WarmPreparation} from './benchmark-warm-preparation';
 import {useManagedStandGate,type DatabaseMetrics} from './benchmark-stand';
 import {PulseDashboard,type PulseWindow,type PulseResult} from './benchmark-pulse';
 import type {NetworkCheck} from './benchmark-network-evidence';
@@ -80,6 +81,7 @@ export interface DeploymentReceipt {readonly receipt_id:string;readonly source_r
 export interface Run {
   readonly deployment?:DeploymentReceipt;
   readonly database?: DatabaseMetrics;
+  readonly warm_preparation?:WarmPreparation;
   readonly id?:string; readonly started_at?:string; readonly finished_at?:string; readonly series?:readonly PhaseSeries[];
   readonly cancel_requested?:boolean; readonly network_checks?:readonly NetworkCheck[];
   state: 'idle' | 'running' | 'done' | 'error' | 'cancelled'; phase: string; completed: number; total: number;

@@ -49,7 +49,7 @@ export function completeReadPhase(r:Result|undefined,n:number):boolean {
 }
 /** Shared gate for the HTTP comparison matrix, detailed charts, history
  * and standalone report. Raw observations remain available when it fails. */
-export type ReadComparisonConstraint='maximum'|'incomplete'|'topology'|'network'|'errors'|'skips'|'counters'|'workload';
+export type ReadComparisonConstraint='maximum'|'incomplete'|'topology'|'network'|'errors'|'skips'|'counters'|'workload'|'warm_preparation';
 export function readComparisonConstraint(run?:Run):ReadComparisonConstraint|undefined {
   if(!run||experimentScenario(run)!=='read'||run.state!=='done'||run.completed!==run.total)return 'incomplete';
   const maximum=isMaximum(run.settings);
@@ -64,6 +64,7 @@ export function readComparisonConstraint(run?:Run):ReadComparisonConstraint|unde
   if(rows.some(r=>r.errors||r.pulse&&(r.pulse.read.errors||r.pulse.write.errors)))return 'errors';
   if(rows.some(({pulse:p})=>p&&(p.read.late||p.write.late||p.read.capacity||p.write.capacity)))return 'skips';
   if(rows.some(r=>!consistentPhaseCounters(r)))return 'counters';
+  if(run.warm_preparation&&run.warm_preparation.status!=='settled')return 'warm_preparation';
   if(maximum)return rows.some(r=>!r.pulse||r.requests===0||r.success===0)?'incomplete':'maximum';
   if(n===undefined)return 'incomplete';
   const first=rows[0]!;

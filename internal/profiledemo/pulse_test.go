@@ -169,6 +169,16 @@ func TestPulseLedgerDrainsCancelledRequestsAndSealsNamespace(t *testing.T) {
 	if decoded["started_read"] != float64(1) || decoded["completed_read"] != float64(1) || decoded["failed_read"] != float64(1) || decoded["select_attempts"] != float64(0) {
 		t.Fatalf("wrong accounting %s", drain.Body.String())
 	}
+	var errorsEvidence struct {
+		Version string                 `json:"dependency_error_version"`
+		Errors  []PulseDependencyError `json:"dependency_errors"`
+	}
+	if e := json.Unmarshal(drain.Body.Bytes(), &errorsEvidence); e != nil {
+		t.Fatal(e)
+	}
+	if errorsEvidence.Version != PulseDependencyErrorVersion || len(errorsEvidence.Errors) != 1 || errorsEvidence.Errors[0] != (PulseDependencyError{Operation: "read", Stage: stageStripeLock, Cause: causeCancelled, Count: 1}) {
+		t.Fatalf("lock cancellation class absent: %s", drain.Body.String())
+	}
 	late := httptest.NewRecorder()
 	h.ServeHTTP(late, httptest.NewRequest(http.MethodGet, path, nil))
 	if late.Code != 409 {

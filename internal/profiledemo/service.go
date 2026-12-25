@@ -276,7 +276,8 @@ func (s *service) readDB(ctx context.Context, id int, v view) ([]byte, error) {
 		s.pulseSelects.Add(1)
 	}
 	s.selects.Add(1)
-	return s.repo.read(ctx, id, v)
+	data, err := s.repo.read(ctx, id, v)
+	return data, notePulseFailure(ctx, stageDBSelect, err)
 }
 func (s *service) profile(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.Atoi(r.PathValue("id"))
@@ -332,7 +333,7 @@ func (s *service) read(ctx context.Context, id int, mode, ns string, v view) ([]
 	key := cacheKey(ns, id, v)
 	hit, err := s.cache.Get(ctx, &pb.GetRequest{Key: key})
 	if err != nil {
-		return nil, "", 0, fmt.Errorf("cache get: %w", err)
+		return nil, "", 0, notePulseFailure(ctx, stageCacheGet, fmt.Errorf("cache get: %w", err))
 	}
 	if m := pulseMeter(ctx); m != nil {
 		m.Get++
@@ -340,11 +341,12 @@ func (s *service) read(ctx context.Context, id int, mode, ns string, v view) ([]
 	switch hit.GetStatus() {
 	case pb.GetStatus_GET_STATUS_HIT:
 		if !json.Valid(hit.GetData()) {
-			return nil, "", 0, errPulseIntegrity
+			return nil, "", 0, notePulseFailure(ctx, stageCacheGet, errPulseIntegrity)
 		}
 		return hit.GetData(), "hit", 0, nil
 	case pb.GetStatus_GET_STATUS_MISS:
 	default:
+		notePulseCause(ctx, stageCacheGet, causeProtocol)
 		return nil, "", 0, fmt.Errorf("unexpected cache get status %s", hit.GetStatus())
 	}
 	// A MISS can retain a CAS revision after the newest value was explicitly deleted.
@@ -355,23 +357,24 @@ func (s *service) read(ctx context.Context, id int, mode, ns string, v view) ([]
 	if m := pulseMeter(ctx); m != nil {
 		release, err := s.pulse.fills.acquire(ctx, key)
 		if err != nil {
-			return nil, "", 0, err
+			return nil, "", 0, notePulseFailure(ctx, stageMissLock, err)
 		}
 		defer release()
 		current, err := s.cache.Get(ctx, &pb.GetRequest{Key: key})
 		if err != nil {
-			return nil, "", 0, fmt.Errorf("cache miss recheck: %w", err)
+			return nil, "", 0, notePulseFailure(ctx, stageCacheRecheck, fmt.Errorf("cache miss recheck: %w", err))
 		}
 		m.Get++
 		switch current.GetStatus() {
 		case pb.GetStatus_GET_STATUS_HIT:
 			if !json.Valid(current.GetData()) {
-				return nil, "", 0, errPulseIntegrity
+				return nil, "", 0, notePulseFailure(ctx, stageCacheRecheck, errPulseIntegrity)
 			}
 			return current.GetData(), "hit", 0, nil
 		case pb.GetStatus_GET_STATUS_MISS:
 			expectedRev = current.GetLatestRev()
 		default:
+			notePulseCause(ctx, stageCacheRecheck, causeProtocol)
 			return nil, "", 0, fmt.Errorf("unexpected cache recheck status %s", current.GetStatus())
 		}
 	}
@@ -385,7 +388,7 @@ func (s *service) read(ctx context.Context, id int, mode, ns string, v view) ([]
 	// Re-read the winning value; never overwrite it with an unconditional PUT.
 	written, err := s.cache.Put(ctx, &pb.PutRequest{Key: key, Data: data, ExpectedRev: proto.Uint64(expectedRev)})
 	if err != nil {
-		return nil, "", 1, fmt.Errorf("cache put: %w", err)
+		return nil, "", 1, notePulseFailure(ctx, stageCacheFill, fmt.Errorf("cache put: %w", err))
 	}
 	if m := pulseMeter(ctx); m != nil {
 		m.Fill++
@@ -396,19 +399,21 @@ func (s *service) read(ctx context.Context, id int, mode, ns string, v view) ([]
 	case pb.PutStatus_PUT_STATUS_CONFLICT:
 		winner, err := s.cache.Get(ctx, &pb.GetRequest{Key: key})
 		if err != nil {
-			return nil, "", 1, fmt.Errorf("cache conflict re-read: %w", err)
+			return nil, "", 1, notePulseFailure(ctx, stageCacheConflict, fmt.Errorf("cache conflict re-read: %w", err))
 		}
 		if m := pulseMeter(ctx); m != nil {
 			m.Get++
 		}
 		if winner.GetStatus() == pb.GetStatus_GET_STATUS_HIT && !json.Valid(winner.GetData()) {
-			return nil, "", 1, errPulseIntegrity
+			return nil, "", 1, notePulseFailure(ctx, stageCacheConflict, errPulseIntegrity)
 		}
 		if winner.GetStatus() != pb.GetStatus_GET_STATUS_HIT {
+			notePulseCause(ctx, stageCacheConflict, causeConflict)
 			return nil, "", 1, errors.New("cache conflict not resolved")
 		}
 		return winner.GetData(), "miss", 1, nil
 	default:
+		notePulseCause(ctx, stageCacheFill, causeProtocol)
 		return nil, "", 1, fmt.Errorf("unexpected cache put status %s", written.GetStatus())
 	}
 }

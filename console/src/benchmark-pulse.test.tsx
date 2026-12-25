@@ -66,4 +66,14 @@ describe('Pulse Flow telemetry',()=>{
     const run:Run={...draft,state:'done',phase:'done',settings:{...draft.settings,rps:0,pulse:{auto_concurrency:true,write_rps:0,duration_sec:1,saturate_read:true,saturate_write:false}},results:[{...row,pulse:{...row.pulse!,adaptive:{policy:'adaptive-capacity-v1',read:[window,{...window,start_ms:500,end_ms:1000,limit:12,next_limit:18,peak_in_flight:11}]}}}],series:[seriesFor('warm',counters)]};
     expect(render(run)).toContain('GET 8–12 (peak 11)');expect(render(run)).not.toContain('GET 8–18');expect(render({...run,settings:{...run.settings,pulse:{...run.settings.pulse!,auto_concurrency:false}}})).not.toContain('GET 8–12');
   });
+  it('keeps settled warm preparation in details and explicitly warns for pending or unavailable',()=>{
+    const run:Run={...draft,state:'done',phase:'done',results:[rowFor('warm',counters)]},prep={status:'settled' as const,wait_ms:500,samples:2,expected_queues:2,last_pending:0};
+    const good=render({...run,warm_preparation:prep});expect(good).toContain('<summary>Warm preparation</summary>');expect(good).toContain('not proof of cache data residency');expect(good).not.toContain('role="status">Replication queues settled');
+    for(const status of ['pending','unavailable'] as const)expect(render({...run,warm_preparation:{...prep,status}})).toContain('class="phase-basis note" role="status">Replication queue');
+  });
+  it('groups actual server-handler dependency errors in closed counter details, across recorded phases',()=>{
+    const row=rowFor('cold',counters);const ledger={verified:false,started_read:194,started_write:19,completed_read:194,completed_write:19,failed_read:4,failed_write:0,response_write_errors:0,select_attempts:51,update_attempts:19,ops:counters.ops,dependency_error_version:'dependency-v1',dependency_errors:[{operation:'read' as const,stage:'cache_get',cause:'grpc_deadline_exceeded',count:4}]};
+    const run:Run={...draft,state:'error',phase:'cold',results:[{...row,pulse:{...row.pulse!,accounting:ledger}}],series:[seriesFor('cold',counters)]};
+    const html=render(run);expect(html).toContain('Failed server handlers');expect(html).toContain('Cache GET · gRPC deadline exceeded: <b>4</b>');expect(html).toContain('Server-handler failures and HTTP errors are separate observations.');expect(html).not.toContain('grpc_deadline_exceeded');
+  });
 });

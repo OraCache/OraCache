@@ -2,7 +2,7 @@ import {describe,expect,it} from 'vitest';
 import type {Run,Result} from './benchmark';
 import {durationDraft,expectedOffers,maximumDraft,profileRequest,fixedDurationDraft} from './benchmark-duration';
 import {demoPresetSettings} from './benchmark-demo-presets';
-import {readComparisonConstraint,sameRequestPlan} from './benchmark-repeatability';
+import {readComparisonConstraint,sameRequestPlan,completeEvidence} from './benchmark-repeatability';
 
 const settings=durationDraft({...demoPresetSettings('mixed',[]),rps:2,pulse:{auto_concurrency:true,write_rps:1}},1);
 function evidence():Run {
@@ -29,5 +29,10 @@ describe('timed HTTP compatibility and evidence',()=>{
  it('never promotes maximum variable-volume samples to matched workload comparisons',()=>{
   const run=evidence();const max={...run,settings:{...maximumDraft(run.settings,true,true),requests:0},completed:3000,total:3000};
   expect(readComparisonConstraint(max)).toBe('maximum');expect(sameRequestPlan(max,max)).toBe(false);
+ });
+ it('rejects strict relative comparisons and repeatability when warm preparation is not confirmed, leaving legacy unchanged',()=>{
+   const run=evidence(),prep={status:'settled' as const,wait_ms:50,samples:2,expected_queues:3,first_pending:0,last_pending:0};
+   expect(completeEvidence(run)).toBe(true);expect(completeEvidence({...run,warm_preparation:prep})).toBe(true);
+   for(const status of ['pending','unavailable'] as const){const incomplete={...run,warm_preparation:{...prep,status}};expect(readComparisonConstraint(incomplete)).toBe('warm_preparation');expect(completeEvidence(incomplete)).toBe(false);}
  });
 });

@@ -314,6 +314,7 @@ type Run struct {
 	TopologyEndAt   string             `json:"topology_end_at,omitempty"`
 	TopologyStatus  string             `json:"topology_status,omitempty"`
 	NetworkChecks   []NetworkCheck     `json:"network_checks,omitempty"`
+	WarmPreparation *WarmPreparation   `json:"warm_preparation,omitempty"`
 	Stress          *StressSummary     `json:"stress,omitempty"`
 
 	WorkloadPlan       *WorkloadPlan      `json:"workload_plan,omitempty"`

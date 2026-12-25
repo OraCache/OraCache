@@ -26,6 +26,8 @@ var errPulseIntegrity = errors.New("profile integrity check failed")
 type pulseCounts struct {
 	Select, Update, Get, Fill, Invalidate int
 	SelectAttempts, UpdateAttempts        int
+	failureStage                          pulseStage
+	failureCause                          pulseCause
 }
 type pulsePoolStats struct {
 	MaxOpen   int     `json:"max_open_connections"`
@@ -56,10 +58,11 @@ type pulseLedger struct {
 	written             map[int]bool
 	poolStart           *sql.DBStats
 	Pool                *pulsePoolStats `json:"pool,omitempty"`
+	failures            map[PulseDependencyError]int
 }
 
 func newPulseLedger() *pulseLedger {
-	return &pulseLedger{done: make(chan struct{}), written: map[int]bool{}}
+	return &pulseLedger{done: make(chan struct{}), written: map[int]bool{}, failures: map[PulseDependencyError]int{}}
 }
 func (l *pulseLedger) begin(write bool, repo pulseRepository) bool {
 	l.mu.Lock()
@@ -85,6 +88,20 @@ func (l *pulseLedger) finish(write bool, id int, m pulseCounts, failed, response
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.active--
+	if failed {
+		stage, cause := m.failureStage, m.failureCause
+		if stage == "" {
+			stage = stageUnknown
+		}
+		if cause == "" {
+			cause = causeUnknown
+		}
+		op := "read"
+		if write {
+			op = "write"
+		}
+		l.failures[PulseDependencyError{Operation: op, Stage: stage, Cause: cause}]++
+	}
 	if integrity {
 		l.IntegrityFailures++
 	}
@@ -158,11 +175,28 @@ func (s *service) drainPulse(w http.ResponseWriter, r *http.Request) {
 		keys = append(keys, id)
 	}
 	sort.Ints(keys)
+	failures := make([]PulseDependencyError, 0, len(l.failures))
+	for e, n := range l.failures {
+		e.Count = n
+		failures = append(failures, e)
+	}
+	sort.Slice(failures, func(i, j int) bool {
+		a, b := failures[i], failures[j]
+		if a.Operation != b.Operation {
+			return a.Operation < b.Operation
+		}
+		if a.Stage != b.Stage {
+			return a.Stage < b.Stage
+		}
+		return a.Cause < b.Cause
+	})
 	writeJSON(w, 200, struct {
 		*pulseLedger
-		Operations map[string]int `json:"ops"`
-		Written    []int          `json:"written_ids"`
-	}{l, map[string]int{"select": l.Ops.Select, "update": l.Ops.Update, "get": l.Ops.Get, "fill": l.Ops.Fill, "invalidate": l.Ops.Invalidate}, keys})
+		Operations             map[string]int         `json:"ops"`
+		Written                []int                  `json:"written_ids"`
+		DependencyErrorVersion string                 `json:"dependency_error_version"`
+		DependencyErrors       []PulseDependencyError `json:"dependency_errors,omitempty"`
+	}{l, map[string]int{"select": l.Ops.Select, "update": l.Ops.Update, "get": l.Ops.Get, "fill": l.Ops.Fill, "invalidate": l.Ops.Invalidate}, keys, PulseDependencyErrorVersion, failures})
 }
 
 func pulseMeter(ctx context.Context) *pulseCounts {
@@ -311,6 +345,7 @@ func (s *service) pulseProfile(w http.ResponseWriter, r *http.Request) {
 	var data []byte
 	if e != nil {
 		// A cancelled lock wait never reaches a dependency.
+		notePulseFailure(ctx, stageStripeLock, e)
 	} else if write {
 		city := "Pulse " + strconv.Itoa(id)
 		if mode == "cache" {
@@ -318,16 +353,19 @@ func (s *service) pulseProfile(w http.ResponseWriter, r *http.Request) {
 			// before DB commit under the same lock used by its readers.
 			var d *pb.DeleteResponse
 			d, e = s.cache.Delete(ctx, &pb.DeleteRequest{Key: cacheKey(ns, id, v)})
-			if e == nil {
+			if e != nil {
+				notePulseFailure(ctx, stageCacheInvalidate, e)
+			} else {
 				meter.Invalidate++
 				if d.GetStatus() != pb.DeleteStatus_DELETE_STATUS_DELETED && d.GetStatus() != pb.DeleteStatus_DELETE_STATUS_NOT_FOUND {
 					e = errors.New("cache invalidation failed")
+					notePulseCause(ctx, stageCacheInvalidate, causeProtocol)
 				}
 			}
 		}
 		if e == nil {
 			meter.UpdateAttempts++
-			e = repo.pulseUpdate(ctx, id, city)
+			e = notePulseFailure(ctx, stageDBUpdate, repo.pulseUpdate(ctx, id, city))
 			if e == nil {
 				meter.Update++
 				data, _ = json.Marshal(map[string]any{"id": id, "city": city})

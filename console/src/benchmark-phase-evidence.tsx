@@ -27,6 +27,7 @@ function comparisonNote(c:ReadComparisonConstraint,t:Translate){
     case 'errors':return t('No percentage: some requests failed.','Без процентов: часть запросов завершилась ошибкой.');
     case 'skips':return t('No percentage: the generator skipped requests.','Без процентов: нагрузчик пропустил часть запросов.');
     case 'counters':return t('No percentage: operation counters disagree or are incomplete.','Без процентов: счётчики операций не совпали или неполны.');
+    case 'warm_preparation':return t('No percentage: warm preparation was not confirmed.','Без процентов: подготовка прогретого этапа не подтверждена.');
     case 'workload':return t('No percentage: stages served different workloads.','Без процентов: этапы обработали разную нагрузку.');
     case 'incomplete':return t('No percentage: the experiment is incomplete.','Без процентов: эксперимент не завершён.');
   }
