@@ -1,6 +1,7 @@
 package shardraft
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -157,6 +158,16 @@ func decodeRequest(op operation, data []byte) (proto.Message, error) {
 	}
 	if err := proto.Unmarshal(data, message); err != nil {
 		return nil, err
+	}
+	// Immutable committed entries may outlive compaction as Store segments.
+	// Borrow only a dominant page, never pin a large envelope for a tiny field.
+	if cmd, ok := message.(*bpb.Command); ok {
+		img := cmd.GetControl().GetJournal().GetSnapshot()
+		if n := len(img.GetStore()); n > 0 && n >= len(data)/2 {
+			if i := bytes.Index(data, img.Store); i >= 0 {
+				img.Store = data[i : i+n : i+n]
+			}
+		}
 	}
 	return message, validateRequest(message)
 }

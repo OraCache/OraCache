@@ -398,3 +398,54 @@ func TestArenaReclaimsFragmentationAndFreesDeadSegments(t *testing.T) {
 		t.Fatal("dead sealed segment is still reachable from the Store")
 	}
 }
+
+func TestPagesShareSealedRecordsAcrossActivation(t *testing.T) {
+	src := newStore(t, Config{})
+	keep := func(k string) bool { return k != "foreign" }
+	for i, k := range []string{"a", "b", "foreign", "c", "a", "d"} {
+		if _, err := src.PutWithExpiration(k, bytes.Repeat([]byte{byte(i)}, 2000), nil, int64(100+i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pages, err := src.CapturePages(keep, 4500, 10000)
+	if err != nil || len(pages) < 3 {
+		t.Fatal(len(pages), err)
+	}
+	if _, err := src.CapturePages(keep, 1000, 1000); err != ErrNoSpace {
+		t.Fatal("indivisible key accepted", err)
+	}
+	src.RemoveSubset(keep)
+	stage, live := newStore(t, Config{}), newStore(t, Config{})
+	var first []byte
+	for i, p := range pages {
+		raw := imageBytes(t, p)
+		if i == 0 {
+			first = raw
+			if stage.AppendPage(raw, func(string) bool { return false }) == nil || stage.Stats().Keys != 0 {
+				t.Fatal("accepted foreign key")
+			}
+		}
+		if err := stage.AppendPage(raw, keep); err != nil {
+			t.Fatal(err)
+		}
+		if stage.AppendPage(raw, keep) == nil {
+			t.Fatal("accepted overlapping page")
+		}
+	}
+	checkArena(t, stage)
+	live.ActivateImport(stage)
+	checkArena(t, live)
+	stage.RemoveSubset(keep)
+	got := dumpOf(live)
+	if got.Seq != 6 || !reflect.DeepEqual(got.Keys, []string{"d", "a", "c", "b"}) || len(got.Vers["a"]) != 2 || got.Vers["a"][0].Rev != 1 || got.Vers["a"][1].Rev != 5 {
+		t.Fatal("bad order, revisions or sequence")
+	}
+	v := live.PeekBorrowed("b", 0).Version.Data
+	if i := bytes.Index(first, v); i < 0 || len(v) != 2000 || &v[0] != &first[i] {
+		t.Fatal("activation copied immutable records")
+	}
+	if expired, err := live.Expire(103, 1); err != nil || len(expired) != 1 || expired[0] != "b" {
+		t.Fatal(expired, err)
+	}
+	checkArena(t, live)
+}

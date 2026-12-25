@@ -85,12 +85,27 @@ func (s *Store) ActivateImport(b *Store) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.evictTo(s.cfg.MaxBytes - b.used)
-	// Segment IDs and live-byte accounting belong to one arena only.
+	// Reuse immutable sealed buffers, not segment IDs or live counters.
+	// Pack the final open segment into our own arena to avoid sparse pages.
+	adopted := make(map[*segment]*segment, len(b.arena.sealed))
 	b.order.Ascend(func(it recency) bool {
 		src := b.entries[it.key]
 		e := &entry{key: it.key, size: src.size, expiresAt: it.expiresAt, versions: slices.Clone(src.versions)}
 		for i, v := range e.versions {
-			e.versions[i].ref = s.arena.addRaw(v.ref.record())
+			if old := v.ref.seg; old != b.arena.active {
+				seg := adopted[old]
+				if seg == nil {
+					s.arena.nextID++
+					seg = &segment{id: s.arena.nextID, buf: old.buf, used: old.used, live: old.live}
+					adopted[old] = seg
+					s.arena.sealed[seg] = struct{}{}
+					s.arena.resident += int64(len(seg.buf))
+				}
+				e.versions[i].ref.seg = seg
+				s.arena.track(e.versions[i].ref)
+			} else {
+				e.versions[i].ref = s.arena.addRaw(v.ref.record())
+			}
 		}
 		s.insert(e)
 		return true

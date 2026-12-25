@@ -73,6 +73,7 @@ func (m *machine) ReleaseForRestore() {
 	m.data.ReleaseForRestore()
 	clear(m.slots[:])
 	m.transfer, m.export, m.staging = nil, nil, nil
+	m.pages = nil
 	m.pendingCount.Store(0)
 }
 

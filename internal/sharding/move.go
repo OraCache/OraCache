@@ -175,8 +175,25 @@ func (c *Cluster) copy(a *attempt) error {
 	if err != nil {
 		return err
 	}
-	if _, err := c.command(c.ctx, a, spb.Control_IMPORT, snapshot.Journal, 0); err != nil {
-		return err
+	src := c.groups[a.transfer.From.GroupId]
+	pages, position := snapshot.GetJournal().GetPages(), snapshot.GetJournal().GetPosition()
+	for num := uint32(1); ; num++ {
+		j := snapshot.GetJournal()
+		if j.GetSnapshot() == nil || j.Page != num || j.Pages != pages || num > pages || j.Position != position {
+			return status.Error(codes.Aborted, "inconsistent export page")
+		}
+		if _, err = c.command(c.ctx, a, spb.Control_IMPORT, j, 0); err != nil {
+			return err
+		}
+		if num == pages {
+			break
+		}
+		req := proto.Clone(a.transfer).(*spb.Transfer)
+		req.Page = num + 1
+		snapshot, err = src.ReadBucket(c.ctx, &spb.Query{Request: &spb.Query_Export{Export: req}})
+		if err != nil {
+			return err
+		}
 	}
 	// Wait outside the cutover deadline and re-read the tail afterwards.
 	// The source still accepts writes and replication during this wait.
@@ -184,7 +201,6 @@ func (c *Cluster) copy(a *attempt) error {
 		return err
 	}
 	c.phase(a, "CATCHING_UP")
-	src := c.groups[a.transfer.From.GroupId]
 	for {
 		out, err := src.ReadBucket(c.ctx, &spb.Query{Request: &spb.Query_Export{Export: a.transfer}})
 		if err != nil {

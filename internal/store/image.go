@@ -2,6 +2,7 @@ package store
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/binary"
@@ -56,6 +57,84 @@ const (
 
 // Size is the exact encoded length.
 func (img *Image) Size() int64 { return img.size }
+
+// CapturePages indexes only matching keys, oldest first, sharing immutable arena
+// records. Each page is an independent Store image, never splitting a key.
+func (s *Store) CapturePages(keep func(string) bool, target, limit int64) ([]*Image, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	newPage := func() *Image {
+		return &Image{
+			cfg: s.cfg, seq: s.seq, size: imageHeader, writable: true, withTTL: true,
+			order: btree.NewG(treeDegree, lessRecency), locs: btree.NewG(treeDegree, lessLoc),
+		}
+	}
+	page := newPage()
+	var pages []*Image
+	var err error
+	s.order.Ascend(func(it recency) bool {
+		if !keep(it.key) {
+			return true
+		}
+		versions := s.entries[it.key].versions
+		order := int64(12 + len(it.key))
+		size := order
+		for _, v := range versions {
+			size += int64(v.ref.n)
+		}
+		if size+imageHeader > limit {
+			err = ErrNoSpace
+			return false
+		}
+		if page.keys != 0 && page.size+size > target {
+			pages = append(pages, page)
+			page = newPage()
+		}
+		page.order.ReplaceOrInsert(it)
+		for _, v := range versions {
+			page.locs.ReplaceOrInsert(loc(v.ref))
+		}
+		page.keys++
+		page.records += int64(len(versions))
+		page.orderBytes += order
+		page.recordBytes += size - order
+		page.size += size
+		return true
+	})
+	if err != nil {
+		return nil, err
+	}
+	return append(pages, page), nil
+}
+
+// AppendPage is for a detached staging Store only. Reject the entire page
+// before inserting anything if it overlaps, misroutes or exceeds capacity.
+// The caller transfers ownership of immutable page bytes, which may also
+// be referenced by the retained Raft entry.
+func (s *Store) AppendPage(page []byte, keep func(string) bool) error {
+	img, err := s.readImage(bytes.NewReader(page), int64(len(page)), page)
+	if err != nil {
+		return err
+	}
+	d := img.detached.Swap(nil)
+	if len(s.entries) > 0 && d.seq != s.seq {
+		return errors.New("store: incompatible page")
+	}
+	if d.used > s.cfg.MaxBytes-s.used {
+		return ErrNoSpace
+	}
+	for key := range d.entries {
+		if !keep(key) || s.entries[key] != nil {
+			return errors.New("store: invalid page key")
+		}
+	}
+	if len(s.entries) == 0 {
+		s.state, s.seq = d.state, d.seq
+		return nil
+	}
+	s.ActivateImport(&Store{cfg: d.cfg, state: d.state, seq: d.seq})
+	return nil
+}
 
 // CaptureImage freezes the Store in O(1) under the mutex: two tree clones and
 // the incrementally kept counts. It does not depend on the number of keys or
@@ -189,7 +268,7 @@ func (c ctxReader) Read(p []byte) (int, error) {
 // image. The live Store is not touched; RestoreImage installs the result. The
 // allocation follows the bytes that actually arrive, not the header's claims.
 func (s *Store) ReadImage(ctx context.Context, r io.Reader, size int64) (*Image, error) {
-	img, err := s.readImage(bufio.NewReaderSize(ctxReader{ctx, io.LimitReader(r, size)}, 64<<10), size)
+	img, err := s.readImage(bufio.NewReaderSize(ctxReader{ctx, io.LimitReader(r, size)}, 64<<10), size, nil)
 	if err != nil {
 		if errors.Is(err, io.EOF) {
 			err = io.ErrUnexpectedEOF
@@ -237,7 +316,7 @@ func (s *Store) readHeader(r io.Reader, size int64) (imageLayout, error) {
 	return imageLayout{prefix, seq, keys, records, recordBytes, orderBytes}, nil
 }
 
-func (s *Store) readImage(r *bufio.Reader, size int64) (*Image, error) {
+func (s *Store) readImage(r io.Reader, size int64, page []byte) (*Image, error) {
 	h, err := s.readHeader(r, size)
 	if err != nil {
 		return nil, err
@@ -284,13 +363,26 @@ func (s *Store) readImage(r *bufio.Reader, size int64) (*Image, error) {
 		return nil, errors.New("order table without keys")
 	}
 
+	// A complete page already contains a packed, immutable segment. Only the
+	// stream reader needs to allocate writable storage for incoming records.
+	var packed *segment
+	if page != nil && recordBytes != 0 {
+		buf := page[uint64(len(page))-recordBytes:]
+		packed = &segment{id: 1, buf: buf, used: len(buf), live: len(buf)}
+		st.arena.sealed[packed] = struct{}{}
+		st.arena.nextID = 1
+		st.arena.resident = int64(len(buf))
+	}
 	var count uint64
 	for left := recordBytes; left > 0; count++ {
 		var rh [recordHeader]byte
 		if left < recordHeader {
 			return nil, errors.New("truncated record header")
 		}
-		if _, err := io.ReadFull(r, rh[:]); err != nil {
+		seg, off := packed, int(recordBytes-left)
+		if seg != nil {
+			copy(rh[:], seg.buf[off:])
+		} else if _, err := io.ReadFull(r, rh[:]); err != nil {
 			return nil, err
 		}
 		rev, klen, dlen := u64(rh[:]), uint64(u32(rh[8:])), uint64(u32(rh[12:]))
@@ -298,10 +390,12 @@ func (s *Store) readImage(r *bufio.Reader, size int64) (*Image, error) {
 		if klen == 0 || klen > maxKey || dlen > uint64(cfg.MaxValueBytes) || n > left || n > maxRecord || rev == 0 || rev > seq {
 			return nil, errors.New("invalid record")
 		}
-		seg, off := st.arena.reserve(int(n))
-		copy(seg.buf[off:], rh[:])
-		if _, err := io.ReadFull(r, seg.buf[off+recordHeader:off+int(n)]); err != nil {
-			return nil, err
+		if seg == nil {
+			seg, off = st.arena.reserve(int(n))
+			copy(seg.buf[off:], rh[:])
+			if _, err := io.ReadFull(r, seg.buf[off+recordHeader:off+int(n)]); err != nil {
+				return nil, err
+			}
 		}
 		e := st.entries[string(seg.buf[off+recordHeader:off+recordHeader+int(klen)])]
 		if e == nil {
