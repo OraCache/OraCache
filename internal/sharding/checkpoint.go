@@ -24,7 +24,7 @@ func (m *machine) ValidateCheckpointBudget(limit int64) error {
 	metadata := int64(8+proto.Size(header)+11+int(count)*128) + m.receiptLimit
 	var outbox int64
 	if m.target != "" {
-		outbox = int64(count) * outboxBytes
+		outbox = int64(count) * int64(m.bucketBytes)
 	}
 	if size := m.data.MaxBucketCheckpointBytes(); size > limit-metadata-outbox {
 		return fmt.Errorf("checkpoint needs up to %d bytes for Store, %d for replication and %d for metadata, available %d", size, outbox, metadata, limit)
@@ -73,7 +73,7 @@ func (m *machine) restoreStream(id uint32, b *bucket) error {
 	if m.target == "" && len(s.Pending) != 0 || uint64(len(s.Pending)) > s.Sequence {
 		return fmt.Errorf("invalid outbox length")
 	}
-	if b.pendingBytes+streamHeaderSize(s, s.Sequence) > outboxBytes {
+	if b.pendingBytes+streamHeaderSize(s, s.Sequence) > m.bucketBytes {
 		return fmt.Errorf("bucket outbox exceeds limit")
 	}
 	through := s.Sequence - uint64(len(s.Pending))

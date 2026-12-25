@@ -80,6 +80,9 @@ type Config struct {
 	Store       store.Config
 	Replication replication.Config
 	Idempotency IdempotencyConfig
+	// Bucket routing only. Zero selects serial sending and the default byte limit.
+	ReplicationParallelism int
+	BucketOutboxBytesLimit int
 	// An operator-pinned Store checkpoint for the sole voter of a new group.
 	BootstrapSnapshot       string
 	BootstrapSnapshotSHA256 string
@@ -119,6 +122,7 @@ type Node struct {
 		Close()
 	}
 	bucketPending           atomic.Int64
+	observeBucket           func(string, time.Duration, bool)
 	ttlBatcher              *ttl.Batcher
 	ttlExpirer              *ttl.Expirer
 	reads                   *ttl.Buffer
@@ -128,6 +132,12 @@ type Node struct {
 // New validates the configuration, binds the listeners and builds the store and
 // the Raft instance. It starts no goroutines; call Run.
 func New(cfg Config) (*Node, error) {
+	if cfg.ReplicationParallelism < 0 || cfg.ReplicationParallelism > int(partition.DefaultCount) {
+		return nil, fmt.Errorf("node: replication parallelism must be between 0 and %d", partition.DefaultCount)
+	}
+	if cfg.BucketOutboxBytesLimit < 0 || cfg.BucketOutboxBytesLimit > sharding.MaxBucketOutboxBytes {
+		return nil, fmt.Errorf("node: bucket outbox byte limit must be between 0 and %d", sharding.MaxBucketOutboxBytes)
+	}
 	if cfg.NodeID == "" || cfg.Region == "" || cfg.GroupID == "" {
 		return nil, errors.New("node: node ID, region and group ID are required")
 	}
@@ -235,8 +245,8 @@ func New(cfg Config) (*Node, error) {
 	if cfg.BucketRouting {
 		n.cfg.Idempotency.MaxBytes = registryBytes
 		n.reads = ttl.NewBuffer(ttl.DefaultBufferCapacity)
-		buckets := sharding.NewMachine(n.store, n.identity(), rc.OutboxLimit, &n.bucketPending)
-		buckets.Bind(n.reads, observe)
+		buckets := sharding.NewMachine(n.store, n.identity(), rc.OutboxLimit, cfg.BucketOutboxBytesLimit, &n.bucketPending)
+		buckets.Bind(n.reads, observe, registerOutboxMetrics(metrics.Prometheus(), n))
 		machine = buckets
 	} else {
 		n.fixed = NewStateMachine(n.store, replState)
@@ -245,8 +255,8 @@ func New(cfg Config) (*Node, error) {
 			n.fixed.snapshotLimit = uint64(cfg.MaxRaftWireBytes)
 		}
 		n.reads, machine = n.fixed.reads, n.fixed
+		registerOutboxMetrics(metrics.Prometheus(), n)
 	}
-	registerOutboxMetrics(metrics.Prometheus(), n)
 	n.inst, err = shardraft.NewInstance(shardraft.Config{
 		RegionID: cfg.Region, ShardID: cfg.ShardID, GroupID: cfg.GroupID,
 		PeerID: cfg.PeerID, Peers: raftPeers, Join: cfg.Join, ReadMode: cfg.ReadMode,
@@ -363,7 +373,10 @@ func New(cfg Config) (*Node, error) {
 	}
 	for _, target := range rc.TargetRegions {
 		if cfg.BucketRouting {
-			n.senders = append(n.senders, replication.NewBucketSender(&bucketSource{Node: n}, n.log))
+			sender := replication.NewBucketSender(&bucketSource{Node: n}, n.log)
+			sender.Parallelism = cfg.ReplicationParallelism
+			sender.ObserveDelivery = func(d time.Duration, ok bool) { n.observeBucket("delivery", d, ok) }
+			n.senders = append(n.senders, sender)
 			continue
 		}
 		sender, err := replication.NewSender(

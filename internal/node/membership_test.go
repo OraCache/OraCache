@@ -280,7 +280,7 @@ func TestRaftStoreRejectsOversizedKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fsm := sharding.NewMachine(backend, &spb.Group{GroupId: "r/s0/test", Region: "r", MasterRegion: "r", ShardId: "0"}, 0, nil)
+	fsm := sharding.NewMachine(backend, &spb.Group{GroupId: "r/s0/test", Region: "r", MasterRegion: "r", ShardId: "0"}, 0, 0, nil)
 	empty, err := fsm.Checkpoint()
 	if err != nil {
 		t.Fatal(err)

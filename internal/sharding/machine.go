@@ -20,8 +20,10 @@ import (
 )
 
 const (
-	count       = partition.DefaultCount
-	outboxBytes = 512 << 10
+	count                    = partition.DefaultCount
+	DefaultBucketOutboxBytes = 512 << 10
+	// Leave room for framing below the 16 MiB replication RPC and Raft command caps.
+	MaxBucketOutboxBytes = 12 << 20
 )
 
 var (
@@ -52,11 +54,12 @@ type machineConfig struct {
 	data                         *store.Store
 	pendingCount                 *atomic.Int64
 	reads                        *ttl.Buffer
-	observe                      func(string)
+	observe, rejectOutbox        func(string)
 	ttlMillis                    int64
 	initial                      uint32
 	receiptLimit                 int64
 	limit                        int
+	bucketBytes                  int
 	group, shard, region, master string
 	sourceGroupID                string
 	target                       string
@@ -86,20 +89,27 @@ func StoreConfig(c store.Config) *spb.StoreConfig {
 // after an election, including while a bucket transfer waits for evictions.
 func (m *machine) RaftConfig() string {
 	c := m.data.Config()
-	return fmt.Sprintf("sharding/v5 %q %q %q %q %q %d %d %d %d %d %d %d",
+	config := fmt.Sprintf("sharding/v5 %q %q %q %q %q %d %d %d %d %d %d %d",
 		m.shard, m.region, m.master, m.target, m.sourceGroupID, c.MaxBytes, c.MaxVersions, c.MaxValueBytes, m.limit, m.ttlMillis, m.receiptLimit, m.initial)
+	if m.bucketBytes != DefaultBucketOutboxBytes {
+		config += fmt.Sprintf(" bucket-outbox-bytes=%d", m.bucketBytes)
+	}
+	return config
 }
 
 // NewMachine binds the bucket protocol to the storage node's existing Store.
 // All live buckets share the node's memory budget, LRU and revision sequence.
-func NewMachine(data *store.Store, identity *spb.Group, limit int, pending *atomic.Int64) *machine {
+func NewMachine(data *store.Store, identity *spb.Group, limit, bucketBytes int, pending *atomic.Int64) *machine {
 	if pending == nil {
 		pending = new(atomic.Int64)
+	}
+	if bucketBytes == 0 {
+		bucketBytes = DefaultBucketOutboxBytes
 	}
 	m := &machine{machineConfig: machineConfig{
 		data: data, group: identity.GroupId, shard: identity.ShardId, region: identity.Region,
 		master: identity.MasterRegion, sourceGroupID: identity.SourceGroupId, target: identity.TargetRegion,
-		limit: limit, pendingCount: pending, ttlMillis: identity.TtlMs, receiptLimit: identity.IdempotencyBytes, initial: max(1, identity.InitialShards),
+		limit: limit, bucketBytes: bucketBytes, pendingCount: pending, ttlMillis: identity.TtlMs, receiptLimit: identity.IdempotencyBytes, initial: max(1, identity.InitialShards),
 	}}
 	for id := range count {
 		if m.shard == strconv.Itoa(int(id%m.initial)) {
@@ -110,8 +120,8 @@ func NewMachine(data *store.Store, identity *spb.Group, limit int, pending *atom
 }
 
 // Bind attaches node-local telemetry and the read buffer before Raft starts.
-func (m *machine) Bind(reads *ttl.Buffer, observe func(string)) {
-	m.reads, m.observe = reads, observe
+func (m *machine) Bind(reads *ttl.Buffer, observe, rejectOutbox func(string)) {
+	m.reads, m.observe, m.rejectOutbox = reads, observe, rejectOutbox
 }
 
 func (m *machine) emptyBucket() *bucket {
@@ -245,7 +255,7 @@ func (m *machine) ApplyBucket(c *spb.Command) (*spb.Result, error) {
 		return nil, err
 	}
 	if batch := c.GetReplicate(); batch != nil {
-		if m.region == m.master || proto.Size(batch) > outboxBytes {
+		if m.region == m.master || proto.Size(batch) > m.bucketBytes {
 			return nil, invalid
 		}
 		applied, err := m.replay(b, id, batch)

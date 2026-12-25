@@ -32,7 +32,7 @@ func transferPair(t *testing.T, cfg store.Config, limit int) (*machine, *machine
 		if err != nil {
 			t.Fatal(err)
 		}
-		return NewMachine(data, &spb.Group{GroupId: "a" + shard, ShardId: shard, Region: "a", MasterRegion: "a", TargetRegion: "b"}, limit, nil)
+		return NewMachine(data, &spb.Group{GroupId: "a" + shard, ShardId: shard, Region: "a", MasterRegion: "a", TargetRegion: "b"}, limit, 0, nil)
 	}
 	src, dst := group("1"), group("2")
 	src.slots[0] = slot{epoch: 1, live: src.emptyBucket()}
@@ -108,7 +108,7 @@ func TestMemoryNetworkRejectsIncompatibleVoters(t *testing.T) {
 		}
 		n, err := shardraft.NewInstance(shardraft.Config{
 			RegionID: "a", GroupID: identity.GroupId, PeerID: id, Peers: []shardraft.Peer{{ID: 1}, {ID: 2}}, MaxWireBytes: wire,
-		}, NewMachine(data, identity, outbox, nil), network)
+		}, NewMachine(data, identity, outbox, 0, nil), network)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -524,12 +524,12 @@ func TestBucketOutboxByteLimit(t *testing.T) {
 	}
 	s := src.slots[0].live.stream
 	overhead := pendingSize(s.Pending[0]) - len(s.Pending[0].Data)
-	available := outboxBytes - proto.Size(s) - overhead
+	available := DefaultBucketOutboxBytes - proto.Size(s) - overhead
 	if _, err := src.ApplyBucket(write(tr.From, make([]byte, available+1))); !errors.Is(err, waitForOutbox) || s.Sequence != 51 {
 		t.Fatalf("over limit: sequence=%d err=%v", s.Sequence, err)
 	}
 	apply(t, src, write(tr.From, make([]byte, available)))
-	if proto.Size(s) != outboxBytes {
+	if proto.Size(s) != DefaultBucketOutboxBytes {
 		t.Fatal("expected a full bucket outbox")
 	}
 	acknowledge(t, src, keyIn(0), 1, s.Sequence)
@@ -650,7 +650,7 @@ func TestCheckpointCapacityCheckedBeforeBootstrap(t *testing.T) {
 			}
 			n, err := shardraft.NewInstance(shardraft.Config{
 				RegionID: "a", GroupID: "a0", PeerID: 1, Peers: []shardraft.Peer{{ID: 1}}, MaxWireBytes: tc.wire,
-			}, NewMachine(data, info, 121, nil), shardraft.NewMemoryNetwork())
+			}, NewMachine(data, info, 121, 0, nil), shardraft.NewMemoryNetwork())
 			if n != nil {
 				n.Close()
 			}
