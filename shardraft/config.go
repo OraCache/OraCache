@@ -97,8 +97,8 @@ type Config struct {
 	// Requires a streaming transport and a machine supporting ReleaseForRestore.
 	StreamRecovery bool
 	// SnapshotEntries triggers an in-memory checkpoint and log compaction.
-	// Zero selects the default (1000 applied entries). Normal checkpoints
-	// retain up to 500 preceding log entries for follower catch-up by default.
+	// If both snapshot triggers are zero, the default is 10000 applied entries.
+	// Normal checkpoints retain up to 500 preceding log entries for follower catch-up by default.
 	SnapshotEntries uint64
 	// SnapshotOnBootstrap checkpoints a prepared state machine before the first
 	// learner joins a fresh, single-voter group.
@@ -188,7 +188,7 @@ func (c Config) normalized() (Config, error) {
 		return c, fmt.Errorf("compact-entries must exceed retain-entries and cannot be combined with snapshot-entries")
 	}
 	if c.SnapshotEntries == 0 && c.CompactEntries == 0 {
-		c.SnapshotEntries = 1000
+		c.SnapshotEntries = 10000
 	}
 	if c.MaxWireBytes == 0 {
 		c.MaxWireBytes = DefaultMaxWireBytes
