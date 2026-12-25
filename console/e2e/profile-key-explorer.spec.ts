@@ -1,0 +1,74 @@
+import {expect,test} from '@playwright/test';
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+
+test.skip(process.env.CONSOLE_TEST_PROFILE_BENCHMARK!=='1'&&process.env.CONSOLE_TEST_REGIONAL_BENCHMARK!=='1','Dedicated synthetic profile demo required');
+test.use({viewport:{width:1480,height:1000},reducedMotion:'reduce'});
+test('links an actual manual cache response to its synthetic key and verifies observed local copies',async({page})=>{
+  const capture=process.env.CONSOLE_SCREENSHOTS;
+  if(capture)await mkdir(capture,{recursive:true});
+  const regional=process.env.CONSOLE_TEST_REGIONAL_BENCHMARK==='1';
+  const id=regional?918:917;
+  const manualKey=`profile-demo:manual:overview:${id}`;
+  await page.goto('/settings');
+  await page.getByRole('button',{name:'Русский',exact:true}).click();
+  await page.goto('/benchmark?scenario=read');
+  await page.getByText('Просмотр профиля',{exact:true}).click();
+  await page.getByLabel('ID профиля').fill(String(id));
+  await page.getByLabel('Вид профиля').selectOption('overview');
+  await page.getByLabel('Путь чтения').selectOption('direct');
+  const directResponse=page.waitForResponse(r=>r.url().includes(`/benchmark/profiles/${id}?mode=direct`));
+  await page.getByRole('button',{name:'Прочитать профиль'}).click();
+  const direct=await directResponse;
+  expect(direct.ok()).toBe(true);
+  expect(direct.headers()['x-profile-cache-key']).toBeUndefined();
+  const directJSON=await direct.json();
+  await expect(page.locator('.benchmark-profile-result')).toContainText('#'+id);
+  await expect(page.getByRole('link',{name:'Открыть ключ в кэше'})).toHaveCount(0);
+  await page.getByLabel('Путь чтения').selectOption('cache');
+  const cacheResponse=page.waitForResponse(r=>r.url().includes(`/benchmark/profiles/${id}?mode=cache`));
+  await page.getByRole('button',{name:'Прочитать профиль'}).click();
+  const cached=await cacheResponse;
+  expect(cached.ok()).toBe(true);
+  expect(cached.headers()['x-profile-cache-key']).toBe(manualKey);
+  expect(await cached.json()).toEqual(directJSON);
+  await expect(page.locator('.demo-profile-summary')).toContainText(((await cached.body()).length/1024).toLocaleString('ru-RU',{maximumFractionDigits:2}));
+  await expect(page.locator('.demo-profile-summary')).toContainText('КиБ тела JSON');
+  const link=page.getByRole('link',{name:'Открыть ключ в кэше'});
+  await expect(link).toHaveAttribute('href',new RegExp(`demoKey=${encodeURIComponent(manualKey)}`));
+  let gets=0;page.on('request',r=>{if(r.url().includes('/api/v1/data/get?'))gets++;});
+  if(capture){await link.scrollIntoViewIfNeeded();await page.screenshot({path:join(capture,'manual-profile-link.png')});}
+  await link.click();
+  await expect(page.getByRole('textbox',{name:'Ключ кэша'})).toHaveValue(manualKey);
+  await expect(page.getByText('Тестовый ключ профиля',{exact:true})).toBeVisible();
+  expect(gets).toBe(0);
+  const getResponse=page.waitForResponse(r=>r.url().includes('/api/v1/data/get?'));
+  await page.getByRole('button',{name:'GET',exact:true}).click();
+  const read=await getResponse;
+  const body=await read.json();
+  expect(body.result.status).toBe('GET_STATUS_HIT');
+  expect(JSON.parse(Buffer.from(body.result.data,'base64').toString('utf8'))).toEqual(directJSON);
+  await expect(page.locator('.value-panel .panel-title .badge')).toContainText('HIT');
+  await expect(page.locator('.code-line')).not.toHaveCount(1);
+  await expect(page.getByRole('button',{name:'PUT',exact:true})).toBeDisabled();
+  await expect(async()=>{
+    await page.getByRole('button',{name:'Сравнить регионы'}).click();
+    const summary=page.locator('.compare-summary');
+    await expect(summary).toHaveAttribute('data-state',regional?'same':'single',{timeout:1500});
+    await expect(summary).toContainText(regional?'3/3':'1/1');
+  }).toPass({timeout:8000});
+  await page.locator('.region-observation summary').first().click();
+  await expect(page.locator('.region-observation code').first()).toHaveText(/^[0-9a-f]{64}$/);
+  if(capture){await page.screenshot({path:join(capture,'manual-key-explorer.png')});}
+  await page.setViewportSize({width:390,height:844});
+  await page.getByRole('button',{name:'Сменить тему'}).click();
+  expect(await page.locator('body').evaluate(el=>el.scrollWidth)).toBeLessThanOrEqual(390);
+  if(capture){await page.locator('.compare-summary').scrollIntoViewIfNeeded();await page.screenshot({path:join(capture,'manual-key-mobile.png')});}
+  await page.getByRole('textbox',{name:'Ключ кэша'}).fill('profile-demo:manual:overview:919');
+  await expect(page.locator('.value-panel .panel-title .badge')).toHaveCount(0);
+  await expect(page.locator('.compare-summary')).toHaveCount(0);
+  await expect(page.locator('.code-view')).toHaveCount(0);
+  expect(gets).toBe(1);
+  await page.getByRole('button',{name:'Переключить на английский'}).click();
+  await expect(page.getByRole('heading',{name:'Data Explorer',level:1})).toBeVisible();
+});

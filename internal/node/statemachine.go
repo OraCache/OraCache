@@ -84,15 +84,20 @@ func (m *StateMachine) get(r *pb.GetRequest, peek func(string, uint64) store.Get
 	if r.GetKey() == "" {
 		return nil, errEmptyKey
 	}
-	res := peek(r.Key, r.Rev)
+	var res store.GetResult
+	if r.GetIncludeRetainedRevs() {
+		res = m.s.PeekWithRetainedRevisions(r.Key, r.Rev)
+	} else {
+		res = peek(r.Key, r.Rev)
+	}
 	switch res.Status {
 	case store.GetHit:
 		m.reads.Record(r.Key, res.Version.Rev)
-		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_HIT, Rev: res.Version.Rev, Data: res.Version.Data, LatestRev: res.LatestRev}, nil
+		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_HIT, Rev: res.Version.Rev, Data: res.Version.Data, LatestRev: res.LatestRev, RetainedRevs: res.RetainedRevs}, nil
 	case store.GetVersionNotFound:
-		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_VERSION_NOT_FOUND, LatestRev: res.LatestRev}, nil
+		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_VERSION_NOT_FOUND, LatestRev: res.LatestRev, RetainedRevs: res.RetainedRevs}, nil
 	default:
-		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_MISS, LatestRev: res.LatestRev}, nil
+		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_MISS, LatestRev: res.LatestRev, RetainedRevs: res.RetainedRevs}, nil
 	}
 }
 

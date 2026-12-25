@@ -87,6 +87,10 @@ func TestStateMachineMapsStoreResults(t *testing.T) {
 	if err != nil || g.GetStatus() != pb.GetStatus_GET_STATUS_MISS || g.LatestRev != 2 {
 		t.Fatalf("missing latest: %v %v", g, err)
 	}
+	g, err = sm.Get(ctx, &pb.GetRequest{Key: "k", IncludeRetainedRevs: true})
+	if err != nil || g.GetStatus() != pb.GetStatus_GET_STATUS_MISS || g.LatestRev != 2 || len(g.GetRetainedRevs()) != 1 || g.GetRetainedRevs()[0] != 1 {
+		t.Fatalf("retained history of deleted latest: %v %v", g, err)
+	}
 	for _, stale := range []uint64{0, 1} {
 		p, err = sm.Put(ctx, &pb.PutRequest{Key: "k", ExpectedRev: &stale})
 		if err != nil || p.GetStatus() != pb.PutStatus_PUT_STATUS_CONFLICT || p.Rev != g.LatestRev {

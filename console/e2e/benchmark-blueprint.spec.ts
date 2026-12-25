@@ -1,0 +1,52 @@
+import {openNetwork} from './benchmark-controls';
+import {expect,test} from '@playwright/test';
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+
+test.skip(process.env.CONSOLE_TEST_REGIONAL_BENCHMARK!=='1','Run on dedicated regional topology demo');
+test('previews real fixture counts without changing live topology',async({page})=>{
+  const capture=process.env.CONSOLE_SCREENSHOTS;
+  if(capture)await mkdir(capture,{recursive:true});
+  await page.setViewportSize({width:1440,height:950});
+  await page.goto('/settings');
+  await page.getByRole('button',{name:'Русский',exact:true}).click();
+  await page.goto('/benchmark?scenario=read');
+  await openNetwork(page);
+  const cache=page.locator('.cache-node-button');
+  const dialog=page.getByRole('dialog',{name:'OraCache Топология'});
+  await cache.click();
+  await expect(dialog.locator('.topology-region')).toHaveCount(3);
+  const draft=dialog.locator('.topology-setup');
+  const preview=draft.locator('.topology-blueprint');
+  await draft.getByRole('button',{name:'Взять текущие количества'}).click();
+  await expect(preview.locator('.blueprint-region')).toHaveCount(3);
+  await expect(preview.locator('.blueprint-shard')).toHaveCount(6);
+  await expect(preview.locator('.blueprint-shard i')).toHaveCount(6);
+  await expect(draft.locator('.topology-command code')).toContainText('--regions 3 --partitions 2 --replicas 1 --gateways 2');
+  await draft.getByRole('button',{name:'Кворум 2 регионов'}).click();
+  await expect(preview.locator('.blueprint-region')).toHaveCount(2);
+  await expect(preview.locator('.blueprint-shard i')).toHaveCount(12);
+  await expect(preview).toContainText('Не развёрнуто');
+  await expect(preview).toContainText('2/3');
+  await expect(dialog.locator('.topology-region')).toHaveCount(3);
+  await draft.getByLabel('Контекст Docker').selectOption('colima');
+  await expect(draft.locator('.topology-command code')).toContainText('--regions 2 --partitions 2 --replicas 3 --gateways 1 --context colima');
+  if(capture){await draft.scrollIntoViewIfNeeded();await page.screenshot({path:join(capture,'topology-blueprint.png')});}
+  await draft.getByLabel('Регионы',{exact:true}).selectOption('4');
+  await expect(draft.getByRole('alert')).toBeVisible();
+  await expect(preview.locator('.blueprint-region')).toHaveCount(0);
+  await expect(draft.locator('.topology-command')).toHaveCount(0);
+  await expect(dialog.locator('.topology-region')).toHaveCount(3);
+  await draft.getByRole('button',{name:'Локальный Raft'}).click();
+  await expect(preview.locator('.blueprint-region')).toHaveCount(1);
+  await expect(preview.locator('.blueprint-shard i')).toHaveCount(3);
+  await page.setViewportSize({width:390,height:844});
+  await expect(dialog).toBeVisible();
+  expect(await dialog.evaluate(el=>el.scrollWidth)).toBeLessThanOrEqual(await dialog.evaluate(el=>el.clientWidth));
+  if(capture){await preview.scrollIntoViewIfNeeded();await page.screenshot({path:join(capture,'topology-blueprint-mobile.png')});}
+  await page.keyboard.press('Escape');
+  await expect(cache).toBeFocused();
+  await page.getByRole('button',{name:'Переключить на английский'}).click();
+  await cache.click();
+  await expect(page.getByRole('dialog',{name:'OraCache Topology'}).locator('.topology-blueprint')).toContainText('Not deployed');
+});

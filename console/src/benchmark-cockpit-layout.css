@@ -1,0 +1,208 @@
+/* A dedicated benchmark cockpit, distilled from Cockpit Duo + Flow Map.
+   The console outside this route retains its original identity. */
+.benchmark-cockpit-page {
+  container-type:inline-size;
+  /* In dark mode inherit the actual console's warm charcoal theme; the
+     benchmark keeps only its data-encoding accents, not a second UI palette. */
+  --bench-teal:#60c5e1;--bench-teal-border:color-mix(in srgb,var(--bench-teal) 35%,var(--line));--bench-teal-surface:var(--panel);
+  --bench-amber:var(--accent);--bench-amber-border:var(--accent-line);--bench-amber-surface:var(--accent-wash);
+  gap:14px;
+  font-variant-numeric:tabular-nums;
+}
+:root[data-theme="light"] .benchmark-cockpit-page {
+  /* Inherit the console's warm paper, ink and button colours in light mode too. */
+  --bench-teal:#076b73;--bench-teal-border:#4c8988;--bench-teal-surface:#edf6f1;
+}
+.benchmark-cockpit-page .heading {margin-bottom:0;}
+.benchmark-cockpit-page .heading-icon {border-color:var(--bench-amber-border);background:var(--bench-amber-surface);}
+.benchmark-cockpit-page .heading h1 {letter-spacing:-.04em;}
+.benchmark-cockpit-page .heading-actions {flex-wrap:wrap;}
+.benchmark-cockpit-page .primary {background:var(--bench-amber);border-color:var(--bench-amber);color:#210e02;font-weight:720;}
+:root[data-theme="light"] .benchmark-cockpit-page .primary {background:var(--bench-amber);border-color:var(--bench-amber);color:#fff;}
+.benchmark-cockpit-page .primary:hover:not(:disabled) {background:var(--accent-hover);border-color:var(--accent-hover);}
+.benchmark-cockpit-page .button:focus-visible,.benchmark-cockpit-page button:focus-visible,.benchmark-cockpit-page input:focus-visible,.benchmark-cockpit-page select:focus-visible,.benchmark-cockpit-page summary:focus-visible {outline-color:var(--bench-teal);}
+.cockpit-top-grid {display:grid;grid-template-columns:minmax(254px, min(25.5%,304px)) minmax(0,1fr);gap:14px;align-items:stretch;min-width:0;}
+.cockpit-settings {border-radius:11px;display:grid;align-content:start;min-width:0;gap:8px;overflow:hidden;padding:14px;}
+.cockpit-settings-heading {display:flex;align-items:center;gap:8px;padding:0 0 4px;color:var(--bench-amber);}
+.cockpit-settings-heading h2 {font-size:19px;color:var(--text);margin:0;letter-spacing:-.025em;}
+.cockpit-settings .bench-experiment {display:grid;gap:6px;padding:0 0 10px;border-bottom:1px solid var(--line);}
+.cockpit-settings .bench-experiment button {display:grid;grid-template-columns:18px minmax(0,1fr) 14px;align-items:center;text-align:left;gap:8px;font-size:12px;line-height:1.3;min-height:36px;border:1px solid var(--line);border-radius:7px;background:var(--canvas);padding:7px 9px;white-space:normal;}
+.cockpit-settings .bench-experiment button>svg {color:var(--muted);}
+.cockpit-settings .bench-experiment button>span {overflow-wrap:anywhere;}
+.cockpit-settings .bench-experiment button>i {display:block;border:1.5px solid var(--control-line);height:13px;width:13px;border-radius:50%;}
+.cockpit-settings .bench-experiment button[aria-pressed=true] {border-color:var(--bench-amber);background:var(--bench-amber-surface);color:var(--text);}
+.cockpit-settings .bench-experiment button[aria-pressed=true]>svg {color:var(--bench-amber);}
+.cockpit-settings .bench-experiment button[aria-pressed=true]>i {border-color:var(--bench-amber);background:radial-gradient(circle,var(--bench-amber) 0 4px,transparent 4.1px);}
+.cockpit-settings .bench-experiment small {line-height:1.35;font-size:10px;}
+.cockpit-settings .benchmark-form,.cockpit-settings .benchmark-form:not(.replication-form) {padding:2px 0 0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;align-items:end;}
+.cockpit-settings .benchmark-form.replication-form {grid-template-columns:1fr;}
+.cockpit-settings .benchmark-form label {min-width:0;width:100%;max-width:none;gap:4px;font-size:11px;line-height:1.35;}
+.cockpit-settings .benchmark-form .benchmark-view-control,.cockpit-settings .benchmark-form .primary,.cockpit-settings .benchmark-form .bench-stop {grid-column:1/-1;}
+.cockpit-settings .benchmark-form input,.cockpit-settings .benchmark-form select {font-size:12px;min-height:33px;padding:6px 7px;min-width:0;max-width:100%;}
+.cockpit-settings .benchmark-form button {margin:3px 0 0;min-height:40px;white-space:normal;justify-content:center;}
+.cockpit-settings .benchmark-form label:has(select[name="access_pattern"]) {grid-column:1/-1;}
+.cockpit-settings .bench-concurrency-help,.cockpit-settings .bench-pattern-rule {padding:0;font-size:11px;line-height:1.4;margin:0;color:var(--muted);}
+.cockpit-limit-help,.cockpit-stress-method,.cockpit-presets {border:1px solid var(--line);border-radius:6px;background:var(--canvas);min-width:0;}
+.cockpit-limit-help>summary,.cockpit-stress-method>summary,.cockpit-presets>summary {padding:7px 9px;cursor:pointer;font-size:11px;font-weight:650;line-height:1.4;color:var(--muted);}
+.cockpit-presets>summary {display:flex;align-items:center;justify-content:space-between;gap:7px;}
+.cockpit-presets>summary svg {flex:none;}
+.cockpit-presets[open]>summary svg {transform:rotate(180deg);}
+.cockpit-limit-help>div,.cockpit-stress-method>p {padding:0 9px 9px;}
+.cockpit-presets .quick-experiments {border:0;background:transparent;padding:7px 8px;display:grid;grid-template-columns:1fr;gap:6px;min-width:0;}
+.cockpit-presets .quick-experiments-title {display:none;}
+.cockpit-presets .quick-experiment-choices {display:grid;grid-template-columns:1fr;gap:5px;min-width:0;}
+.cockpit-presets .quick-experiment-choices button {padding:6px;font-size:11px;min-height:38px;}
+.cockpit-presets .quick-experiment-settings {font-size:10px;line-height:1.45;}
+.cockpit-settings .stress-launch-form {padding:0;gap:8px;}
+.cockpit-settings .stress-intro {display:grid;gap:7px;}
+.cockpit-settings .stress-intro>div:first-child {display:none;/* same mode is labeled above; explanation retained in methodology */}
+.cockpit-settings .stress-presets {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;}
+.cockpit-settings .stress-presets button {font-size:10.5px;min-height:30px;white-space:normal;line-height:1.2;padding:4px 5px;text-align:center;justify-content:center;}
+.cockpit-settings .stress-presets button svg {flex:none;width:12px;}
+.cockpit-settings .stress-setup-streams {display:grid;grid-template-columns:1fr;gap:7px;}
+.cockpit-settings .stress-setup-lane {padding:8px;gap:6px;border-radius:7px;}
+.cockpit-settings .stress-setup-lane>header {gap:6px;}
+.cockpit-settings .stress-glyph {inline-size:26px;block-size:26px;}
+.cockpit-settings .stress-glyph svg {width:15px;}
+.cockpit-settings .stress-setup-lane header h3 {font-size:13px;}
+.cockpit-settings .stress-setup-lane header small {line-height:1.25;font-size:10px;}
+.cockpit-settings .stress-field-grid {gap:6px;}
+.cockpit-settings .stress-field-grid label,.cockpit-settings .stress-run-settings label {font-size:11px;gap:3px;}
+.cockpit-settings .stress-field-grid input,.cockpit-settings .stress-run-settings input {min-height:32px;padding:5px 6px;font-size:12px;}
+.cockpit-settings .stress-region-picker {gap:4px;}
+.cockpit-settings .stress-region-picker legend {font-size:10px;padding-bottom:3px;}
+.cockpit-settings .stress-region-choice {min-height:32px;padding:4px 5px;gap:4px;}
+.cockpit-settings .stress-region-choice b {font-size:10px;}
+.cockpit-settings .stress-region-choice small {font-size:9px;}
+.cockpit-settings .stress-master {min-height:31px;padding:4px 6px;}
+.cockpit-settings .stress-master span {font-size:10px;}
+.cockpit-settings .stress-master b {font-size:11px;}
+.cockpit-settings .stress-master small {font-size:9px;}
+.cockpit-settings .stress-run-settings {grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;}
+.cockpit-settings .stress-planned {grid-column:1/-1;display:grid;grid-template-columns:auto 1fr;align-items:center;column-gap:7px;}
+.cockpit-settings .stress-planned strong {font-size:18px;justify-self:end;}
+.cockpit-settings .stress-planned span {grid-column:1/-1;text-align:right;font-size:10px;}
+.cockpit-settings .stress-run-settings .primary,.cockpit-settings .stress-run-settings .bench-stop {grid-column:1/-1;justify-content:center;min-height:42px;}
+.cockpit-settings .stress-launch-note,.cockpit-settings .stress-form-warning {font-size:11px;line-height:1.45;}
+.cockpit-settings .benchmark-draft-banner {margin:0;padding:8px;min-width:0;}
+.cockpit-settings .benchmark-draft-banner button {min-width:0;}
+.cockpit-settings .problem {margin:0;font-size:11px;}
+.cockpit-instrument-shell {display:flex;flex-direction:column;justify-content:space-between;gap:8px;min-width:0;border-radius:11px;background:var(--panel);overflow:hidden;}
+.cockpit-retained.benchmark-retained {margin:0 10px 10px;border-radius:7px;padding:8px 10px;min-width:0;}
+.cockpit-retained .button {font-size:11px;white-space:nowrap;}
+.cockpit-flow-deck {display:grid;grid-template-columns:minmax(0,1.56fr) minmax(0,1fr);gap:14px;align-items:stretch;min-width:0;}
+.cockpit-flow-map {display:flex;min-width:0;}
+.cockpit-flow-map>.benchmark-network,.cockpit-flow-map>.stress-network {margin:0;width:100%;display:grid;align-content:start;border-radius:11px;background:var(--canvas);border-color:var(--line);padding:16px;gap:13px;}
+.cockpit-flow-map .benchmark-network-head {gap:8px;align-items:center;}
+.cockpit-flow-map .benchmark-network-head>div:first-child {flex:1 1 200px;}
+.cockpit-flow-map .benchmark-network-head h3,.cockpit-flow-map .stress-network h3 {font-size:20px;letter-spacing:-.025em;color:var(--text);margin:0 0 3px;}
+.cockpit-flow-map .benchmark-network-head p,.cockpit-flow-map .stress-network header small {font-size:11px;}
+.cockpit-flow-map .benchmark-network-head label {flex:1 1 175px;min-width:145px;font-size:10px;}
+.cockpit-flow-map .benchmark-network-head select {font-size:11px;max-width:100%;min-width:0;}
+.cockpit-flow-map .benchmark-network-head>button {font-size:10px;min-height:30px;}
+.cockpit-flow-map .bench-control-lane {background:var(--panel);border:1px dashed var(--line);padding:7px 9px;}
+.cockpit-flow-map .bench-path-caption {font-size:11px;font-weight:600;}
+.cockpit-flow-map .benchmark-net-grid {gap:10px 6px;padding:8px 0;grid-template-columns:minmax(76px,.95fr) minmax(76px,1fr) minmax(90px,1fr) minmax(90px,1.05fr) minmax(120px,1.4fr);}
+.cockpit-flow-map .benchmark-net-node,.cockpit-flow-map .stress-generator {background:var(--raised);border:1px solid var(--control-line);padding:14px 6px;border-radius:9px;gap:6px;}
+.cockpit-flow-map .benchmark-net-node strong,.cockpit-flow-map .stress-generator b {font-size:13px;text-align:center;}
+.cockpit-flow-map .benchmark-net-node svg,.cockpit-flow-map .stress-generator svg {width:27px;height:27px;color:var(--bench-teal);}
+.cockpit-flow-map .net-db {border-color:var(--bench-amber-border);background:var(--bench-amber-surface);}
+.cockpit-flow-map .net-db svg,.cockpit-flow-map .net-db strong {color:var(--bench-amber);}
+.cockpit-flow-map .cache-node-button {border-color:var(--bench-teal-border);background:var(--bench-teal-surface);padding:9px 8px;color:var(--text);}
+.cockpit-flow-map .cache-node-button svg {color:var(--bench-teal);}
+.cockpit-flow-map .cache-node-button .cache-node-title strong {font-size:15px;color:var(--text);}
+.cockpit-flow-map .cache-node-button .cache-node-title>svg:first-child {width:25px;height:25px;}
+.cockpit-flow-map .cache-node-button .cache-node-chevron,.cockpit-flow-map .cache-node-action svg {width:14px;height:14px;}
+.cockpit-flow-map .cache-node-button .cache-node-region {background:var(--panel);border-color:var(--bench-teal-border);}
+.cockpit-flow-map .cache-node-action {color:var(--bench-teal);}
+.cockpit-flow-map .benchmark-net-link {gap:3px;}
+.cockpit-flow-map .benchmark-net-link label {font-size:10px;line-height:1.35;gap:3px;}
+.cockpit-flow-map .benchmark-net-link input {border-radius:9px;font-size:12px;min-height:29px;font-weight:650;background:var(--panel);text-align:center;}
+.cockpit-flow-map .benchmark-link-rail {color:var(--control-line);}
+.cockpit-flow-map .benchmark-link-rail.traffic {color:var(--bench-teal);}
+.cockpit-flow-map .benchmark-net-link.db_rtt_ms .benchmark-link-rail.traffic {color:var(--bench-amber);}
+.cockpit-flow-map .benchmark-network-foot {font-size:11px;line-height:1.4;margin:0;}
+.cockpit-flow-map .stress-path-grid {grid-template-columns:minmax(100px,.95fr) minmax(100px,1.1fr) minmax(130px,1.3fr);gap:10px;}
+.cockpit-flow-map .stress-network {--stress-read:var(--bench-teal);--stress-write:var(--bench-amber);}
+.cockpit-flow-map .stress-link .stress-link-rail {height:21px;}
+.cockpit-details-drawer {scroll-margin-top:12px;border-radius:10px;overflow:hidden;}
+.cockpit-details-drawer>summary {display:flex;align-items:center;padding:13px 15px;gap:10px;}
+.cockpit-details-drawer>summary>span {display:flex;align-items:center;gap:7px;}
+.cockpit-details-drawer>summary>span svg {color:var(--bench-teal);flex:none;}
+.cockpit-details-drawer .cockpit-advanced-instrument {min-width:0;display:grid;gap:0;}
+.cockpit-details-drawer .instrument-comparison {padding:12px 15px;background:var(--panel);border-bottom:1px solid var(--line);}
+.cockpit-details-drawer .instrument-deltas {display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;padding:0;border:0;}
+.cockpit-details-drawer .instrument-deltas h3 {flex:1 1 160px;}
+.cockpit-details-drawer .instrument-deltas>small {flex:1 0 100%;}
+.cockpit-details-drawer .cockpit-ack-detail {display:block;padding:12px 15px;}
+.cockpit-details-drawer .replication-ack {max-width:none;}
+.cockpit-details-drawer .replication-ack dl {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));}
+.cockpit-details-drawer .stress-results {padding:14px;}
+.cockpit-details-drawer>.bench-record {margin:0 12px 12px;}
+@container (max-width:1050px) {
+  .cockpit-top-grid {grid-template-columns:minmax(238px,28%) minmax(0,1fr);}
+  .cockpit-flow-deck {grid-template-columns:minmax(0,1.36fr) minmax(0,1fr);}
+  .cockpit-settings {padding:11px;}
+}
+@container (max-width:880px) {
+  .cockpit-top-grid,.cockpit-flow-deck {grid-template-columns:1fr;}
+  .cockpit-settings .bench-experiment {display:flex;flex-wrap:wrap;}
+  .cockpit-settings .bench-experiment button {flex:1 1 150px;}
+  .cockpit-settings .bench-experiment small {flex-basis:100%;}
+  .cockpit-settings .benchmark-form:not(.replication-form) {grid-template-columns:repeat(3,minmax(0,1fr));}
+  .cockpit-settings .benchmark-form label:has(select[name="access_pattern"]),.cockpit-settings .benchmark-form .benchmark-view-control {grid-column:auto;}
+  .cockpit-settings .stress-setup-streams {grid-template-columns:repeat(2,minmax(0,1fr));}
+  .cockpit-settings .stress-run-settings {grid-template-columns:repeat(4,minmax(0,1fr));}
+  .cockpit-settings .stress-planned,.cockpit-settings .stress-run-settings .primary,.cockpit-settings .stress-run-settings .bench-stop {grid-column:auto;}
+  .cockpit-settings .stress-presets {grid-template-columns:repeat(4,minmax(0,1fr));}
+  .cockpit-settings .stress-planned {display:grid;grid-template-columns:1fr;}
+  .cockpit-settings .stress-planned strong,.cockpit-settings .stress-planned span {justify-self:start;text-align:left;}
+}
+@container (max-width:540px) {
+  .cockpit-settings .benchmark-form:not(.replication-form),.cockpit-settings .stress-run-settings {grid-template-columns:repeat(2,minmax(0,1fr));}
+  .cockpit-settings .stress-presets {grid-template-columns:repeat(2,minmax(0,1fr));}
+  .cockpit-settings .stress-setup-streams,.cockpit-settings .bench-experiment {display:grid;grid-template-columns:1fr;}
+  .cockpit-settings .stress-run-settings .primary,.cockpit-settings .stress-run-settings .bench-stop {grid-column:1/-1;}
+  .cockpit-flow-map>.benchmark-network,.cockpit-flow-map>.stress-network {padding:10px;gap:10px;}
+  .cockpit-flow-map .stress-path-grid {grid-template-columns:minmax(0,1fr);}
+  .cockpit-flow-map .stress-cache {grid-column:auto;}
+  .cockpit-retained.benchmark-retained {flex-wrap:wrap;}
+}
+/* The actual network uses its own container, not the global viewport. */
+@container (max-width:590px) {
+  .cockpit-flow-map .benchmark-net-grid {grid-template-columns:repeat(3,minmax(0,1fr));}
+}
+@container (max-width:340px) {
+  .cockpit-flow-map .benchmark-net-grid {grid-template-columns:repeat(2,minmax(0,1fr));}
+}
+@media (prefers-reduced-motion:reduce) {.cockpit-presets>summary svg{transition:none;}}
+
+/* Left controls stay independent of the instrument height. The lower flow deck
+   begins immediately below the gauges instead of leaving a tall empty panel. */
+@container(min-width:881px) {
+  .cockpit-top-grid {
+    grid-template-columns:minmax(274px, min(25.5%,318px)) minmax(0,1fr);
+    grid-template-areas:"settings instruments" "settings flow";
+    grid-template-rows:auto 1fr;
+    align-items:start;
+  }
+  .cockpit-settings {grid-area:settings;}
+  .cockpit-instrument-shell {grid-area:instruments;background:transparent;overflow:visible;}
+  .cockpit-flow-deck {grid-area:flow;align-items:start;grid-template-columns:minmax(0,1.52fr) minmax(0,1fr);}
+  .cockpit-flow-map>.benchmark-network,.cockpit-flow-map>.stress-network {min-height:100%;}
+  .cockpit-flow-map,.benchmark-flow-latency {align-self:stretch;}
+}
+@container(min-width:881px) and (max-width:1080px) {
+  .cockpit-top-grid {grid-template-columns:minmax(250px,28%) minmax(0,1fr);}
+  .cockpit-flow-deck {grid-template-columns:1fr;}
+}
+@container(min-width:1081px) {
+  .cockpit-flow-map .benchmark-network-head {display:flex;flex-wrap:wrap;}
+  .cockpit-flow-map .benchmark-network-head>div:first-child {flex-basis:100%;}
+  .cockpit-flow-map .benchmark-network-head label {min-width:140px;}
+}
+.cockpit-instrument-shell {border:0;}
+@container(min-width:1081px) {
+  .cockpit-flow-map>.stress-network {grid-template-rows:auto minmax(0,1fr) auto;align-content:stretch;}
+  .cockpit-flow-map .stress-path-grid {align-self:center;}
+}

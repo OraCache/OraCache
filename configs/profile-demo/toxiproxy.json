@@ -1,0 +1,20 @@
+[
+  {
+    "name": "client",
+    "listen": "0.0.0.0:18080",
+    "upstream": "oracache-profiles:8080",
+    "enabled": true
+  },
+  {
+    "name": "cache",
+    "listen": "0.0.0.0:28080",
+    "upstream": "api-gateway:28080",
+    "enabled": true
+  },
+  {
+    "name": "db",
+    "listen": "0.0.0.0:15432",
+    "upstream": "postgres:5432",
+    "enabled": true
+  }
+]

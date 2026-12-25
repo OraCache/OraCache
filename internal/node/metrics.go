@@ -39,6 +39,7 @@ func newRaftMetrics(reg prometheus.Registerer, n *Node) *raftMetrics {
 			prometheus.NewDesc("oracache_raft_last_index", "End of the local in-memory Raft log, including uncommitted entries.", nil, labels),
 			prometheus.NewDesc("oracache_storage_keys", "Number of live keys in the local versioned Store.", nil, labels),
 			prometheus.NewDesc("oracache_storage_accounted_bytes", "Bytes charged to the local Store memory budget.", nil, labels),
+			prometheus.NewDesc("oracache_storage_budget_bytes", "Configured Store byte budget shared by replicas in a Raft group.", nil, labels),
 		},
 		queueDrops: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "oracache_raft_transport_queue_drops_total", Help: "Outbound Raft messages dropped because the local peer queue was full.", ConstLabels: labels,
@@ -82,7 +83,7 @@ func (m *raftMetrics) Collect(ch chan<- prometheus.Metric) {
 		boolGauge(s.Running && s.LeaderID != 0),
 		boolGauge(s.Ready),
 		float64(s.Term), float64(s.CommitIndex), float64(s.AppliedIndex), float64(s.SnapshotIndex), float64(s.LastIndex),
-		float64(stats.Keys), float64(stats.Bytes),
+		float64(stats.Keys), float64(stats.Bytes), float64(m.replica.Store().Config().MaxBytes),
 	} {
 		ch <- prometheus.MustNewConstMetric(m.gauges[i], prometheus.GaugeValue, value)
 	}

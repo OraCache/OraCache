@@ -370,7 +370,12 @@ func New(cfg Config) (*Node, error) {
 	mux.HandleFunc("/membership", n.membershipHTTP)
 	mux.HandleFunc("/status", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(n.inst.Status())
+		_ = json.NewEncoder(w).Encode(struct {
+			shardraft.Status
+			NodeID      string
+			Store       store.Config
+			Replication replication.Config
+		}{n.inst.Status(), n.cfg.NodeID, n.store.Config(), n.cfg.Replication})
 	})
 	n.httpSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	cacheMetrics := cpmetrics.CacheRPCInterceptor(metrics.Prometheus())

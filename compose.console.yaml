@@ -1,0 +1,78 @@
+# Overlay for compose.replication.yaml
+x-console-env: &console-env
+  CONSOLE_PROVISIONER_TOKEN: ${ORACACHE_CONSOLE_TOKEN:-}
+  CONSOLE_STORAGE_IMAGE: ${ORACACHE_CP_IMAGE:-oracache-cp:local}
+  CONSOLE_NETWORK: ${COMPOSE_PROJECT_NAME}_default
+  CONSOLE_DOCKER_WRITE: ${ORACACHE_CONSOLE_DOCKER_WRITE:-false}
+
+x-grpcui: &grpcui
+  build:
+    context: .
+    dockerfile: Dockerfile.console
+    target: grpcui
+  environment:
+    CONSOLE_WRITE: ${ORACACHE_CONSOLE_WRITE:-false}
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+
+services:
+  oracache-console:
+    build:
+      context: .
+      dockerfile: Dockerfile.console
+      target: console
+    environment:
+      <<: *console-env
+      CONSOLE_LISTEN: 0.0.0.0:4080
+      CONSOLE_GRAFANA: ${ORACACHE_CONSOLE_GRAFANA:-http://127.0.0.1:33000}
+      CONSOLE_GRAFANA_PROBE: http://grafana:3000
+      CONSOLE_PROVISIONER: http://oracache-docker-provisioner:4081
+      CONSOLE_PROFILE: ${ORACACHE_CONSOLE_PROFILE:-Local Docker}
+      CONSOLE_VERSION: ${ORACACHE_CONSOLE_VERSION:-dev}
+      CONSOLE_WRITE: ${ORACACHE_CONSOLE_WRITE:-false}
+      CONSOLE_REGIONS: '${ORACACHE_CONSOLE_REGIONS:-[{"id":"region-a","gateway":"api-gateway:28080","routes":"http://api-gateway:9466/routes","grpcui":"http://grpcui-a:8080","point":[-80,37]},{"id":"region-b","gateway":"api-gateway-b:28080","routes":"http://api-gateway-b:9466/routes","grpcui":"http://grpcui-b:8080","point":[15,49]}]}'
+    ports: ["127.0.0.1:${ORACACHE_CONSOLE_PORT:-4080}:4080"]
+    volumes: [console-state:/state]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:4080/healthz]
+      interval: 5s
+      timeout: 2s
+      retries: 3
+
+  oracache-docker-provisioner:
+    build:
+      context: .
+      dockerfile: Dockerfile.console
+      target: provisioner
+    environment:
+      <<: *console-env
+      CONSOLE_MODE: provisioner
+      CONSOLE_LISTEN: 0.0.0.0:4081
+      CONSOLE_PROJECT: ${COMPOSE_PROJECT_NAME}
+    volumes:
+      - ${ORACACHE_DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:4081/healthz]
+      interval: 5s
+      timeout: 2s
+      retries: 3
+
+  grpcui-a:
+    <<: *grpcui
+    command: [region-a]
+    depends_on: [api-gateway]
+
+  grpcui-b:
+    <<: *grpcui
+    command: [region-b]
+    depends_on: [api-gateway-b]
+
+volumes:
+  console-state:

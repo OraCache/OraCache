@@ -1,0 +1,82 @@
+/* Reference cockpit: a quiet charcoal console with two calibrated independent
+   gauges. Only observed values light the arc; draft targets are ticks, not data. */
+.benchmark-cockpit {
+  --cockpit-teal:#60c5e1;--cockpit-amber:var(--accent);--cockpit-track:var(--line);
+  --cockpit-surface:var(--panel);--cockpit-border:var(--line);
+  container-type:inline-size;display:grid;grid-template-columns:minmax(0,1fr);
+  min-width:0;margin:0;padding:16px;color:var(--text);background:var(--cockpit-surface);
+  border:1px solid var(--cockpit-border);border-radius:12px;
+}
+:root[data-theme="light"] .benchmark-cockpit {
+  --cockpit-teal:#006d63;--cockpit-amber:#935300;--cockpit-track:#b9c9cc;
+  --cockpit-surface:#fffdf9;--cockpit-border:#c9d2d3;
+}
+.cockpit-instrument-header {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.cockpit-instrument-header h2 {font-size:15px;letter-spacing:-.02em;color:var(--text)}
+.cockpit-observation-label {font-size:11px;color:var(--muted);max-width:100%;overflow-wrap:anywhere}
+.cockpit-instrument-grid {display:grid;grid-template-columns:minmax(0,1fr);gap:13px;align-items:stretch}
+.cockpit-gauges {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;min-width:0}
+.cockpit-face {--dial-color:var(--cockpit-teal);display:grid;grid-template-rows:auto auto 1fr;align-content:start;min-width:0;text-align:center;padding:0 6px 6px;position:relative}
+.cockpit-face[data-accent="amber"] {--dial-color:var(--cockpit-amber)}
+.cockpit-dial {position:relative;min-width:0;width:min(100%,360px);margin-inline:auto}
+.cockpit-dial svg {display:block;width:100%;height:auto;overflow:visible}
+.cockpit-dial-track,.cockpit-dial-fill {fill:none;stroke-width:9;stroke-linecap:round}
+.cockpit-dial-track {stroke:var(--cockpit-track)}
+.cockpit-dial-fill {stroke:var(--dial-color);filter:drop-shadow(0 0 6px color-mix(in srgb,var(--dial-color) 45%,transparent))}
+:root[data-theme="light"] .cockpit-dial-fill {filter:none}
+.cockpit-dial-tick {stroke:var(--control-line);stroke-width:1;stroke-opacity:.9}
+.cockpit-dial-tick[data-major="true"] {stroke-width:1.55}
+.cockpit-dial-tick[data-filled="true"] {stroke:var(--dial-color)}
+.cockpit-dial-target {stroke:var(--text);stroke-width:2.4;stroke-linecap:round}
+.cockpit-dial-scale {position:absolute;bottom:2.5%;left:15%;right:15%;display:flex;justify-content:space-between;font-size:10px;color:var(--muted);font-variant-numeric:tabular-nums}
+.cockpit-face-center {position:absolute;inset:30% 13% auto;text-align:center;min-width:0}
+.cockpit-face-center h3 {font-size:clamp(12px,2.1cqi,23px);line-height:1.15;font-weight:780;letter-spacing:.065em;overflow-wrap:anywhere;margin:0 0 5px}
+.cockpit-dial-key {display:block;font-size:clamp(10px,1.3cqi,13px);line-height:1.25;color:var(--muted)}
+.cockpit-dial-numbers {display:flex;flex-wrap:wrap;justify-content:center;align-items:baseline;gap:3px 6px;line-height:1.05;font-variant-numeric:tabular-nums;margin:5px 0}
+.cockpit-dial-numbers strong {font-size:clamp(20px,3.8cqi,38px);font-weight:780;letter-spacing:-.045em;line-height:1.05;color:var(--muted);overflow-wrap:anywhere}
+.cockpit-face[data-measured="true"] .cockpit-dial-numbers strong {color:var(--dial-color)}
+.cockpit-dial-target-value,.cockpit-dial-divider {font-size:clamp(12px,2cqi,20px);color:var(--muted);font-weight:600;line-height:1.05}
+.cockpit-dial-unit {display:block;font-size:clamp(10px,1.45cqi,13px);font-weight:550;color:var(--muted);line-height:1.1}
+.cockpit-face-note {color:var(--muted);font-size:clamp(10px,1.3cqi,12px);line-height:1.4;padding:0 2px 9px;min-height:36px;overflow-wrap:anywhere}
+.cockpit-dial-facts {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px 8px;text-align:left;border-top:1px solid var(--cockpit-border);padding:9px 3px 0;margin-top:3px;align-content:start}
+.cockpit-dial-facts span {display:flex;align-items:baseline;justify-content:space-between;gap:5px;flex-wrap:wrap;min-width:0}
+.cockpit-dial-facts small {font-size:10.5px;color:var(--muted);overflow-wrap:anywhere}
+.cockpit-dial-facts b {font-size:12px;color:var(--text);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.cockpit-stages {min-width:0;padding:12px 13px;background:color-mix(in srgb,var(--cockpit-surface) 94%,var(--cockpit-teal));border:1px solid var(--cockpit-border);border-radius:9px;display:grid;grid-template-rows:auto 1fr auto;align-content:start}
+.cockpit-stages header {display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.cockpit-stages header h3 {font-size:15px;font-weight:700}
+.cockpit-stages header span {font-size:12px;color:var(--text);font-variant-numeric:tabular-nums}
+.cockpit-stages ol {list-style:none;padding:0;margin:0;display:grid;align-content:start;gap:0;min-width:0}
+.cockpit-stages li {display:grid;grid-template-columns:23px minmax(0,1fr) auto;gap:8px;align-items:center;position:relative;min-width:0;min-height:45px;padding-bottom:7px}
+.cockpit-stages li:not(:last-child)::after {content:"";position:absolute;top:23px;bottom:-3px;left:11px;width:1px;background:var(--control-line)}
+.cockpit-stage-marker {position:relative;z-index:1;display:grid;place-items:center;width:23px;height:23px;color:var(--muted);background:var(--cockpit-surface);border:1px solid var(--control-line);border-radius:50%}
+.cockpit-stage-label {min-width:0;display:grid;gap:3px;color:var(--muted)}
+.cockpit-stage-label strong {font-size:12px;font-weight:630;line-height:1.25;overflow-wrap:anywhere}
+.cockpit-stage-label small {font-size:11px;font-variant-numeric:tabular-nums}
+.cockpit-stage-status {font-size:10px;color:var(--muted);text-align:right;white-space:normal;max-width:9ch}
+.cockpit-stages li[data-state="done"] .cockpit-stage-marker {background:var(--cockpit-teal);border-color:var(--cockpit-teal);color:#082522}
+.cockpit-stages li[data-state="done"] .cockpit-stage-status {color:var(--cockpit-teal)}
+.cockpit-stages li[data-state="active"] .cockpit-stage-marker {color:var(--cockpit-amber);border-color:var(--cockpit-amber)}
+.cockpit-stages li[data-state="active"] .cockpit-stage-status {color:var(--cockpit-amber)}
+.cockpit-stages li[data-state="active"] .cockpit-stage-label,.cockpit-stages li[data-state="done"] .cockpit-stage-label {color:var(--text)}
+.cockpit-stages li[data-state="issue"] .cockpit-stage-marker,.cockpit-stages li[data-state="issue"] .cockpit-stage-status {color:var(--red);border-color:var(--red)}
+.cockpit-stages li[data-state="stopped"] .cockpit-stage-marker,.cockpit-stages li[data-state="stopped"] .cockpit-stage-status {color:var(--amber);border-color:var(--amber)}
+:root[data-theme="light"] .cockpit-stages li[data-state="done"] .cockpit-stage-marker {color:white}
+.cockpit-stages progress {width:100%;height:4px;appearance:none;border:0;border-radius:4px;background:var(--cockpit-track);margin-top:5px;overflow:hidden}
+.cockpit-stages progress::-webkit-progress-bar {background:var(--cockpit-track)}
+.cockpit-stages progress::-webkit-progress-value {background:var(--cockpit-teal)}
+.cockpit-stages progress::-moz-progress-bar {background:var(--cockpit-teal)}
+@container(min-width:760px) {.cockpit-instrument-grid{grid-template-columns:minmax(0,1fr) minmax(175px,.38fr)}}
+@container(max-width:759px) and (min-width:520px) {.cockpit-stages ol{grid-template-columns:repeat(2,minmax(0,1fr));column-gap:15px}.cockpit-stages li:not(:last-child)::after{display:none}}
+@container(max-width:490px) {.cockpit-gauges{grid-template-columns:1fr;gap:16px}.cockpit-dial{width:min(100%,260px)}.cockpit-face-center h3{font-size:17px}.cockpit-dial-numbers strong{font-size:28px}.cockpit-dial-target-value,.cockpit-dial-divider{font-size:16px}.cockpit-dial-key,.cockpit-dial-unit{font-size:12px}.cockpit-face-note{min-height:0}.cockpit-dial-facts{margin-top:2px}.cockpit-face{padding-inline:0}}
+@media(max-width:480px) {.benchmark-cockpit{padding:10px}}
+@media(prefers-reduced-motion:reduce) {.benchmark-cockpit *{transition:none!important;animation:none!important}}
+/* Only the visual arc eases between genuine observations. Numbers immediately
+   reflect the received sample and do not count toward fabricated values. */
+@media(prefers-reduced-motion:no-preference) {
+ .cockpit-dial-fill {transition:stroke-dasharray 180ms ease-out;}
+}
+.cockpit-face-center h3 {color:var(--dial-color)}
+.cockpit-dial-track {stroke:color-mix(in srgb,var(--dial-color) 12%,var(--cockpit-track));}
+
+:root:not([data-theme="light"]) .cockpit-stages {background:var(--cockpit-surface);}

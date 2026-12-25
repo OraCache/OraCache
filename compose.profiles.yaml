@@ -1,0 +1,132 @@
+# Run with compose.cp.yaml; isolated one-region profile benchmark.
+# Intentionally no Docker socket, regional grpcui, Prometheus or Grafana.
+name: oracache-profiles
+
+x-demo-image: &demo-image
+  image: oracache-profiles:local
+  build:
+    context: .
+    dockerfile: Dockerfile.profiles
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+
+services:
+  # Use a distinct image tag so this demo never retags an existing cluster.
+  cp-api:
+    image: oracache-profiles-cache:local
+  node-1:
+    image: oracache-profiles-cache:local
+  node-2:
+    image: oracache-profiles-cache:local
+  node-3:
+    image: oracache-profiles-cache:local
+  # Keep the existing single-region Raft topology; avoid publishing its RPC
+  # and diagnostic ports to the host in this standalone demo.
+  api-gateway:
+    image: oracache-profiles-cache:local
+    ports: !reset []
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: profiles
+      POSTGRES_PASSWORD: profiles
+      POSTGRES_DB: profiles
+    command: [postgres, -c, shared_preload_libraries=pg_stat_statements]
+    volumes:
+      - profiles-db:/var/lib/postgresql/data
+      - ./configs/profile-demo/init.sql:/docker-entrypoint-initdb.d/10-profiles.sql:ro
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U profiles -d profiles -h 127.0.0.1"]
+      interval: 2s
+      timeout: 2s
+      retries: 45
+
+  # Internal TCP network emulator. Configured with no toxics at startup;
+  # the load controller adds/removes symmetric link latency for each run.
+  # The scratch image contains /toxiproxy and /toxiproxy-cli (no shell).
+  oracache-network:
+    image: ghcr.io/shopify/toxiproxy:2.13.0
+    command: [-host=0.0.0.0, -port=8474, -config=/config/toxiproxy.json]
+    user: "65532:65532"
+    volumes:
+      - ./configs/profile-demo/toxiproxy.json:/config/toxiproxy.json:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, /toxiproxy-cli, list]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  oracache-profiles:
+    <<: *demo-image
+    command: [/oracache-profiles]
+    environment:
+      DB_DSN: postgres://profiles:profiles@oracache-network:15432/profiles?sslmode=disable
+      GATEWAY_ADDR: oracache-network:28080
+      GATEWAY_ROUTES: http://api-gateway:9466/routes
+      LISTEN: :8080
+    depends_on:
+      postgres: {condition: service_healthy}
+      oracache-network: {condition: service_healthy}
+      api-gateway: {condition: service_started}
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:8080/healthz]
+      interval: 2s
+      timeout: 3s
+      retries: 45
+
+  oracache-load:
+    <<: *demo-image
+    command: [/oracache-load]
+    environment:
+      PROFILE_URL: http://oracache-network:18080
+      PROFILE_CONTROL_URL: http://oracache-profiles:8080
+      TOXIPROXY_URL: http://oracache-network:8474
+      BENCHMARK_CP_ADDR: cp-api:28081
+      BENCHMARK_JOURNAL_PATH: /journal/runs.json
+      BENCHMARK_REGIONAL_GATEWAYS: '{"region-a":[{"id":"gw-local","address":"api-gateway:28080","routes":"http://api-gateway:9466/routes"}]}'
+      LISTEN: :8081
+    volumes: [benchmark-journal:/journal]
+    depends_on:
+      oracache-profiles: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:8081/healthz]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  oracache-console:
+    build:
+      context: .
+      dockerfile: Dockerfile.console
+      target: console
+    environment:
+      CONSOLE_LISTEN: 0.0.0.0:4080
+      CONSOLE_PROFILE: Profile benchmark
+      CONSOLE_REGIONS: '[{"id":"region-a","gateway":"api-gateway:28080","routes":"http://api-gateway:9466/routes","point":[-80,37]}]'
+      CONSOLE_PROMETHEUS: ""
+      CONSOLE_GRAFANA: ""
+      CONSOLE_BENCHMARK_URL: http://oracache-load:8081
+      CONSOLE_PROFILES_URL: http://oracache-profiles:8080
+      CONSOLE_WRITE: "false"
+      CONSOLE_DOCKER_WRITE: "false"
+    depends_on:
+      oracache-load: {condition: service_healthy}
+    ports: ["127.0.0.1:${ORACACHE_BENCHMARK_PORT:-4088}:4080"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/state:uid=65532,gid=65532,mode=0700"]
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:4080/healthz]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  profiles-db:
+  benchmark-journal:

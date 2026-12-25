@@ -12,6 +12,7 @@ x-a: &a
     - /storage-node
     - --cp-addr=cp-api:28081
     - --heartbeat-interval=1s
+    - --max-bytes=${ORACACHE_DEMO_STORE_BYTES:-0}
     - --grpc-listen=0.0.0.0:28091
     - --raft-listen=0.0.0.0:28191
     - --region=region-a
@@ -32,6 +33,7 @@ x-b: &b
     - /storage-node
     - --cp-addr=cp-api:28081
     - --heartbeat-interval=1s
+    - --max-bytes=${ORACACHE_DEMO_STORE_BYTES:-0}
     - --grpc-listen=0.0.0.0:28091
     - --raft-listen=0.0.0.0:28191
     - --region=region-b

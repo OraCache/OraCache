@@ -1,0 +1,195 @@
+{
+  "uid": "oracache-console-raft",
+  "title": "OraCache Raft Inspector",
+  "schemaVersion": 41,
+  "version": 1,
+  "editable": false,
+  "timezone": "browser",
+  "refresh": "5s",
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "type": "query",
+        "name": "region",
+        "label": "Region",
+        "query": "label_values(oracache_raft_term, region)",
+        "definition": "label_values(oracache_raft_term, region)",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "oracache-prometheus"
+        },
+        "includeAll": true,
+        "allValue": ".*",
+        "refresh": 2,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      },
+      {
+        "type": "query",
+        "name": "partition",
+        "label": "Partition",
+        "query": "label_values(oracache_raft_term{region=~\"$region\"}, partition)",
+        "definition": "label_values(oracache_raft_term{region=~\"$region\"}, partition)",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "oracache-prometheus"
+        },
+        "includeAll": true,
+        "allValue": ".*",
+        "refresh": 2,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      },
+      {
+        "type": "query",
+        "name": "node",
+        "label": "Node",
+        "query": "label_values(oracache_raft_term{region=~\"$region\",partition=~\"$partition\"}, node_id)",
+        "definition": "label_values(oracache_raft_term{region=~\"$region\",partition=~\"$partition\"}, node_id)",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "oracache-prometheus"
+        },
+        "includeAll": true,
+        "allValue": ".*",
+        "refresh": 2,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Raft commit and apply",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "oracache-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "oracache_raft_commit_index{region=~\"$region\",partition=~\"$partition\",node_id=~\"$node\"}",
+          "legendFormat": "{{region}} · P{{partition}} · {{node_id}} · oracache_raft_commit_index",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "oracache-prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "oracache_raft_applied_index{region=~\"$region\",partition=~\"$partition\",node_id=~\"$node\"}",
+          "legendFormat": "{{region}} · P{{partition}} · {{node_id}} · oracache_raft_applied_index",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "oracache-prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Raft term",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "oracache-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "oracache_raft_term{region=~\"$region\",partition=~\"$partition\",node_id=~\"$node\"}",
+          "legendFormat": "{{region}} · P{{partition}} · {{node_id}} · oracache_raft_term",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "oracache-prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Store accounted bytes",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "oracache-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "oracache_storage_accounted_bytes{region=~\"$region\",partition=~\"$partition\",node_id=~\"$node\"}",
+          "legendFormat": "{{region}} · P{{partition}} · {{node_id}} · oracache_storage_accounted_bytes",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "oracache-prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Replication outbox",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "oracache-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "oracache_replication_outbox_pending{region=~\"$region\",partition=~\"$partition\",node_id=~\"$node\"}",
+          "legendFormat": "{{region}} · P{{partition}} · {{node_id}} · oracache_replication_outbox_pending",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "oracache-prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "oracache_replication_outbox_limit{region=~\"$region\",partition=~\"$partition\",node_id=~\"$node\"}",
+          "legendFormat": "{{region}} · P{{partition}} · {{node_id}} · oracache_replication_outbox_limit",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "oracache-prometheus"
+          }
+        }
+      ]
+    }
+  ]
+}

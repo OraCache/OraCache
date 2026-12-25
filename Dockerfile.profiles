@@ -1,0 +1,20 @@
+# syntax=docker/dockerfile:1
+FROM golang:1.27.3-alpine AS build
+WORKDIR /src
+ENV GOWORK=off CGO_ENABLED=0
+COPY go.mod go.sum ./
+RUN go mod download
+COPY gen ./gen
+COPY sdk ./sdk
+COPY internal/profiledemo ./internal/profiledemo
+COPY internal/partition ./internal/partition
+COPY internal/loadbenchmark ./internal/loadbenchmark
+COPY cmd/oracache-profiles ./cmd/oracache-profiles
+COPY cmd/oracache-load ./cmd/oracache-load
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    go build -trimpath -o /out/ ./cmd/oracache-profiles ./cmd/oracache-load
+
+FROM alpine:3.23
+COPY --from=build /out/ /
+RUN mkdir /journal && touch /journal/.keep && chown -R 65532:65532 /journal && chmod 0700 /journal
+USER 65532:65532

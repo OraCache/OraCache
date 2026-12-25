@@ -1,5 +1,9 @@
 # OraCache
 
+**Показать, что меняет кэш?** Запустите Docker, затем в корне проекта выполните
+`python3 scripts/profile-stand-manager.py` и откройте [демостенд](http://127.0.0.1:4090/benchmark).
+При первом запуске нажмите **Запустить стенд**. [Требования, Colima и сценарий защиты →](docs/console/demo-defense.md)
+
 ## Прогрев пустого кэша из файла
 
 `make build` собирает `bin/oracache-warmup`. Выберите `-mode=batch-put`
@@ -869,3 +873,56 @@ Docker-кеш независим: зависимости gateway/protobuf нах
 - [Модуль shardraft: устройство и динамический состав Raft-группы](docs/shardraft.md)
 - [Задание и целевая архитектура](docs/initial-task.md)
 - [Глоссарий](docs/GLOSSARY.md)
+
+## OraCache Console
+
+```bash
+make console-up
+```
+
+[Открыть консоль](http://127.0.0.1:4080/overview). Для локальной работы с
+изменением данных и состава Raft включите `ORACACHE_CONSOLE_WRITE=true`.
+Для создания и удаления управляемых контейнеров также нужно
+`ORACACHE_CONSOLE_DOCKER_WRITE=true`.
+
+Консоль использует двухрегиональный Compose-стенд, действующие Gateway и
+Control Plane, Prometheus, Grafana и региональные экземпляры grpcui.
+См. [руководство и скриншоты](docs/console/README.md) и
+[архитектуру и HTTP API](docs/console/architecture.md).
+
+## Демо OraCache: PostgreSQL с кэшем и без кэша
+
+Для проверки после `git clone` нужен Docker (Compose 2.24.4+) и Python 3
+на macOS или Linux. Go, Node.js и PostgreSQL отдельно устанавливать не нужно.
+Запустите Docker Desktop или, на Mac с Colima, выполните `colima start`.
+
+Из корня репозитория запустите:
+
+```bash
+python3 scripts/profile-stand-manager.py
+# Если Docker работает через отдельный контекст Colima:
+# python3 scripts/profile-stand-manager.py --context colima
+```
+
+Откройте **[локальный стенд](http://127.0.0.1:4090/benchmark)**,
+нажмите **Start stand / Запустить стенд** на странице первого запуска и дождитесь консоли.
+В ней можно переключить EN/RU, настроить топологию и базу прямо из схемы,
+сравнить задержку и нагрузку на БД в трёх этапах, выполнить смешанный
+тест чтения/записи, стресс-тест кэша или проверить репликацию.
+Это один стенд: никакие другие порты или отдельные Compose-проекты
+для защиты не требуются. Первый запуск скачивает и собирает образы.
+
+При повторном запуске менеджер использует прежнюю конфигурацию,
+если она согласуется с работающим стендом. Для остановки контейнеров
+используйте кнопку остановки стенда в интерфейсе, затем `Ctrl+C`
+в терминале менеджера. Том БД и журнал измерений сохраняются.
+
+**EN:** Start Docker, run `python3 scripts/profile-stand-manager.py`
+(add `--context colima` when required), then open the
+[local demo](http://127.0.0.1:4090/benchmark) and click **Start stand / Запустить стенд**.
+The browser provides database/cache comparison, workload and topology controls,
+native cache load and replication checks. Stop the stand in the UI before
+stopping the manager with `Ctrl+C`. No separate Go/Node/PostgreSQL install.
+
+[Сценарий защиты / Defense walkthrough](docs/console/demo-defense.md) ·
+[Методика, параметры и API / Benchmark reference](docs/profile-benchmark.md).

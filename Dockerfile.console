@@ -1,0 +1,44 @@
+# syntax=docker/dockerfile:1
+FROM node:24.22.2-alpine AS frontend
+WORKDIR /ui
+COPY console/package.json console/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY console/ ./
+RUN npm run build
+
+FROM golang:1.27.3-alpine AS backend
+WORKDIR /src
+ENV GOWORK=off CGO_ENABLED=0
+COPY go.mod go.sum ./
+RUN go mod download
+COPY gen ./gen
+COPY internal/console ./internal/console
+COPY cmd/oracache-console ./cmd/oracache-console
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    go build -trimpath -o /out/oracache-console ./cmd/oracache-console && \
+    mkdir /out/state && chown 65532:65532 /out/state
+
+FROM golang:1.27.3-alpine AS grpcui-build
+ENV CGO_ENABLED=0 GOBIN=/out
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    go install github.com/fullstorydev/grpcui/cmd/grpcui@v1.5.4
+
+FROM alpine:3.23 AS grpcui
+COPY --from=grpcui-build /out/grpcui /grpcui
+COPY proto/cache/gateway.proto proto/cache/membership.proto /proto/
+COPY console/grpcui-entrypoint.sh /usr/local/bin/start-grpcui
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/start-grpcui"]
+
+FROM alpine:3.23 AS provisioner
+COPY --from=backend /out/oracache-console /oracache-console
+ENV CONSOLE_MODE=provisioner
+ENTRYPOINT ["/oracache-console"]
+
+FROM alpine:3.23 AS console
+COPY --from=backend /out/oracache-console /oracache-console
+COPY --from=backend --chown=65532:65532 /out/state /state
+COPY --from=frontend /ui/dist /assets
+ENV CONSOLE_ASSETS=/assets CONSOLE_STATE_DIR=/state
+USER 65532:65532
+ENTRYPOINT ["/oracache-console"]
