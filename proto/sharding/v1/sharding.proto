@@ -89,6 +89,7 @@ message Query {
 message Pending {
   string region = 1;
   uint32 start_bucket = 2;
+  bytes excluded = 3; // Local scan: nonzero byte at bucket index skips the stream.
 }
 
 message Command {

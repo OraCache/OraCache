@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/OraCache/oracache/internal/cpmetrics"
+	"github.com/OraCache/oracache/internal/ttl"
 	"github.com/OraCache/oracache/shardraft"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -106,7 +107,21 @@ func registerIdempotencyMetrics(reg prometheus.Registerer) func(string) {
 	return func(outcome string) { counter.WithLabelValues(outcome).Inc() }
 }
 
-func registerOutboxMetrics(reg prometheus.Registerer, n *Node) {
+func registerTTLBufferMetrics(reg prometheus.Registerer, b *ttl.Buffer) {
+	reg.MustRegister(
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "oracache_ttl_buffer_keys", Help: "Pending distinct read observations.",
+		}, func() float64 { v, _, _ := b.ObservationStats(); return float64(v) }),
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name: "oracache_ttl_buffer_dropped_total", Help: "Single read observations discarded or displaced at capacity.",
+		}, func() float64 { _, v, _ := b.ObservationStats(); return float64(v) }),
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name: "oracache_ttl_buffer_refused_batches_total", Help: "Incoming read observation batches refused at capacity.",
+		}, func() float64 { _, _, v := b.ObservationStats(); return float64(v) }),
+	)
+}
+
+func registerOutboxMetrics(reg prometheus.Registerer, n *Node) func(string) {
 	cfg := n.cfg
 	for _, target := range cfg.Replication.TargetRegions {
 		labels := prometheus.Labels{
@@ -126,5 +141,27 @@ func registerOutboxMetrics(reg prometheus.Registerer, n *Node) {
 				Name: "oracache_replication_outbox_limit", Help: "Maximum pending replication entries on this source replica.", ConstLabels: labels,
 			}, func() float64 { return float64(cfg.Replication.OutboxLimit) }),
 		)
+		if cfg.BucketRouting { // Bucket routing supports at most one target.
+			bucketReg := prometheus.WrapRegistererWith(labels, reg)
+			rejected := prometheus.NewCounterVec(prometheus.CounterOpts{
+				Name: "oracache_replication_outbox_rejections_total",
+				Help: "Retryable write or transfer event batches refused during Raft apply on this replica. Counts each batch once by reason; excludes TTL scans and oversized batches.",
+			}, []string{"reason"})
+			bucketReg.MustRegister(rejected)
+			for _, reason := range []string{"events", "bucket_bytes", "both"} {
+				rejected.WithLabelValues(reason)
+			}
+			durations := cpmetrics.NewDuration(bucketReg, "oracache_replication_bucket_duration_seconds",
+				"Source time per bucket delivery RPC or local Raft ACK call. RPC failures and insufficient applied IDs are delivery errors; retries are separate attempts.", "stage", "outcome")
+			n.observeBucket = func(stage string, d time.Duration, ok bool) {
+				outcome := "ok"
+				if !ok {
+					outcome = "error"
+				}
+				durations.WithLabelValues(stage, outcome).Observe(d.Seconds())
+			}
+			return func(reason string) { rejected.WithLabelValues(reason).Inc() }
+		}
 	}
+	return nil
 }

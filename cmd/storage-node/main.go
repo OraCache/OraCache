@@ -78,10 +78,12 @@ func main() {
 	flag.StringVar(&readMode, "read-mode", "linearizable", "linearizable (leader ReadIndex) or local (possibly stale)")
 	flag.IntVar(&cfg.Store.MaxVersions, "max-versions", 0, "versions kept per key (0: store default)")
 	flag.Int64Var(&cfg.Store.MaxBytes, "max-bytes", 0, "store budget in bytes (0: 1280 MiB)")
+	flag.IntVar(&cfg.TTLBufferCapacity, "ttl-buffer-capacity", 0, "maximum distinct keys in the TTL read observation buffer (0: default 4096)")
 	flag.DurationVar(&cfg.TTL, "ttl", 0, "sliding key TTL in the master region (defaults to "+node.DefaultTTL.String()+")")
 	flag.Int64Var(&cfg.MaxRaftWireBytes, "max-raft-wire-bytes", 0, "Raft message limit in bytes (0: 2 GiB)")
 	flag.DurationVar(&cfg.TickInterval, "tick", 0, "Raft tick (0: default 100ms)")
 	flag.IntVar(&cfg.ElectionTicks, "election-ticks", 0, "Raft election ticks (0: default 10)")
+	flag.IntVar(&cfg.MaxPending, "raft-max-pending", 0, "maximum pending Raft requests (0: default 256)")
 	flag.DurationVar(&cfg.RequestTimeout, "raft-request-timeout", 0, "timeout for Raft requests including membership changes (0: default 5s)")
 	cfg.RetainEntries = flag.Uint64("retain-entries", shardraft.DefaultRetainEntries, "applied Raft entries to retain after compaction")
 	flag.Uint64Var(&cfg.CompactEntries, "compact-entries", 0, "checkpoint threshold including retained entries; replaces snapshot-entries")
@@ -94,12 +96,22 @@ func main() {
 	})
 	flag.StringVar(&cfg.Replication.SourceRegion, "replication-source-region", "", "accept incoming replication only from this region; reject client writes")
 	flag.StringVar(&cfg.Replication.SourceGroupID, "replication-source-group", "", "exact source Raft group incarnation ID")
-	flag.IntVar(&cfg.Replication.OutboxLimit, "replication-outbox-limit", 0, "maximum retained changes per shard before lagging replicas need a snapshot (0: 10000)")
+	flag.IntVar(&cfg.Replication.OutboxLimit, "replication-outbox-limit", 0, "maximum pending changes per shard (0: 10000); bucket routing rejects writes when full, fixed routing resyncs lagging replicas")
+	flag.IntVar(&cfg.BucketOutboxBytesLimit, "replication-bucket-outbox-bytes-limit", 0, "maximum encoded outbox bytes per bucket (0: 512 KiB, max: 12 MiB; bucket routing only)")
+	flag.IntVar(&cfg.ReplicationParallelism, "replication-parallelism", 0, "maximum concurrent bucket deliveries through source ACK (0 or 1: serial; bucket routing only)")
 	flag.Int64Var(&cfg.Replication.OutboxBytesLimit, "replication-outbox-bytes-limit", 0, "maximum JSON outbox size per shard before lagging replicas need a snapshot (0: up to 128 MiB)")
 	flag.IntVar(&cfg.Replication.ReadLagLimit, "replication-read-lag-limit", 0, "unacknowledged changes that suspend replica reads (0: half the outbox limit, at least 1)")
 	flag.BoolVar(&cfg.Idempotency.Enabled, "idempotency-v1", false, "opt this member into Raft Group idempotency_v1")
 	flag.Int64Var(&cfg.Idempotency.MaxBytes, "idempotency-max-bytes", 0, "replicated idempotency registry budget (0: 8 MiB)")
 	flag.Parse()
+	if cfg.TTLBufferCapacity < 0 {
+		fmt.Fprintln(os.Stderr, "-ttl-buffer-capacity must be nonnegative")
+		os.Exit(2)
+	}
+	if cfg.MaxPending < 0 {
+		fmt.Fprintln(os.Stderr, "-raft-max-pending must be nonnegative")
+		os.Exit(2)
+	}
 	if flag.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, "unexpected positional arguments")
 		os.Exit(2)
