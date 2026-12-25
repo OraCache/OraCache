@@ -5,12 +5,13 @@ option go_package = "github.com/OraCache/oracache/gen/sharding/v1;shardingv1";
 
 import "cache/gateway.proto";
 
-// Public administration of a preconfigured multi-region cluster.
+// Public administration of a multi-region cluster.
 service ShardAdmin {
   rpc AddShard(AddShardRequest) returns (Operation);
   rpc RemoveShard(RemoveShardRequest) returns (Operation);
   rpc GetOperation(GetOperationRequest) returns (Operation);
   rpc GetConfig(GetConfigRequest) returns (Topology);
+  rpc GetCandidates(GetCandidatesRequest) returns (GetCandidatesResponse);
 }
 
 // Internal CP to storage RPCs. Never register this service on a Gateway.
@@ -35,6 +36,8 @@ message Group {
 
 message AddShardRequest {
   string shard_id = 1;
+  // Omit to use the catalog or discover a unique group per region.
+  // Explicit selection must cover every region.
   map<string, string> raft_group_ids_by_region = 2;
 }
 
@@ -254,4 +257,16 @@ message StoreConfig {
   int64 max_bytes = 1;
   int64 max_versions = 2;
   int64 max_value_bytes = 3;
+}
+
+message GetCandidatesRequest {}
+
+message GetCandidatesResponse {
+  // Unused prepared shards and unambiguous groups discovered by heartbeat.
+  // AddShard always rechecks placement and compatibility before admission.
+  repeated AddShardRequest candidates = 1;
+  // Empty when all catalog slots are occupied.
+  string next_shard_id = 2;
+  // Shard ID to diagnostic for incomplete or ambiguous placements.
+  map<string, string> unavailable = 3;
 }

@@ -251,22 +251,58 @@ func planRemoval(current []string, removed string) ([]string, error) {
 }
 
 func (c *Cluster) AddShard(ctx context.Context, req *spb.AddShardRequest) (*spb.Operation, error) {
+	// A prepared shard and a blocked addition already have immutable group
+	// IDs. Retrying by shard ID must use exactly that original placement.
+	if len(req.GetRaftGroupIdsByRegion()) == 0 {
+		id := req.GetShardId()
+		c.mu.Lock()
+		req = &spb.AddShardRequest{ShardId: id, RaftGroupIdsByRegion: c.cfg.Groups[id]}
+		c.mu.Unlock()
+	}
+	return c.AddWithGroups(ctx, req, nil, nil)
+}
+
+// AddWithGroups also accepts leaders discovered after startup. Candidate
+// clients stay private until all checks and the admission transaction pass.
+// Prepare runs once after Inspect. Only the resulting CAS may be retried.
+func (c *Cluster) AddWithGroups(ctx context.Context, req *spb.AddShardRequest, clients map[string]Group, prepare func() (PublishShard, error)) (*spb.Operation, error) {
 	top := c.topology.Load()
 	id := req.GetShardId()
+	if prepare == nil {
+		if op, err := c.resume(ctx, id, "ADD", req.GetRaftGroupIdsByRegion()); op != nil || err != nil {
+			return op, err
+		}
+	}
 	if slices.Contains(top.Target, id) || top.LastOperationByShard[id] != "" {
 		return nil, status.Error(codes.AlreadyExists, "shard ID already used")
 	}
-	if err := c.checkIdle(top); err != nil {
+	catalog, err := c.catalogForPlan(top)
+	if err != nil {
 		return nil, err
 	}
-	if id == "" || c.cfg.Groups[id] == nil || !maps.Equal(c.cfg.Groups[id], req.RaftGroupIdsByRegion) {
-		return nil, status.Error(codes.InvalidArgument, "expected prepared groups for every region")
+	if prepare != nil {
+		if catalog.ids[id] != nil || len(req.GetRaftGroupIdsByRegion()) != len(c.regions) {
+			return nil, status.Error(codes.InvalidArgument, "expected a new shard in every region")
+		}
+		catalog.ids, catalog.clients = maps.Clone(catalog.ids), maps.Clone(catalog.clients)
+		catalog.ids[id] = maps.Clone(req.RaftGroupIdsByRegion)
+		for _, region := range c.regions {
+			group := catalog.ids[id][region]
+			if group == "" || clients[group] == nil || catalog.clients[group] != nil {
+				return nil, status.Error(codes.InvalidArgument, "missing or reused Raft group")
+			}
+			catalog.clients[group] = clients[group]
+		}
+		catalog.prepare = prepare
+	}
+	if id == "" || catalog.ids[id] == nil || !maps.Equal(catalog.ids[id], req.GetRaftGroupIdsByRegion()) {
+		return nil, status.Error(codes.InvalidArgument, "expected matching groups for every region")
 	}
 	target, err := plan(top.Target, id)
 	if err != nil {
 		return nil, err
 	}
-	return c.validateAndStart(ctx, top, target, id, "ADD")
+	return c.validateAndStart(ctx, top, target, id, "ADD", catalog)
 }
 
 func (c *Cluster) RemoveShard(ctx context.Context, req *spb.RemoveShardRequest) (*spb.Operation, error) {
@@ -275,20 +311,24 @@ func (c *Cluster) RemoveShard(ctx context.Context, req *spb.RemoveShardRequest) 
 		return nil, status.Error(codes.InvalidArgument, "shard ID is required")
 	}
 	top := c.topology.Load()
-	if err := c.checkIdle(top); err != nil {
+	if op, err := c.resume(ctx, id, "REMOVE", nil); op != nil || err != nil {
+		return op, err
+	}
+	catalog, err := c.catalogForPlan(top)
+	if err != nil {
 		return nil, err
 	}
 	target, err := planRemoval(top.Target, id)
 	if err != nil {
 		return nil, err
 	}
-	return c.validateAndStart(ctx, top, target, id, "REMOVE")
+	return c.validateAndStart(ctx, top, target, id, "REMOVE", catalog)
 }
 
 // A secondary waits for the master's evictions and cannot evict independently.
 // Check every source and destination, including the departing shard, before
 // changing the map. Unused groups in the catalog need not be online.
-func (c *Cluster) checkGroups(ctx context.Context, current []string, id string) error {
+func (c *Cluster) checkGroups(ctx context.Context, current []string, id string, catalog planCatalog) error {
 	if len(c.regions) > 2 {
 		return status.Error(codes.FailedPrecondition, "storage replication supports at most one secondary region")
 	}
@@ -298,10 +338,10 @@ func (c *Cluster) checkGroups(ctx context.Context, current []string, id string) 
 	}
 	var baseline, master *spb.Group
 	for _, shard := range slices.Sorted(maps.Keys(active)) {
-		regions := c.cfg.Groups[shard]
+		regions := catalog.ids[shard]
 		for _, region := range c.regions {
 			gid := regions[region]
-			info, err := c.groups[gid].Inspect(ctx)
+			info, err := catalog.clients[gid].Inspect(ctx)
 			if err != nil {
 				return err
 			}
@@ -336,10 +376,18 @@ func (c *Cluster) checkGroups(ctx context.Context, current []string, id string) 
 	return nil
 }
 
-func (c *Cluster) checkIdle(top *spb.Topology) error {
+// Published maps are immutable, including while a caller is inspecting
+// the previous generation without the controller lock.
+type planCatalog struct {
+	ids     map[string]map[string]string
+	clients map[string]Group
+	prepare func() (PublishShard, error)
+}
+
+func (c *Cluster) catalogForPlan(top *spb.Topology) (planCatalog, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.canStart(top)
+	return planCatalog{ids: c.cfg.Groups, clients: c.groups}, c.canStart(top)
 }
 
 func (c *Cluster) canStart(top *spb.Topology) error {
@@ -354,8 +402,8 @@ func (c *Cluster) canStart(top *spb.Topology) error {
 
 // Inspect may involve network I/O. Recheck the immutable map under the lock
 // so another plan cannot change the set of groups between validation and publish.
-func (c *Cluster) validateAndStart(ctx context.Context, top *spb.Topology, target []string, id, action string) (*spb.Operation, error) {
-	if err := c.checkGroups(ctx, top.Target, id); err != nil {
+func (c *Cluster) validateAndStart(ctx context.Context, top *spb.Topology, target []string, id, action string, catalog planCatalog) (*spb.Operation, error) {
+	if err := c.checkGroups(ctx, top.Target, id, catalog); err != nil {
 		return nil, err
 	}
 	if err := c.lockChange(ctx); err != nil {
@@ -364,6 +412,17 @@ func (c *Cluster) validateAndStart(ctx context.Context, top *spb.Topology, targe
 	defer c.unlockChange()
 	if err := c.canStart(top); err != nil {
 		return nil, err
+	}
+	var publish PublishShard
+	if catalog.prepare != nil {
+		var err error
+		publish, err = catalog.prepare()
+		if err != nil {
+			return nil, err
+		}
+		if publish == nil {
+			return nil, status.Error(codes.Internal, "missing catalog publisher")
+		}
 	}
 	var moves []uint32
 	for i, owner := range target {
@@ -382,7 +441,14 @@ func (c *Cluster) validateAndStart(ctx context.Context, top *spb.Topology, targe
 	}
 	next.LastOperationByShard[id] = op.Id
 	c.operations[op.Id], c.active, c.moves = op, op, moves
-	if err := c.save(ctx, next); err != nil {
+	oldIDs, oldClients := c.cfg.Groups, c.groups
+	if publish != nil {
+		c.cfg.Groups, c.groups = catalog.ids, catalog.clients
+	}
+	if err := c.savePlan(ctx, next, publish); err != nil {
+		if publish != nil {
+			c.cfg.Groups, c.groups = oldIDs, oldClients
+		}
 		delete(c.operations, op.Id)
 		c.active, c.moves = nil, nil
 		return nil, err
@@ -392,6 +458,71 @@ func (c *Cluster) validateAndStart(ctx context.Context, top *spb.Topology, targe
 		c.startRegions()
 	}
 	return proto.Clone(op).(*spb.Operation), nil
+}
+
+// A repeat of the exact blocked request resumes its durable decision. Never
+// replan partially moved buckets or start a second worker in a running region.
+func (c *Cluster) resume(ctx context.Context, id, action string, groups map[string]string) (*spb.Operation, error) {
+	c.mu.Lock()
+	op := c.active
+	if op == nil || op.Status != "BLOCKED" || op.ShardId != id || op.Action != action {
+		c.mu.Unlock()
+		return nil, nil
+	}
+	if action == "ADD" && !maps.Equal(c.cfg.Groups[id], groups) {
+		c.mu.Unlock()
+		return nil, status.Error(codes.FailedPrecondition, "blocked plan has different groups")
+	}
+	for _, p := range op.Regions {
+		if p.Phase != "DONE" && p.Phase != "BLOCKED" {
+			c.mu.Unlock()
+			return nil, status.Error(codes.FailedPrecondition, "another region is still moving buckets")
+		}
+	}
+	catalog := planCatalog{ids: c.cfg.Groups, clients: c.groups}
+	top := c.topology.Load()
+	c.mu.Unlock()
+	checkErr := c.checkGroups(ctx, top.Target, id, catalog)
+	if err := c.lockChange(ctx); err != nil {
+		return nil, err
+	}
+	defer c.unlockChange()
+	if c.active != op || c.topology.Load() != top {
+		return nil, status.Error(codes.Aborted, "plan already resumed")
+	}
+	// A failed preflight forbids a new BEGIN, but a durable decision must
+	// still be finished even if an unrelated group is offline. Keep BLOCKED
+	// across restarts and run only the regions with pending transfers.
+	if checkErr != nil && len(c.transfers) == 0 {
+		return nil, checkErr
+	}
+	next := proto.Clone(op).(*spb.Operation)
+	next.Status = "DONE"
+	for region, p := range next.Regions {
+		if p.Phase != "BLOCKED" {
+			continue
+		}
+		if checkErr == nil {
+			p.Phase, p.Reason, next.Status = "PLANNED", "", "RUNNING"
+			continue
+		}
+		next.Status = "BLOCKED"
+		p.Reason = status.Convert(checkErr).Message()
+		if c.transfers[region] != nil {
+			p.Phase = "PLANNED"
+		}
+	}
+	c.operations[next.Id], c.active = next, next
+	if err := c.save(ctx, top); err != nil {
+		c.operations[op.Id], c.active = op, op
+		return nil, err
+	}
+	if next.Status == "DONE" {
+		c.active = nil
+	} else if c.ctx.Err() == nil {
+		c.startRegions()
+	}
+	return proto.Clone(next).(*spb.Operation), nil
 }
 
 func (c *Cluster) GetConfig(ctx context.Context, _ *spb.GetConfigRequest) (*spb.Topology, error) {

@@ -251,7 +251,23 @@ func (s *Server) ReportHeartbeat(ctx context.Context, req *controlplanev1.Heartb
 		heartbeat.Partitions = append(heartbeat.Partitions, ps)
 	}
 
-	revision, err := s.store.UpsertHeartbeat(ctx, heartbeat)
+	var revision uint64
+	var err error
+	var candidate bool
+	if s.shards != nil {
+		candidate, err = s.shards.observeCandidate(ctx, heartbeat)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if candidate {
+		// Unassigned groups do not affect routing, receipts or membership.
+		var snap statestore.Snapshot
+		snap, err = s.store.Config(ctx)
+		revision = snap.Revision
+	} else {
+		revision, err = s.store.UpsertHeartbeat(ctx, heartbeat)
+	}
 	if err != nil {
 		if errors.Is(err, statestore.ErrMembershipConflict) {
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
@@ -352,6 +368,12 @@ func (s *Server) GetConfig(ctx context.Context, req *controlplanev1.GetConfigReq
 		if err != nil {
 			s.metrics.ConfigPull(cpmetrics.PullError)
 			return nil, err
+		}
+		// The catalog read can straddle the admission of a new shard.
+		// Never attach a map referring to unknown groups to the old revision.
+		if err := snapshot.Config.ValidateTopology(response.Topology); err != nil {
+			s.metrics.ConfigPull(cpmetrics.PullError)
+			return nil, status.Error(codes.Unavailable, "bucket catalog changed during config pull")
 		}
 	}
 	if req.GetKnownRevision() == snapshot.Revision && (warmingUp || bucketStorage) {

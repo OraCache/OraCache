@@ -34,13 +34,13 @@ const shardingSnapshotEntries = 64
 
 // Real CP, two public Gateways and four three-voter groups, each replica
 // with its own gRPC and HTTP Raft listeners.
-func startShardingCluster(t *testing.T, ctx context.Context, master, secondary store.Config, poll time.Duration, protected bool, mode shardraft.ReadMode, bidi bool) (*grpc.ClientConn, *grpc.ClientConn, []*node.Node, string) {
+func startShardingCluster(t *testing.T, ctx context.Context, master, secondary store.Config, poll time.Duration, prepared uint32, protected bool, mode shardraft.ReadMode, bidi bool, cpOptions ...grpc.ServerOption) (*grpc.ClientConn, *grpc.ClientConn, []*node.Node, string) {
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	cpLis := raftTestListener(t)
-	cfg := &cpconfig.Config{Revision: 1, PartitionCount: 2, BucketCount: partition.DefaultCount, Regions: []cpconfig.Region{{ID: "a", Role: cpconfig.RegionRoleMaster}, {ID: "b", Role: cpconfig.RegionRoleSlave}}}
+	cfg := &cpconfig.Config{Revision: 1, PartitionCount: prepared, BucketCount: partition.DefaultCount, Regions: []cpconfig.Region{{ID: "a", Role: cpconfig.RegionRoleMaster}, {ID: "b", Role: cpconfig.RegionRoleSlave}}}
 	var nodes []*node.Node
-	for shard := range cfg.PartitionCount {
+	for shard := range uint32(2) {
 		for _, region := range cfg.Regions {
 			group := fmt.Sprintf("%s%d", region.ID, shard)
 			a := cpconfig.PartitionAssignment{PartitionID: shard, Region: region.ID, GroupID: group}
@@ -53,11 +53,15 @@ func startShardingCluster(t *testing.T, ctx context.Context, master, secondary s
 				id := fmt.Sprintf("%s-%d", group, i)
 				peer := node.Peer{ID: uint64(i + 1), NodeID: id, ClientAddr: addr.Addr().String(), RaftURL: "http://" + r.Addr().String() + "/raft"}
 				peers = append(peers, peer)
-				cfg.Nodes = append(cfg.Nodes, cpconfig.Node{ID: id, Region: region.ID, Address: peer.ClientAddr, RaftAddress: peer.RaftURL})
+				if shard < prepared {
+					cfg.Nodes = append(cfg.Nodes, cpconfig.Node{ID: id, Region: region.ID, Address: peer.ClientAddr, RaftAddress: peer.RaftURL})
+				}
 				a.ReplicaNodeIDs = append(a.ReplicaNodeIDs, id)
 			}
 			a.LeaderNodeID = peers[0].NodeID
-			cfg.Partitions = append(cfg.Partitions, a)
+			if shard < prepared {
+				cfg.Partitions = append(cfg.Partitions, a)
+			}
 			rc := replication.Config{TargetRegions: []string{"b"}}
 			storage := master
 			if region.ID == "b" {
@@ -79,7 +83,7 @@ func startShardingCluster(t *testing.T, ctx context.Context, master, secondary s
 	if err := catalog.ApplyConfig(ctx, cfg); err != nil {
 		t.Fatal(err)
 	}
-	server := grpc.NewServer()
+	server := grpc.NewServer(cpOptions...)
 	api := cpapi.New(catalog, cpapi.WithLogger(log))
 	cp.RegisterControlPlaneAPIServer(server, api)
 	if err := api.RegisterShards(ctx, server); err != nil {
@@ -136,7 +140,7 @@ func testGatewayEviction(t *testing.T, bidi bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	cfg := store.Config{MaxBytes: 12 << 10}
-	ca, cb, _, _ := startShardingCluster(t, ctx, cfg, cfg, time.Minute, false, shardraft.Linearizable, bidi)
+	ca, cb, _, _ := startShardingCluster(t, ctx, cfg, cfg, time.Minute, 2, false, shardraft.Linearizable, bidi)
 	a, b := pb.NewCacheGatewayClient(ca), pb.NewCacheGatewayClient(cb)
 	// After the seed in bucket 91, the sender visits bucket 25 first. Its
 	// value fits next to the seed, but not next to the intermediate update.
@@ -181,7 +185,7 @@ func TestGatewayBucketGetWithoutQuorum(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
-			ca, _, nodes, _ := startShardingCluster(t, ctx, store.Config{}, store.Config{}, time.Minute, false, mode, true)
+			ca, _, nodes, _ := startShardingCluster(t, ctx, store.Config{}, store.Config{}, time.Minute, 2, false, mode, true)
 			client := pb.NewCacheGatewayClient(ca)
 			key := keyIn(0)
 			seed, err := client.Put(ctx, &pb.PutRequest{Key: key, Data: []byte("value")})
@@ -219,7 +223,7 @@ func TestGatewayReportsPartialBatchDuringCutover(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	cfg := store.Config{MaxBytes: 12 << 10}
-	ca, _, nodes, _ := startShardingCluster(t, ctx, cfg, cfg, time.Minute, false, shardraft.Linearizable, false)
+	ca, _, nodes, _ := startShardingCluster(t, ctx, cfg, cfg, time.Minute, 2, false, shardraft.Linearizable, false)
 	client := pb.NewCacheGatewayClient(ca)
 	seed, err := client.Put(ctx, &pb.PutRequest{Key: keyIn(0), Data: make([]byte, 8192)})
 	if err != nil || seed.GetStatus() != pb.PutStatus_PUT_STATUS_OK {
@@ -289,7 +293,7 @@ func TestGatewayReportsPartialBatchDuringCutover(t *testing.T) {
 func TestGatewayRejectsIncompatibleRegionalStores(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	ca, cb, _, _ := startShardingCluster(t, ctx, store.Config{MaxBytes: 24 << 10}, store.Config{MaxBytes: 12 << 10}, time.Minute, false, shardraft.Linearizable, false)
+	ca, cb, _, _ := startShardingCluster(t, ctx, store.Config{MaxBytes: 24 << 10}, store.Config{MaxBytes: 12 << 10}, time.Minute, 2, false, shardraft.Linearizable, false)
 	admin := spb.NewShardAdminClient(cb)
 	_, err := admin.AddShard(ctx, &spb.AddShardRequest{ShardId: "1", RaftGroupIdsByRegion: map[string]string{"a": "a1", "b": "b1"}})
 	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "incompatible Store limits") {
@@ -305,7 +309,7 @@ func TestRemoveShardThroughGateway(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 	defer cancel()
 	cfg := store.Config{MaxBytes: 12 << 10}
-	ca, cb, nodes, cpAddr := startShardingCluster(t, ctx, cfg, cfg, 200*time.Millisecond, false, shardraft.Linearizable, false)
+	ca, cb, nodes, cpAddr := startShardingCluster(t, ctx, cfg, cfg, 200*time.Millisecond, 2, false, shardraft.Linearizable, false)
 	a, b := pb.NewCacheGatewayClient(ca), pb.NewCacheGatewayClient(cb)
 	admin, observer := spb.NewShardAdminClient(cb), spb.NewShardAdminClient(ca)
 	finish := func(op *spb.Operation, err error) {
@@ -321,7 +325,11 @@ func TestRemoveShardThroughGateway(t *testing.T) {
 			return p.Status == "DONE"
 		})
 	}
-	finish(admin.AddShard(ctx, &spb.AddShardRequest{ShardId: "1", RaftGroupIdsByRegion: map[string]string{"a": "a1", "b": "b1"}}))
+	list, err := admin.GetCandidates(ctx, &spb.GetCandidatesRequest{})
+	if err != nil || len(list.Candidates) != 1 || list.Candidates[0].ShardId != "1" || list.NextShardId != "2" {
+		t.Fatalf("prepared shard: %v %v", list, err)
+	}
+	finish(admin.AddShard(ctx, &spb.AddShardRequest{ShardId: "1"}))
 	// Each shard fits one value. Draining the bootstrap shard (bucket 91)
 	// must evict the resident key in bucket 25 on both sides.
 	var rev uint64
@@ -384,6 +392,9 @@ func TestRemoveShardThroughGateway(t *testing.T) {
 	})
 	if _, err := admin.AddShard(ctx, &spb.AddShardRequest{ShardId: "0"}); status.Code(err) != codes.AlreadyExists {
 		t.Fatalf("bootstrap shard ID reused: %v", err)
+	}
+	if list, err := admin.GetCandidates(ctx, &spb.GetCandidatesRequest{}); err != nil || len(list.Candidates) != 0 {
+		t.Fatalf("listed active or retired shard: %v %v", list, err)
 	}
 	// DONE alone does not guarantee that the merged group can take a snapshot.
 	// Advance the log without shrinking the Store or changing its contents.
@@ -460,8 +471,32 @@ func replaceSecondaryVoters(t *testing.T, ctx context.Context, nodes []*node.Nod
 func TestOnlineShardingThroughGateway(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 	defer cancel()
+	// A1 has a healthy Raft leader but cannot serve cache RPCs until its
+	// first post-admission config pull. Keep its heartbeats working.
+	release := make(chan struct{})
+	staleLeader := make(chan cp.ControlPlaneAPIServer)
+	delayConfig := grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if q, ok := req.(*cp.GetConfigRequest); ok && q.KnownRevision == 1 && strings.HasPrefix(q.NodeId, "a1-") {
+			select {
+			case <-release:
+			default:
+				return nil, status.Error(codes.Unavailable, "delayed catalog")
+			}
+		}
+		resp, err := handler(ctx, req)
+		if h, ok := req.(*cp.HeartbeatRequest); ok && err == nil && h.ConfigRevision == 1 && strings.HasPrefix(h.NodeId, "a1-") &&
+			len(h.Partitions) == 1 && h.Partitions[0].Ready && h.Partitions[0].Role == cp.RaftRole_RAFT_ROLE_LEADER {
+			select {
+			case staleLeader <- info.Server.(cp.ControlPlaneAPIServer):
+			default:
+			}
+		}
+		return resp, err
+	})
 	// A stale owner rejection has to trigger an immediate pull.
-	ca, cb, nodes, _ := startShardingCluster(t, ctx, store.Config{}, store.Config{}, time.Minute, true, shardraft.Linearizable, false)
+	// CP starts with just shard 0. Both groups of shard 1 must be
+	// discovered via heartbeats without restarting any client or CP.
+	ca, cb, nodes, _ := startShardingCluster(t, ctx, store.Config{}, store.Config{}, time.Minute, 1, true, shardraft.Linearizable, false, delayConfig)
 	a, b := pb.NewCacheGatewayClient(ca), pb.NewCacheGatewayClient(cb)
 	admin := spb.NewShardAdminClient(cb)
 	key, keep, removed := keyIn(0), keyIn(90), keyIn(63)
@@ -494,19 +529,56 @@ func TestOnlineShardingThroughGateway(t *testing.T) {
 	if _, err := admin.AddShard(ctx, &spb.AddShardRequest{ShardId: "1", RaftGroupIdsByRegion: map[string]string{"a": "a1"}}); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("incomplete catalog: %v", err)
 	}
-	req := &spb.AddShardRequest{ShardId: "1", RaftGroupIdsByRegion: map[string]string{"a": "a1", "b": "b1"}}
-	op, err := admin.AddShard(ctx, req)
-	if err != nil {
-		t.Fatal(err)
-	}
+	req := &spb.AddShardRequest{ShardId: "1"}
+	var op *spb.Operation
+	waitRaftScenario(t, ctx, "discovered leaders in both regions", func() bool {
+		list, listErr := admin.GetCandidates(ctx, &spb.GetCandidatesRequest{})
+		if listErr != nil {
+			t.Fatal(listErr)
+		}
+		if len(list.Candidates) == 0 {
+			return false
+		}
+		if len(list.Candidates) != 1 || list.NextShardId != "1" || list.Candidates[0].ShardId != "1" ||
+			list.Candidates[0].RaftGroupIdsByRegion["a"] != "a1" || list.Candidates[0].RaftGroupIdsByRegion["b"] != "b1" {
+			t.Fatalf("unexpected candidates: %v", list)
+		}
+		op, err = admin.AddShard(ctx, req)
+		if err != nil && status.Code(err) != codes.Unavailable {
+			t.Fatal(err)
+		}
+		return err == nil
+	})
 	if _, err := admin.AddShard(ctx, req); status.Code(err) != codes.AlreadyExists {
 		t.Fatalf("duplicate accepted: %v", err)
+	}
+	select {
+	case api := <-staleLeader:
+		view, err := api.GetConfig(ctx, &cp.GetConfigRequest{Kind: cp.AgentKind_AGENT_KIND_GATEWAY, NodeId: "observer"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := cpconfig.FromProto(view.Config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, ok := cfg.Assignment("a", 1)
+		if !ok || p.ObservedTerm == 0 || p.Ready || len(p.ReadyReplicaNodeIDs) != 0 || view.Topology.Current["a"].Buckets[0].GroupId != "a0" {
+			t.Fatalf("unexpected placement before a1 received the catalog: %+v", p)
+		}
+	case <-ctx.Done():
+		t.Fatal("no post-admission heartbeat from a1")
+	}
+	if got, err := a.Get(ctx, &pb.GetRequest{Key: key}); err != nil || got.Rev != first.Rev || !strings.HasPrefix(got.ServedBy.Instance, "a0-") {
+		t.Fatalf("source stopped serving before the destination received the catalog: %v %v", got, err)
 	}
 	del := &pb.DeleteRequest{Key: removed, IdempotencyKey: new("delete-during-add")}
 	if d, err := a.Delete(ctx, del); err != nil || d.GetStatus() != pb.DeleteStatus_DELETE_STATUS_DELETED {
 		t.Fatalf("delete: %v %v", d, err)
 	}
+	close(release)
 	last := first
+	var stoppedLeader *node.Node
 	for i := 0; ; i++ {
 		last = put(key, fmt.Sprint(i), &last.Rev)
 		read, err := a.Get(ctx, &pb.GetRequest{Key: key})
@@ -517,7 +589,21 @@ func TestOnlineShardingThroughGateway(t *testing.T) {
 		if err != nil || progress.GetStatus() == "BLOCKED" {
 			t.Fatalf("progress: %v %v", progress, err)
 		}
+		// Kill the receiving leader after it has already taken ownership
+		// of some buckets. Both peers must finish the same plan under Raft.
+		if p := progress.Regions["b"]; stoppedLeader == nil && p.Completed > 0 && p.Completed < p.Total {
+			for _, n := range nodes {
+				if st := n.Status(); st.GroupID == "b1" && st.Role == "StateLeader" {
+					n.Close()
+					stoppedLeader = n
+					break
+				}
+			}
+		}
 		if progress.Status == "DONE" {
+			if stoppedLeader == nil {
+				t.Fatal("transfer finished without exercising a leader change")
+			}
 			t.Logf("%d conditional writes and reads, %v", i+1, progress)
 			break
 		}
@@ -550,6 +636,9 @@ func TestOnlineShardingThroughGateway(t *testing.T) {
 			return false
 		}
 		for _, n := range nodes {
+			if n == stoppedLeader {
+				continue
+			}
 			got := n.Store().Peek(key, 0)
 			if n.Status().ShardID == 0 && got.Status != store.GetMiss || n.Status().ShardID == 1 && got.LatestRev != final.Rev {
 				return false

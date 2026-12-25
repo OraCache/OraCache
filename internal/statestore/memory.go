@@ -145,6 +145,30 @@ func (s *MemoryStore) ApplyConfig(ctx context.Context, config *cpconfig.Config) 
 	if err := validateConfigTransition(s.snapshot, config); err != nil {
 		return err
 	}
+	s.publishConfig(config)
+	return nil
+}
+
+func (s *MemoryStore) AppendShard(ctx context.Context, _ int64, _ []byte, next *cpconfig.Config) ([]byte, int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	if next == nil || s.snapshot.Revision+1 != next.Revision {
+		return nil, 0, cpconfig.ErrStaleRevision
+	}
+	catalog, memberships, err := prepareShardAppend(s.snapshot.Config, next, s.memberships)
+	if err != nil {
+		return nil, 0, err
+	}
+	s.memberships = memberships
+	s.membershipVersion++
+	s.publishConfig(catalog)
+	return nil, 0, nil
+}
+
+func (s *MemoryStore) publishConfig(config *cpconfig.Config) {
 	for key, m := range s.memberships {
 		if assignment, ok := config.Assignment(key.region, key.partition); !ok || (assignment.GroupID != "" && assignment.GroupID != m.GroupID) {
 			delete(s.memberships, key)
@@ -165,7 +189,6 @@ func (s *MemoryStore) ApplyConfig(ctx context.Context, config *cpconfig.Config) 
 	}
 	s.receipts = receipts
 	s.snapshot = Snapshot{Revision: config.Revision, Config: config.Clone()}
-	return nil
 }
 
 // LiveConfig реализует Store. Он строит представление конфигурации, в котором:
@@ -246,7 +269,9 @@ func recordReplicaReads(config *cpconfig.Config, decisions map[uint32]replicaRea
 	return decisions
 }
 
-func sameMembership(a, b cpconfig.GroupMembership) bool {
+// SameMembership compares Raft configurations independently of the reporting
+// leader, term and member ordering.
+func SameMembership(a, b cpconfig.GroupMembership) bool {
 	if a.GroupID != b.GroupID || a.Region != b.Region || a.PartitionID != b.PartitionID || a.Index != b.Index || a.Joint != b.Joint {
 		return false
 	}
@@ -337,7 +362,7 @@ func acceptedMemberships(config *cpconfig.Config, current map[groupKey]cpconfig.
 			if m.Index < old.Index {
 				continue
 			}
-			if m.Index == old.Index && !sameMembership(old, *m) {
+			if m.Index == old.Index && !SameMembership(old, *m) {
 				return nil, fmt.Errorf("%w: same index has different content", ErrMembershipConflict)
 			}
 			if m.Index == old.Index && p.Term < old.Term {

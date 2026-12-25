@@ -57,7 +57,11 @@ func projectLiveConfig(snapshot Snapshot, memberships map[groupKey]cpconfig.Grou
 		nodeID      string
 		partitionID uint32
 	}
-	statuses := make(map[replicaKey]PartitionStatus, len(config.Partitions))
+	type replicaStatus struct {
+		PartitionStatus
+		configRevision uint64
+	}
+	statuses := make(map[replicaKey]replicaStatus, len(config.Partitions))
 	for i := range config.Nodes {
 		node := &config.Nodes[i]
 		if node.State == cpconfig.NodeStateDraining {
@@ -70,7 +74,7 @@ func projectLiveConfig(snapshot Snapshot, memberships map[groupKey]cpconfig.Grou
 		}
 		ready := false
 		for _, partition := range observed.heartbeat.Partitions {
-			statuses[replicaKey{node.ID, partition.PartitionID}] = partition
+			statuses[replicaKey{node.ID, partition.PartitionID}] = replicaStatus{partition, observed.heartbeat.ConfigRevision}
 			ready = ready || partition.Ready
 		}
 		switch {
@@ -117,7 +121,9 @@ func projectLiveConfig(snapshot Snapshot, memberships map[groupKey]cpconfig.Grou
 		var leaderID string
 		for _, nodeID := range candidates {
 			status, ok := statuses[replicaKey{nodeID, assignment.PartitionID}]
-			if !ok || !status.Ready || status.Term != assignment.ObservedTerm {
+			// Keep observing elections, but only route or transfer to a node
+			// that knows this assignment. Older shards need no new heartbeat.
+			if !ok || !status.Ready || status.Term != assignment.ObservedTerm || status.configRevision < assignment.AddedRevision {
 				continue
 			}
 			assignment.ReadyReplicaNodeIDs = append(assignment.ReadyReplicaNodeIDs, nodeID)

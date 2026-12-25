@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -577,6 +579,204 @@ func TestRejectedFinalImportReopensSource(t *testing.T) {
 	r, err := c.client("a").Put(t.Context(), &pb.PutRequest{Key: key, Data: []byte("continued"), ExpectedRev: &before})
 	if err != nil || r.GetRev() <= before || r.GetServedBy().GetInstance() != "a0" || c.topology.Load().Current["a"].Buckets[0].Epoch != 1 {
 		t.Fatalf("refusal left source sealed or changed ownership: %v %v", r, err)
+	}
+	if _, err := c.AddShard(t.Context(), &spb.AddShardRequest{ShardId: "2", RaftGroupIdsByRegion: c.cfg.Groups["3"]}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("changed blocked plan: %v", err)
+	}
+	if resumed, err := c.AddShard(t.Context(), &spb.AddShardRequest{ShardId: "2"}); err != nil || resumed.GetId() != id {
+		t.Fatalf("expected to resume %s without explicit groups: %v %v", id, resumed, err)
+	}
+	waitDone(t, c, id)
+	got, err := c.client("a").Get(t.Context(), &pb.GetRequest{Key: key})
+	if err != nil || got.GetRev() != r.Rev || string(got.GetData()) != "continued" {
+		t.Fatalf("lost write while resuming: %v %v", got, err)
+	}
+}
+
+func TestBlockedSecondaryDoesNotStrandMasterOnFullOutbox(t *testing.T) {
+	ctx := t.Context()
+	c, err := startWithLimits(ctx, testConfig(), store.Config{MaxBytes: 12 << 10}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	// A2 owns bucket 0 while B0 still holds bucket 1. Each store has room
+	// for one value. The next import on A2 will require an eviction.
+	release := make(chan struct{})
+	c.groups["a2"] = &heldImport{Group: c.groups["a2"], bucket: 1, release: release}
+	c.groups["b2"] = &rejectFinalImport{Group: c.groups["b2"], once: status.Error(codes.PermissionDenied, "import refused")}
+	x, y := keyIn(0), keyIn(1)
+	value := string(make([]byte, 8192))
+	rev := put(t, c.client("a"), y, value, nil)
+	eventually(t, func() bool {
+		got, err := c.client("b").Get(ctx, &pb.GetRequest{Key: y})
+		return err == nil && got.Rev == rev
+	})
+	id := addShard(t, c, "2")
+	regions := func() map[string]*spb.RegionProgress {
+		op, err := c.GetOperation(ctx, &spb.GetOperationRequest{OperationId: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return op.Regions
+	}
+	eventually(t, func() bool {
+		p := regions()
+		return p["b"].Phase == "BLOCKED" && p["a"].Completed == 1
+	})
+	if reason := regions()["b"].Reason; !strings.HasPrefix(reason, "IMPORT:") {
+		t.Fatalf("cleanup masked the rejected import: %s", reason)
+	}
+	// B0 cannot ACK x until B resumes. A2 cannot evict x until that ACK.
+	put(t, c.client("a"), x, value, nil)
+	close(release)
+	eventually(t, func() bool { return regions()["a"].Phase == "BLOCKED" })
+	if op, err := c.AddShard(ctx, &spb.AddShardRequest{ShardId: "2"}); err != nil || op.Id != id {
+		t.Fatalf("resume: %v %v", op, err)
+	}
+	waitDone(t, c, id)
+	for _, region := range []string{"a", "b"} {
+		eventually(t, func() bool {
+			got, err := c.client(region).Get(ctx, &pb.GetRequest{Key: y})
+			return err == nil && got.Rev == rev && got.GetServedBy().GetInstance() == region+"2"
+		})
+	}
+}
+
+type rejectFinalStep struct {
+	Group
+	step     spb.Control_Step
+	transfer uint64
+}
+
+func (g *rejectFinalStep) ApplyBucket(ctx context.Context, cmd *spb.Command) (*spb.Result, error) {
+	if c := cmd.GetControl(); c.GetStep() == g.step && c.Transfer.Bucket == 0 {
+		if g.transfer == 0 {
+			g.transfer = c.Transfer.Id
+			return nil, status.Errorf(codes.FailedPrecondition, "%s refused", g.step)
+		}
+		if g.transfer != c.Transfer.Id {
+			return nil, fenced
+		}
+	}
+	return g.Group.ApplyBucket(ctx, cmd)
+}
+
+func TestResumeRemovalKeepsWritesAfterCommit(t *testing.T) {
+	base := testCluster(t, testConfig())
+	db := &testState{revision: 1}
+	base.groups["a2"] = &rejectFinalStep{Group: base.groups["a2"], step: spb.Control_CLEANUP}
+	c := persistentController(t, base, db)
+	waitDone(t, c, addShard(t, c, "2"))
+	key := keyIn(0)
+	before := put(t, c.client("a"), key, "before", nil)
+	req := &spb.RemoveShardRequest{ShardId: "2"}
+	op, err := c.RemoveShard(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, func() bool {
+		got, err := c.GetOperation(t.Context(), &spb.GetOperationRequest{OperationId: op.Id})
+		return err == nil && got.Regions["a"].Phase == "BLOCKED" && got.Regions["b"].Phase == "BLOCKED"
+	})
+	route := c.topology.Load().Current["a"].Buckets[0]
+	if route.GroupId != "a0" {
+		t.Fatal("forced failure did not happen after cutover")
+	}
+	after := put(t, c.client("a"), key, "after", &before)
+	c.Close()
+	c = persistentController(t, base, db)
+	resumed, err := c.RemoveShard(t.Context(), req)
+	if err != nil || resumed.Id != op.Id {
+		t.Fatalf("resume: %v, %v", resumed, err)
+	}
+	waitDone(t, c, op.Id)
+	if !proto.Equal(route, c.topology.Load().Current["a"].Buckets[0]) {
+		t.Fatal("retry switched an already committed bucket twice")
+	}
+	// The long-lived senders belong to base. Simulate their first config
+	// pull from the recovered coordinator after operating on a stale map.
+	base.topology.Store(c.topology.Load())
+	for _, region := range []string{"a", "b"} {
+		eventually(t, func() bool {
+			v, err := c.client(region).Get(t.Context(), &pb.GetRequest{Key: key})
+			return err == nil && v.Rev == after && string(v.Data) == "after"
+		})
+	}
+}
+
+type unavailableInspect struct {
+	Group
+	offline atomic.Bool
+}
+
+func (g *unavailableInspect) Inspect(ctx context.Context) (*spb.Group, error) {
+	if g.offline.Load() {
+		return nil, status.Error(codes.Unavailable, "b0 unavailable")
+	}
+	return g.Group.Inspect(ctx)
+}
+
+func TestResumeOwnerDespiteUnrelatedOutage(t *testing.T) {
+	for _, step := range []spb.Control_Step{spb.Control_ACTIVATE, spb.Control_RESUME} {
+		t.Run(step.String(), func(t *testing.T) { testResumeOwner(t, step) })
+	}
+}
+
+func testResumeOwner(t *testing.T, step spb.Control_Step) {
+	ctx := t.Context()
+	base := testCluster(t, testConfig())
+	db := &testState{revision: 1}
+	b0 := &unavailableInspect{Group: base.groups["b0"]}
+	base.groups["b0"] = b0
+	owner := "a3"
+	if step == spb.Control_RESUME {
+		// Fail after SEAL but before the new owner has been published.
+		owner = "a2"
+		base.groups["a3"] = &rejectFinalImport{Group: base.groups["a3"], once: status.Error(codes.PermissionDenied, "import refused")}
+	}
+	base.groups[owner] = &rejectFinalStep{Group: base.groups[owner], step: step}
+	c := persistentController(t, base, db)
+	waitDone(t, c, addShard(t, c, "2"))
+	base.topology.Store(c.topology.Load())
+	key := keyIn(0)
+	before := put(t, c.client("a"), key, "before", nil)
+	id := addShard(t, c, "3")
+	blocked := func() bool {
+		op, err := c.GetOperation(ctx, &spb.GetOperationRequest{OperationId: id})
+		return err == nil && op.Status == "BLOCKED" && op.Regions["a"].Phase == "BLOCKED" && op.Regions["b"].Phase == "BLOCKED"
+	}
+	eventually(t, blocked)
+	committed := c.topology.Load()
+	if got := committed.Current["a"].Buckets[0].GroupId; got != owner {
+		t.Fatalf("durable owner = %s, want %s", got, owner)
+	}
+	if _, err := c.client("a").Get(ctx, &pb.GetRequest{Key: key}); !errors.Is(err, switching) {
+		t.Fatalf("bucket was not fenced: %v", err)
+	}
+	c.Close()
+	b0.offline.Store(true)
+	c = persistentController(t, base, db)
+	req := &spb.AddShardRequest{ShardId: "3"}
+	if op, err := c.AddShard(ctx, req); err != nil || op.Id != id || op.Status != "BLOCKED" {
+		t.Fatalf("resume pending transfers: %v, %v", op, err)
+	}
+	eventually(t, blocked)
+	got, err := c.client("a").Get(ctx, &pb.GetRequest{Key: key})
+	if err != nil || got.Rev != before || string(got.Data) != "before" || got.GetServedBy().GetInstance() != owner {
+		t.Fatalf("expected %s to serve the original value: %v, %v", owner, got, err)
+	}
+	after := put(t, c.client("a"), key, "after", &before)
+	if _, err := c.AddShard(ctx, req); status.Code(err) != codes.Unavailable || !proto.Equal(committed, c.topology.Load()) {
+		t.Fatalf("continued plan with b0 offline: %v", err)
+	}
+	b0.offline.Store(false)
+	if op, err := c.AddShard(ctx, req); err != nil || op.Id != id {
+		t.Fatalf("resume plan: %v, %v", op, err)
+	}
+	waitDone(t, c, id)
+	if got, err := c.client("a").Get(ctx, &pb.GetRequest{Key: key}); err != nil || got.Rev != after {
+		t.Fatalf("lost write during recovery: %v, %v", got, err)
 	}
 }
 

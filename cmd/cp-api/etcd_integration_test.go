@@ -25,11 +25,13 @@ import (
 	"time"
 
 	controlplanev1 "github.com/OraCache/oracache/gen/controlplane/v1"
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/internal/cpapi"
 	"github.com/OraCache/oracache/internal/cpconfig"
 	"github.com/OraCache/oracache/internal/cpconfig/cpconfigtest"
 	"github.com/OraCache/oracache/internal/cpmetrics"
 	"github.com/OraCache/oracache/internal/gateway"
+	"github.com/OraCache/oracache/internal/node"
 	"github.com/OraCache/oracache/internal/partition"
 	"github.com/OraCache/oracache/internal/statestore"
 	"google.golang.org/grpc"
@@ -168,6 +170,17 @@ func TestEtcdControlPlane(t *testing.T) {
 		if err != nil || !proto.Equal(before.Topology, after.GetTopology()) {
 			t.Fatalf("topology changed on restart: %v %v", after, err)
 		}
+	})
+	t.Run("bucket_ninth_shard_restart", func(t *testing.T) {
+		opts := options
+		opts.prefix = "/ninth"
+		opts.nodeTTL = 30 * time.Second
+		testNinthShard(t, opts)
+	})
+	t.Run("bucket_learner_elected_after_admission", func(t *testing.T) {
+		opts := options
+		opts.prefix = "/new-leader"
+		testAdmittedLearner(t, opts)
 	})
 	t.Run("bucket_coordinator_takeover", func(t *testing.T) {
 		options.prefix = "/takeover"
@@ -731,13 +744,19 @@ func openTestStore(t *testing.T, options storeOptions) (statestore.Store, uint64
 
 func startTestCP(t *testing.T, store statestore.Store) (controlplanev1.ControlPlaneAPIClient, *cpapi.Server, func()) {
 	t.Helper()
+	conn, api, stop := startTestCPConn(t, store, "127.0.0.1:0")
+	return controlplanev1.NewControlPlaneAPIClient(conn), api, stop
+}
+
+func startTestCPConn(t *testing.T, store statestore.Store, addr string) (*grpc.ClientConn, *cpapi.Server, func()) {
+	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	server, api, err := newServer(t.Context(), store, logger, cpapi.WithNodeTTL(integrationNodeTTL))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(api.Close)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -755,7 +774,161 @@ func startTestCP(t *testing.T, store statestore.Store) (controlplanev1.ControlPl
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	return controlplanev1.NewControlPlaneAPIClient(conn), api, stop
+	return conn, api, stop
+}
+
+// The first post-admission heartbeat may come from a newly promoted voter.
+// Reopen etcd before it arrives to rule out reliance on CP discovery state.
+func testAdmittedLearner(t *testing.T, opts storeOptions) {
+	ctx := t.Context()
+	store, _, closeStore := openTestStore(t, opts)
+	cfg := &cpconfig.Config{
+		Revision: 1, PartitionCount: 1, BucketCount: partition.DefaultCount,
+		Regions:    []cpconfig.Region{{ID: "eu", Role: cpconfig.RegionRoleMaster}},
+		Nodes:      []cpconfig.Node{{ID: "n0", Region: "eu", Address: "n0:7000"}},
+		Partitions: []cpconfig.PartitionAssignment{{Region: "eu", GroupID: "eu0", LeaderNodeID: "n0", ReplicaNodeIDs: []string{"n0"}}},
+	}
+	publishConfig(t, store, cfg)
+	state := store.(*statestore.EtcdStore)
+	_, prev, err := state.LoadShards(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Revision, cfg.PartitionCount = 2, 2
+	cfg.Nodes = append(cfg.Nodes, cpconfig.Node{ID: "n1", Region: "eu", Address: "n1:7000"})
+	cfg.Partitions = append(cfg.Partitions, cpconfig.PartitionAssignment{
+		AddedRevision: 2, PartitionID: 1, Region: "eu", GroupID: "eu1", LeaderNodeID: "n1", ReplicaNodeIDs: []string{"n1"},
+	})
+	m := cpconfig.GroupMembership{Region: "eu", GroupID: "eu1", PartitionID: 1, Term: 2, Index: 3, ReporterID: 1,
+		Members: []cpconfig.GroupMember{
+			{PeerID: 1, NodeID: "n1", Address: "n1:7000", RaftAddress: "r1", Voter: true},
+			{PeerID: 2, NodeID: "n2", Address: "n2:7000", RaftAddress: "r2", Learner: true},
+		}}
+	cfg.Memberships = []cpconfig.GroupMembership{m}
+	if _, rev, err := state.AppendShard(ctx, prev, []byte("plan"), cfg); err != nil || rev == prev {
+		t.Fatalf("admission: revision %d, %v", rev, err)
+	}
+	closeStore()
+	reopened, _, _ := openTestStore(t, opts)
+	m.Members[1].Learner, m.Members[1].Voter = false, true
+	m.Term, m.Index, m.ReporterID = 3, 4, 2
+	for _, revision := range []uint64{1, 2} {
+		_, err := reopened.UpsertHeartbeat(ctx, statestore.Heartbeat{
+			NodeID: "n2", Region: "eu", ConfigRevision: revision, ReceivedAt: time.Now(),
+			Partitions: []statestore.PartitionStatus{{PartitionID: 1, Role: statestore.RaftRoleLeader, Ready: true, Term: m.Term, Membership: &m}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		view, err := reopened.LiveConfig(ctx, time.Now(), opts.nodeTTL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, ok := view.Config.Assignment("eu", 1)
+		if !ok || a.ObservedTerm != m.Term || a.Ready != (revision == 2) || a.Ready && a.LeaderNodeID != "n2" {
+			t.Fatalf("promoted leader at catalog revision %d: %+v", revision, a)
+		}
+	}
+}
+
+// Start with a single catalog entry. All subsequent groups are new to CP.
+// No node restarts or manual heartbeat injection during the takeover.
+func testNinthShard(t *testing.T, opts storeOptions) {
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Second)
+	defer cancel()
+	store, _, _ := openTestStore(t, opts)
+	listen := func() net.Listener {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = lis.Close() })
+		return lis
+	}
+	var conn *grpc.ClientConn
+	var api *cpapi.Server
+	var stop func()
+	for i := range uint32(9) {
+		rpc, raft := listen(), listen()
+		id := strconv.Itoa(int(i))
+		group, member := "eu-"+id, "node-"+id
+		peer := node.Peer{ID: 1, NodeID: member, ClientAddr: rpc.Addr().String(), RaftURL: "http://" + raft.Addr().String() + "/raft"}
+		if i == 0 {
+			publishConfig(t, store, &cpconfig.Config{
+				Revision: 1, PartitionCount: 1, BucketCount: partition.DefaultCount,
+				Regions:    []cpconfig.Region{{ID: "eu", Role: cpconfig.RegionRoleMaster}},
+				Nodes:      []cpconfig.Node{{ID: member, Region: "eu", Address: peer.ClientAddr, RaftAddress: peer.RaftURL}},
+				Partitions: []cpconfig.PartitionAssignment{{Region: "eu", GroupID: group, LeaderNodeID: member, ReplicaNodeIDs: []string{member}}},
+			})
+			conn, api, stop = startTestCPConn(t, store, "127.0.0.1:0")
+		}
+		n, err := node.New(node.Config{
+			NodeID: member, Region: "eu", ShardID: i, GroupID: group, PeerID: 1, Peers: []node.Peer{peer},
+			BucketRouting: true, GRPCListener: rpc, RaftListener: raft, CPAddr: conn.Target(),
+			TickInterval: 10 * time.Millisecond, ElectionTicks: 10, HeartbeatInterval: 300 * time.Millisecond,
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- n.Run(ctx) }()
+		t.Cleanup(func() {
+			n.Close()
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		})
+		if i == 0 {
+			continue
+		}
+		admin := spb.NewShardAdminClient(conn)
+		req := &spb.AddShardRequest{ShardId: id, RaftGroupIdsByRegion: map[string]string{"eu": group}}
+		if i == 8 {
+			req.RaftGroupIdsByRegion = nil // Add without listing candidates first.
+		}
+		var op *spb.Operation
+		eventually(t, 12*time.Second, func() bool {
+			op, err = admin.AddShard(ctx, req)
+			if err != nil && status.Code(err) != codes.Unavailable {
+				t.Fatal(err)
+			}
+			return err == nil
+		})
+		if i == 8 {
+			stop()
+			api.Close()
+			next, _, _ := openTestStore(t, opts)
+			conn, _, _ = startTestCPConn(t, next, conn.Target())
+			admin = spb.NewShardAdminClient(conn)
+			if _, err := admin.AddShard(ctx, req); status.Code(err) != codes.AlreadyExists {
+				t.Fatalf("admitted the same groups twice: %v", err)
+			}
+		}
+		eventually(t, 20*time.Second, func() bool {
+			result, err := admin.GetOperation(ctx, &spb.GetOperationRequest{OperationId: op.Id})
+			if err != nil || result.Status == "BLOCKED" {
+				t.Fatalf("operation %s after admission: %v, %v", op.Id, result, err)
+			}
+			return result.Status == "DONE"
+		})
+	}
+	view, err := controlplanev1.NewControlPlaneAPIClient(conn).GetConfig(ctx, &controlplanev1.GetConfigRequest{
+		Kind: controlplanev1.AgentKind_AGENT_KIND_GATEWAY, NodeId: "gw",
+	})
+	if err != nil || view.Revision != 9 || view.GetConfig().GetPartitionCount() != 9 {
+		t.Fatalf("ninth shard missing: %v, %v", view, err)
+	}
+	counts := make(map[string]int)
+	for id, r := range view.Topology.Current["eu"].Buckets {
+		if r.ShardId != view.Topology.Target[id] || r.GroupId != "eu-"+r.ShardId {
+			t.Fatalf("bucket %d has inconsistent placement: %v", id, r)
+		}
+		counts[r.ShardId]++
+	}
+	if len(counts) != 9 || counts["8"] != 14 {
+		t.Fatalf("unexpected placement: %v", counts)
+	}
 }
 
 func publishConfig(t *testing.T, store statestore.Store, config *cpconfig.Config) {

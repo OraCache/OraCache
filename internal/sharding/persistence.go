@@ -26,6 +26,10 @@ type Persistence interface {
 	SaveShards(context.Context, int64, []byte) ([]byte, int64, error)
 }
 
+// PublishShard commits the extended catalog and its first plan in one CAS.
+// A return at the original revision means a competing catalog update won.
+type PublishShard func(context.Context, int64, []byte) ([]byte, int64, error)
+
 // Only metadata lives here. Images and journals belong to the Raft groups.
 // A transfer and its bucket owner must always be read and written together.
 type snapshot struct {
@@ -73,7 +77,7 @@ func (c *Cluster) restore(top *spb.Topology) error {
 	if err != nil {
 		return err
 	}
-	if err := c.persist(c.ctx, rev, data); err != nil {
+	if err := c.persist(c.ctx, rev, data, store.SaveShards); err != nil {
 		return fmt.Errorf("claim sharding state: %w", err)
 	}
 	c.topology.Store(top)
@@ -210,8 +214,19 @@ func operationByID(ops map[string]*spb.Operation, id string) (*spb.Operation, er
 // save runs under lockChange. Only the encoded snapshot must stay immutable
 // while etcd is responding. Keep progress updates and aborts independent.
 func (c *Cluster) save(ctx context.Context, top *spb.Topology) error {
+	return c.savePlan(ctx, top, nil)
+}
+
+func (c *Cluster) savePlan(ctx context.Context, top *spb.Topology, publish PublishShard) error {
 	if c.cfg.Persistence == nil {
+		if publish != nil {
+			_, _, err := publish(ctx, 0, nil)
+			return err
+		}
 		return nil
+	}
+	if publish == nil {
+		publish = c.cfg.Persistence.SaveShards
 	}
 	data, err := c.encode(top)
 	if err != nil {
@@ -219,7 +234,7 @@ func (c *Cluster) save(ctx context.Context, top *spb.Topology) error {
 	}
 	c.saving = true
 	c.mu.Unlock()
-	err = c.persist(ctx, c.revision.Load(), data)
+	err = c.persist(ctx, c.revision.Load(), data, publish)
 	c.mu.Lock()
 	c.saving = false
 	return err
@@ -228,7 +243,7 @@ func (c *Cluster) save(ctx context.Context, top *spb.Topology) error {
 // A read at prev cannot rule out a delayed write. Claims and updates retry
 // the same CAS until a different revision proves which snapshot won. After
 // a request deadline the previous snapshot competes at that same revision.
-func (c *Cluster) persist(ctx context.Context, prev int64, data []byte) error {
+func (c *Cluster) persist(ctx context.Context, prev int64, data []byte, publish PublishShard) error {
 	store := c.cfg.Persistence
 	if err := ctx.Err(); err != nil {
 		return status.FromContextError(err).Err()
@@ -239,8 +254,10 @@ func (c *Cluster) persist(ctx context.Context, prev int64, data []byte) error {
 		call, want := ctx, data
 		if ctx.Err() != nil {
 			call, want = c.ctx, c.saved
+			// A deadline fallback must never append the proposed groups.
+			publish = store.SaveShards
 		}
-		got, rev, err := store.SaveShards(call, prev, want)
+		got, rev, err := publish(call, prev, want)
 		if err != nil {
 			// Only a definite refusal of the first attempt rules out a write.
 			if !uncertain && rejected(err) {
@@ -264,6 +281,8 @@ func (c *Cluster) persist(ctx context.Context, prev int64, data []byte) error {
 			}
 		}
 		switch {
+		case rev == prev:
+			return status.Error(codes.Aborted, "catalog changed during shard admission")
 		case bytes.Equal(got, data):
 			c.saved = got
 			c.revision.Store(rev)

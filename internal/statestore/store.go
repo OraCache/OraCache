@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"time"
 
 	"github.com/OraCache/oracache/internal/cpconfig"
@@ -18,6 +19,12 @@ import (
 // отображает его в gRPC InvalidArgument.
 var ErrInvalidHeartbeat = errors.New("oracache/statestore: invalid heartbeat")
 var ErrMembershipConflict = errors.New("oracache/statestore: conflicting raft membership")
+
+// ShardPublisher commits the new assignments, their leader-reported
+// memberships and the first plan together. Only voters enter the catalog.
+type ShardPublisher interface {
+	AppendShard(ctx context.Context, prev int64, data []byte, next *cpconfig.Config) ([]byte, int64, error)
+}
 
 // RaftRole — локальная роль partition-группы. Она никогда не является глобальной
 // ролью для всех регионов.
@@ -169,6 +176,39 @@ func ValidateHeartbeat(h Heartbeat) error {
 	return nil
 }
 
+// Split the candidate reports from the bootstrap catalog. Keep learners in
+// the applied membership so a promoted learner can report the next election
+// even if no former voter has sent a heartbeat since admission.
+func prepareShardAppend(old, next *cpconfig.Config, current map[groupKey]cpconfig.GroupMembership) (*cpconfig.Config, map[groupKey]cpconfig.GroupMembership, error) {
+	if err := next.Validate(); err != nil {
+		return nil, nil, err
+	}
+	if old == nil || old.BucketCount == 0 || next.PartitionCount != old.PartitionCount+1 ||
+		len(next.Nodes) <= len(old.Nodes) || len(next.Partitions) != len(old.Partitions)+len(old.Regions) ||
+		len(next.Memberships) != len(old.Memberships)+len(old.Regions) {
+		return nil, nil, cpconfig.ErrInvalidConfig
+	}
+	catalog := *next
+	catalog.Memberships = next.Memberships[:len(old.Memberships)]
+	prefix := catalog
+	prefix.Revision, prefix.PartitionCount = old.Revision, old.PartitionCount
+	prefix.Nodes = prefix.Nodes[:len(old.Nodes)]
+	prefix.Partitions = prefix.Partitions[:len(old.Partitions)]
+	if !reflect.DeepEqual(old.Clone(), prefix.Clone()) {
+		return nil, nil, cpconfig.ErrInvalidConfig
+	}
+	memberships := maps.Clone(current)
+	for _, m := range next.Memberships[len(old.Memberships):] {
+		a, ok := catalog.Assignment(m.Region, m.PartitionID)
+		if !ok || m.PartitionID != old.PartitionCount || a.AddedRevision != next.Revision || a.GroupID != m.GroupID || m.Joint {
+			return nil, nil, cpconfig.ErrInvalidConfig
+		}
+		m.Confirmed = false
+		memberships[groupKey{m.Region, m.PartitionID}] = m.Clone()
+	}
+	return &catalog, memberships, nil
+}
+
 func validateConfigTransition(current Snapshot, next *cpconfig.Config) error {
 	if current.Config == nil {
 		return nil
@@ -179,12 +219,17 @@ func validateConfigTransition(current Snapshot, next *cpconfig.Config) error {
 	if next.PartitionCount != current.Config.PartitionCount {
 		return fmt.Errorf("%w: have %d, got %d", cpconfig.ErrPartitionCountChanged, current.Config.PartitionCount, next.PartitionCount)
 	}
-	// The coordinator is bound to the prepared groups at bootstrap. Voters
-	// and addresses may change, but a new catalog cannot inherit their data.
+	// Only AppendShard can grow the catalog. Bootstrap ownership and group
+	// IDs stay fixed even when voters or addresses change.
 	if next.InitialShards != current.Config.InitialShards || next.BucketCount != current.Config.BucketCount || next.BucketCount != 0 &&
 		(next.MasterRegion() != current.Config.MasterRegion() ||
 			!maps.EqualFunc(next.GroupsByShard(), current.Config.GroupsByShard(), maps.Equal[map[string]string, map[string]string])) {
 		return fmt.Errorf("%w: bucket routing and prepared group IDs are immutable", cpconfig.ErrInvalidConfig)
+	}
+	for _, a := range next.Partitions {
+		if old, _ := current.Config.Assignment(a.Region, a.PartitionID); a.AddedRevision != old.AddedRevision {
+			return fmt.Errorf("%w: shard admission revision is immutable", cpconfig.ErrInvalidConfig)
+		}
 	}
 	return nil
 }

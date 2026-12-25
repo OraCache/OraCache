@@ -18,11 +18,19 @@ type attempt struct {
 	transfer *spb.Transfer
 }
 
+var peerBlocked = status.Error(codes.FailedPrecondition, "another region is blocked")
+
 func (c *Cluster) begin(region string, id uint32) (*attempt, error) {
 	if err := c.lockChange(c.ctx); err != nil {
 		return nil, err
 	}
 	defer c.unlockChange()
+	// A blocked peer may be the only region that can drain our outbox.
+	// Park between attempts, after RESUME/DISCARD or ACTIVATE/CLEANUP.
+	// Recovery of a pending transfer always runs before this check.
+	if c.active.Status == "BLOCKED" {
+		return nil, peerBlocked
+	}
 	top := c.topology.Load()
 	src := top.Current[region].Buckets[id]
 	shard := top.Target[id]
@@ -42,11 +50,13 @@ func (c *Cluster) begin(region string, id uint32) (*attempt, error) {
 	return a, nil
 }
 
-func (c *Cluster) phase(a *attempt, phase string) {
+func (c *Cluster) phase(a *attempt, phase string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	p := c.active.Regions[a.region]
+	previous := p.Phase
 	p.Phase, p.Reason = phase, ""
+	return previous
 }
 
 // Regions follow the same ordered list. A secondary can copy concurrently
@@ -97,6 +107,12 @@ func (c *Cluster) startRegions() {
 
 func (c *Cluster) runRegion(op *spb.Operation, region string, moves []uint32, pending *spb.Transfer) {
 	p := op.Regions[region]
+	// A partial resume may have a preflight failure in every region. Keep
+	// that reason when the pending transfer finishes and BEGIN is denied.
+	var blockedReason string
+	if p.Phase == "PLANNED" && pending != nil {
+		blockedReason = p.Reason
+	}
 	for _, id := range moves {
 		err := c.move(region, id, pending)
 		pending = nil
@@ -111,7 +127,13 @@ func (c *Cluster) runRegion(op *spb.Operation, region string, moves []uint32, pe
 			}
 		}
 		if err != nil {
-			p.Reason, p.Phase, op.Status = p.Phase+": "+err.Error(), "BLOCKED", "BLOCKED"
+			p.Reason = status.Convert(err).Message()
+			if err == peerBlocked && blockedReason != "" {
+				p.Reason = blockedReason
+			} else if err != peerBlocked {
+				p.Reason = p.Phase + ": " + p.Reason
+			}
+			p.Phase, op.Status = "BLOCKED", "BLOCKED"
 			c.saveProgress(op, p)
 			c.unlockChange()
 			return
@@ -167,7 +189,11 @@ func (c *Cluster) command(ctx context.Context, a *attempt, step spb.Control_Step
 	case spb.Control_IMPORT, spb.Control_ACTIVATE, spb.Control_DISCARD:
 		group = t.To.GroupId
 	}
-	return c.groups[group].ApplyBucket(ctx, controlCommand(t, step, j, pos))
+	out, err := c.groups[group].ApplyBucket(ctx, controlCommand(t, step, j, pos))
+	if err != nil {
+		c.phase(a, step.String())
+	}
+	return out, err
 }
 
 func (c *Cluster) copy(a *attempt) error {
@@ -356,7 +382,7 @@ func (c *Cluster) move(region string, id uint32, pending *spb.Transfer) error {
 			return c.finalize(a, spb.Control_CLEANUP)
 		}
 
-		c.phase(a, "RESUMING")
+		failedAt := c.phase(a, "RESUMING")
 		if err := c.finalize(a, spb.Control_RESUME); err != nil {
 			return err
 		}
@@ -364,8 +390,15 @@ func (c *Cluster) move(region string, id uint32, pending *spb.Transfer) error {
 		if err := c.finalize(a, spb.Control_DISCARD); err != nil {
 			return err
 		}
+		// Both sides have acknowledged the abort. No recovery work remains
+		// for this transfer, even if the next BEGIN is blocked.
+		c.mu.Lock()
+		delete(c.transfers, region)
+		c.mu.Unlock()
 		if !transient(err) && !errors.Is(err, expired) && !errors.Is(err, behind) &&
 			!errors.Is(err, waitForReceipts) && !errors.Is(err, waitForEvictions) && !errors.Is(err, waitForOutbox) {
+			// Successful cleanup must not hide the step that actually failed.
+			c.phase(a, failedAt)
 			return err
 		}
 		c.retry(a, "ABORTED", err)
