@@ -45,6 +45,7 @@ const (
 	opExpireIdempotency
 	opBucketQuery
 	opBucketCommand
+	opBucketGet
 )
 
 // A versioned 18-byte header precedes the unmodified protobuf request:
@@ -148,7 +149,7 @@ func decodeRequest(op operation, data []byte) (proto.Message, error) {
 		message = &spb.TouchBatchRequest{}
 	case opExpire:
 		message = &spb.ExpireRequest{}
-	case opBucketQuery:
+	case opBucketQuery, opBucketGet:
 		message = &bpb.Query{}
 	case opBucketCommand:
 		message = &bpb.Command{}
@@ -157,6 +158,9 @@ func decodeRequest(op operation, data []byte) (proto.Message, error) {
 	}
 	if err := proto.Unmarshal(data, message); err != nil {
 		return nil, err
+	}
+	if op == opBucketGet && message.(*bpb.Query).GetGet() == nil {
+		return nil, status.Error(codes.InvalidArgument, "expected bucket Get")
 	}
 	return message, validateRequest(message)
 }
