@@ -78,7 +78,9 @@ type Config struct {
 	// and can extend the incoming stream budget beyond 60*SendTimeout.
 	SnapshotSendTimeout time.Duration
 	MaxPending          int
-	MaxCommandBytes     int
+	// BoundedReplication limits outstanding appends and leaves queue space for heartbeats.
+	BoundedReplication bool
+	MaxCommandBytes    int
 	// MaxWireBytes bounds an incoming Raft message, including snapshots. Zero selects the default.
 	MaxWireBytes int64
 	// IdempotencyPolicy identifies the opt-in v1 settings shared by all members.
@@ -114,6 +116,13 @@ func (c Config) retained() uint64 {
 		return *c.RetainEntries
 	}
 	return DefaultRetainEntries
+}
+
+func (c Config) peerQueueSize() int {
+	if c.BoundedReplication {
+		return 32
+	}
+	return 8
 }
 
 func (c Config) normalized() (Config, error) {
