@@ -444,21 +444,34 @@ func TestPullConfigErrorsKeepLastKnownGood(t *testing.T) {
 	}
 }
 
-func TestPullConfigIgnoresEqualRevision(t *testing.T) {
+func TestPullConfigUpdatesVotersAtEqualRevision(t *testing.T) {
 	t.Parallel()
 	holder := cpconfig.NewHolder()
 	if err := holder.Apply(cpconfigtest.Config(3)); err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
-	client := &fakeClient{configFn: func(context.Context, *controlplanev1.GetConfigRequest) (*controlplanev1.GetConfigResponse, error) {
-		return &controlplanev1.GetConfigResponse{Revision: 3}, nil
-	}}
+	before := holder.Current()
+	client := &fakeClient{}
 	agent, _ := newTestAgent(t, client, holder)
-	if err := agent.pullConfig(context.Background()); err != nil {
-		t.Fatalf("pullConfig: %v", err)
+	for _, addr := range []string{"before:1234", "after:1234"} {
+		client.configFn = func(context.Context, *controlplanev1.GetConfigRequest) (*controlplanev1.GetConfigResponse, error) {
+			return &controlplanev1.GetConfigResponse{Revision: 3, ReplicationTargets: map[string]*controlplanev1.ReplicationTargets{
+				"us-0": {Addresses: []string{addr}},
+			}}, nil
+		}
+		if err := agent.pullConfig(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if got := agent.ReplicationTargets("us-0").GetAddresses(); len(got) != 1 || got[0] != addr || agent.Config() != before {
+			t.Fatalf("expected new voters and unchanged catalog, got %v", got)
+		}
 	}
-	if agent.Revision() != 3 {
-		t.Fatalf("revision = %d, want 3", agent.Revision())
+	client.configFn = func(context.Context, *controlplanev1.GetConfigRequest) (*controlplanev1.GetConfigResponse, error) {
+		return nil, errors.New("CP unavailable")
+	}
+	err := agent.pullConfig(t.Context())
+	if got := agent.ReplicationTargets("us-0").GetAddresses(); err == nil || len(got) != 1 || got[0] != "after:1234" {
+		t.Fatal("lost the latest voter addresses during CP outage")
 	}
 }
 

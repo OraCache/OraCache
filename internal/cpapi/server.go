@@ -98,6 +98,7 @@ func WithNodeTTL(ttl time.Duration) Option {
 type Server struct {
 	controlplanev1.UnimplementedControlPlaneAPIServer
 
+	shards            *shardAdmin
 	store             statestore.Store
 	clock             Clock
 	log               *slog.Logger
@@ -141,7 +142,8 @@ func (s *Server) Metrics() *cpmetrics.Metrics { return s.metrics }
 func (s *Server) heartbeatAges(ctx context.Context) ([]cpmetrics.GaugeSample, error) {
 	receipts, err := s.store.HeartbeatReceipts(ctx)
 	if err != nil {
-		return nil, err
+		s.log.WarnContext(ctx, "heartbeat age collection failed", "error", err)
+		return nil, nil // Keep the process-local RPC outcome metrics available.
 	}
 	now := s.clock.Now()
 	samples := make([]cpmetrics.GaugeSample, 0, len(receipts))
@@ -299,10 +301,18 @@ func (s *Server) GetConfig(ctx context.Context, req *controlplanev1.GetConfigReq
 		err       error
 		warmingUp bool
 	)
-	// gateway := req.GetKind() == controlplanev1.AgentKind_AGENT_KIND_GATEWAY
-	now := s.clock.Now()
-	snapshot, err = s.store.LiveConfig(ctx, now.UTC(), s.nodeTTL)
-	warmingUp = snapshot.MissingReplicaHeartbeats && now.Before(s.startedAt.Add(s.nodeTTL))
+	gateway := req.GetKind() == controlplanev1.AgentKind_AGENT_KIND_GATEWAY
+	// Bucket senders need the full bootstrap placement until the remote
+	// group reports its voters. A partial live view can omit its leader.
+	hasController := s.shards != nil && s.shards.controller != nil
+	bucketStorage := !gateway && hasController
+	if bucketStorage {
+		snapshot, err = s.store.Config(ctx)
+	} else {
+		now := s.clock.Now()
+		snapshot, err = s.store.LiveConfig(ctx, now.UTC(), s.nodeTTL)
+		warmingUp = snapshot.MissingReplicaHeartbeats && now.Before(s.startedAt.Add(s.nodeTTL))
+	}
 	if err != nil {
 		s.metrics.ConfigPull(cpmetrics.PullError)
 		s.log.ErrorContext(ctx, "store config failed", "node_id", req.GetNodeId(), "error", err)
@@ -327,14 +337,28 @@ func (s *Server) GetConfig(ctx context.Context, req *controlplanev1.GetConfigReq
 		)
 		return nil, status.Error(codes.Internal, "config snapshot is inconsistent")
 	}
-	if req.GetKnownRevision() == snapshot.Revision && warmingUp {
+	// A catalog can be published after this process started with an empty
+	// store. Clients interpret a missing map as fixed partition routing.
+	if snapshot.Config.BucketCount != 0 && !hasController {
+		s.metrics.ConfigPull(cpmetrics.PullError)
+		return nil, status.Error(codes.Unavailable, "bucket map unavailable because this CP started without the bucket catalog")
+	}
+	response := &controlplanev1.GetConfigResponse{Revision: snapshot.Revision}
+	if !gateway {
+		response.ReplicationTargets = replicationTargets(snapshot)
+	}
+	if hasController {
+		response.Topology, err = s.shards.controller.GetConfig(ctx, nil)
+		if err != nil {
+			s.metrics.ConfigPull(cpmetrics.PullError)
+			return nil, err
+		}
+	}
+	if req.GetKnownRevision() == snapshot.Revision && (warmingUp || bucketStorage) {
 		s.metrics.ConfigPull(cpmetrics.PullUnchanged)
-		return &controlplanev1.GetConfigResponse{Revision: snapshot.Revision}, nil
+		return response, nil
 	}
-	response := &controlplanev1.GetConfigResponse{
-		Revision: snapshot.Revision,
-		Config:   snapshot.Config.ToProto(),
-	}
+	response.Config = snapshot.Config.ToProto()
 	s.metrics.ConfigPull(cpmetrics.PullServed)
 	s.metrics.SetConfigRevision(snapshot.Revision)
 	s.metrics.SetLiveNodes(countNodeStates(snapshot.Config))
@@ -345,6 +369,44 @@ func (s *Server) GetConfig(ctx context.Context, req *controlplanev1.GetConfigReq
 		"revision", response.Revision,
 	)
 	return response, nil
+}
+
+// The applied voter set survives an election. Use the reporting leader as
+// a hint and keep other voters reachable while CP is unavailable.
+func replicationTargets(snapshot statestore.Snapshot) map[string]*controlplanev1.ReplicationTargets {
+	cfg := snapshot.Config
+	master := cfg.MasterRegion()
+	targets := make(map[string]*controlplanev1.ReplicationTargets)
+	for _, m := range snapshot.AppliedMemberships {
+		if m.Region == master && cfg.BucketCount == 0 {
+			continue
+		}
+		a, ok := cfg.Assignment(m.Region, m.PartitionID)
+		if !ok || a.GroupID != m.GroupID {
+			continue
+		}
+		group := &controlplanev1.ReplicationTargets{}
+		for _, peer := range m.Members {
+			if !peer.Voter {
+				continue
+			}
+			n, ok := cfg.NodeByID(peer.NodeID)
+			// A bootstrap "dead" observation can predate this membership.
+			// Only draining is an explicit routing restriction in the catalog.
+			if ok && (n.Region != m.Region || n.State == cpconfig.NodeStateDraining) {
+				continue
+			}
+			group.Addresses = append(group.Addresses, peer.Address)
+			group.VoterNodeIds = append(group.VoterNodeIds, peer.NodeID)
+			if peer.PeerID == m.ReporterID {
+				last := len(group.Addresses) - 1
+				group.Addresses[0], group.Addresses[last] = group.Addresses[last], group.Addresses[0]
+				group.VoterNodeIds[0], group.VoterNodeIds[last] = group.VoterNodeIds[last], group.VoterNodeIds[0]
+			}
+		}
+		targets[m.GroupID] = group
+	}
+	return targets
 }
 
 // countNodeStates считает ноды по состояниям live-view для метрики.

@@ -367,6 +367,19 @@ func TestForwarderTimeoutIsHardCapAndCallerDeadlineStillApplies(t *testing.T) {
 	}
 }
 
+func TestEmptyBatchPutValidatesIdempotencyBeforeRouting(t *testing.T) {
+	f := &gateway.Forwarder{}
+	for _, key := range []string{"", "request-1"} {
+		_, err := f.BatchPut(t.Context(), &pb.BatchPutRequest{IdempotencyKey: &key})
+		if status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("empty batch with idempotency key %q: %v", key, err)
+		}
+	}
+	if out, err := f.BatchPut(t.Context(), &pb.BatchPutRequest{}); err != nil || out == nil || len(out.Items) != 0 {
+		t.Fatalf("empty unprotected batch: %v, %v", out, err)
+	}
+}
+
 func TestProtectedBatchRejectsDifferentPartitionsBeforeDial(t *testing.T) {
 	cfg := forwarderConfig()
 	cfg.PartitionCount = 2

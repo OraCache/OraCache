@@ -13,11 +13,11 @@ import (
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	rpb "github.com/OraCache/oracache/gen/replication/v1"
+	"github.com/OraCache/oracache/internal/mutation"
 	"github.com/OraCache/oracache/internal/replication"
 	"github.com/OraCache/oracache/internal/store"
 	"github.com/OraCache/oracache/internal/ttl"
 	"github.com/OraCache/oracache/shardraft"
-	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -44,13 +44,17 @@ type StateMachine struct {
 	reads              *ttl.Buffer
 	idempotency        map[string]idempotencyRecord
 	idempotencyBytes   int64
-	idempotencyMetrics *prometheus.CounterVec
+	observeIdempotency func(string)
 }
 
 var _ shardraft.StateMachine = (*StateMachine)(nil)
 
 // NewStateMachine wraps s. The store must be private to the Raft instance.
 func NewStateMachine(s *store.Store, replication *replication.State) *StateMachine {
+	return newStateMachine(s, replication, ttl.NewBuffer(ttl.DefaultBufferCapacity))
+}
+
+func newStateMachine(s *store.Store, replication *replication.State, reads *ttl.Buffer) *StateMachine {
 	pending := make(map[string]*atomic.Uint64)
 	paused := make(map[string]*atomic.Bool)
 	for _, target := range replication.Config().TargetRegions {
@@ -62,17 +66,25 @@ func NewStateMachine(s *store.Store, replication *replication.State) *StateMachi
 	return &StateMachine{s: s, replication: replication, outboxPending: pending, readPaused: paused,
 		readChanged: make(chan struct{}, 1),
 		snapshots:   make(map[string]preparedSnapshot), snapshotLimit: uint64(shardraft.DefaultMaxWireBytes),
-		reads: ttl.NewBuffer(ttl.DefaultBufferCapacity)}
+		reads: reads, observeIdempotency: func(string) {}}
 }
 
 func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOption) (*pb.GetResponse, error) {
+	return m.get(r, m.s.Peek)
+}
+
+func (m *StateMachine) GetBorrowed(_ context.Context, r *pb.GetRequest) (*pb.GetResponse, error) {
+	return m.get(r, m.s.PeekBorrowed)
+}
+
+func (m *StateMachine) get(r *pb.GetRequest, peek func(string, uint64) store.GetResult) (*pb.GetResponse, error) {
 	if m.importing != nil {
 		return nil, status.Error(codes.Unavailable, "replica is installing a replication snapshot")
 	}
 	if r.GetKey() == "" {
 		return nil, errEmptyKey
 	}
-	res := m.s.Peek(r.Key, r.Rev)
+	res := peek(r.Key, r.Rev)
 	switch res.Status {
 	case store.GetHit:
 		m.reads.Record(r.Key, res.Version.Rev)
@@ -92,31 +104,20 @@ func (m *StateMachine) put(r *pb.PutRequest, expiresAt int64) (*pb.PutResponse, 
 	if r.GetKey() == "" {
 		return nil, errEmptyKey
 	}
-	// Store itself retains even an oversized last entry. The Raft adapter must
-	// bound keys too, otherwise a single escaped key could exceed snapshot size.
-	if int64(len(r.Key))+int64(len(r.Data))+96 > m.s.Config().MaxBytes {
+	// Reject oversized keys before reserving replication capacity.
+	if store.SingleVersionBytes(r.Key, r.Data) > m.s.Config().MaxBytes {
 		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_TOO_LARGE}, nil
 	}
 	if err := m.replication.CanWrite(); err != nil {
 		return nil, err
 	}
-	var admit func([]string, []uint64, uint64) error
+	var admit func(store.PutPlan) error
 	if len(m.outboxPending) != 0 {
-		admit = func(evicted []string, trimmed []uint64, rev uint64) error {
-			return m.replication.EnqueuePut(r.Key, rev, r.Data, evicted, trimmed)
+		admit = func(p store.PutPlan) error {
+			return m.replication.EnqueuePut(r.Key, p.Rev, r.Data, p.Evicted, p.Trimmed)
 		}
 	}
-	var res store.PutResult
-	var err error
-	if expiresAt > 0 {
-		res, err = m.s.PutWithExpirationAndAdmission(
-			r.Key, r.Data, r.ExpectedRev, expiresAt, admit,
-		)
-	} else {
-		res, err = m.s.PutWithAdmission(
-			r.Key, r.Data, r.ExpectedRev, admit,
-		)
-	}
+	res, err := m.s.PutPlanned(r.Key, r.Data, r.ExpectedRev, expiresAt, admit)
 	if err != nil {
 		if errors.Is(err, store.ErrRevisionsExhausted) {
 			return nil, status.Error(codes.ResourceExhausted, err.Error())
@@ -136,7 +137,7 @@ func (m *StateMachine) put(r *pb.PutRequest, expiresAt int64) (*pb.PutResponse, 
 
 func (m *StateMachine) putTooLarge(r *pb.PutRequest) bool {
 	cfg := m.s.Config()
-	return len(r.Data) > cfg.MaxValueBytes || int64(len(r.Key))+int64(len(r.Data))+96 > cfg.MaxBytes
+	return len(r.Data) > cfg.MaxValueBytes || store.SingleVersionBytes(r.Key, r.Data) > cfg.MaxBytes
 }
 
 func (m *StateMachine) Delete(_ context.Context, r *pb.DeleteRequest, _ ...grpc.CallOption) (*pb.DeleteResponse, error) {
@@ -241,7 +242,8 @@ func (m *StateMachine) Restore(data []byte) error {
 	if err := json.Unmarshal(data, &c); err != nil {
 		return err
 	}
-	if len(c.Store) == 0 && c.Format >= 1 && c.Format <= 3 {
+	bare := len(c.Store) == 0
+	if bare && (c.Format == 1 || c.Format == 2 || c.Format == 4) {
 		// Store checkpoints are bare; only V1 was supported for a legacy
 		// upgrade into a replication-configured group.
 		if !m.replication.Configured() || c.Format == 1 {
@@ -250,7 +252,7 @@ func (m *StateMachine) Restore(data []byte) error {
 	} else if c.Format == 1 {
 		return fmt.Errorf("node: unsupported replication checkpoint format %d", c.Format)
 	}
-	if len(c.Store) == 0 || c.Format < 1 || c.Format > 3 {
+	if len(c.Store) == 0 || c.Format < 1 || (!bare && c.Format > 3) {
 		return fmt.Errorf("node: invalid checkpoint format %d", c.Format)
 	}
 	restored := m.replication
@@ -270,7 +272,7 @@ func (m *StateMachine) Restore(data []byte) error {
 		if len(id) != 64 || record.Expires == 0 || len(record.Response) == 0 || len(record.Response) > 15*1000 {
 			return errors.New("node: invalid idempotency checkpoint record")
 		}
-		bytes += recordCost(len(record.Response))
+		bytes += mutation.RecordCost(len(record.Response))
 	}
 	if c.Import != nil {
 		point := &rpb.ResyncPoint{Generation: c.Import.Generation, Position: c.Import.Position}

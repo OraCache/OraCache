@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/internal/cache"
 	"google.golang.org/grpc"
 )
@@ -24,9 +25,30 @@ func serveCLI(t *testing.T, options ...grpc.ServerOption) {
 	}
 	s := grpc.NewServer(options...)
 	pb.RegisterCacheGatewayServer(s, cache.New())
+	spb.RegisterShardAdminServer(s, shardAdminStub{})
 	go s.Serve(l)
 	t.Cleanup(s.Stop)
 	t.Setenv("ORACACHE_ENDPOINT", l.Addr().String())
+}
+
+type shardAdminStub struct {
+	spb.UnimplementedShardAdminServer
+}
+
+func (shardAdminStub) RemoveShard(_ context.Context, req *spb.RemoveShardRequest) (*spb.Operation, error) {
+	return &spb.Operation{Id: "op-2", ShardId: req.ShardId, Action: "REMOVE"}, nil
+}
+
+func TestShardRemove(t *testing.T) {
+	serveCLI(t)
+	var out, stderr bytes.Buffer
+	if code := Run([]string{"shard", "remove", "0"}, forbiddenReader{}, &out, &stderr); code != 0 {
+		t.Fatalf("code=%d %s", code, stderr.String())
+	}
+	var response map[string]any
+	if err := json.Unmarshal(out.Bytes(), &response); err != nil || response["shardId"] != "0" || response["id"] != "op-2" || response["action"] != "REMOVE" {
+		t.Fatalf("unexpected response %s: %v", out.String(), err)
+	}
 }
 
 func TestCLI(t *testing.T) {

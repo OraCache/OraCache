@@ -2,6 +2,8 @@ package ttl
 
 import (
 	"context"
+	"slices"
+	"sync"
 	"time"
 
 	spb "github.com/OraCache/oracache/gen/shardraft/v1"
@@ -22,24 +24,61 @@ type Target struct {
 	Addresses []string
 }
 
-type readBatchClient struct {
-	conn   *grpc.ClientConn
-	client spb.ReadBatchServiceClient
+type endpoint struct {
+	group, address string
 }
 
 type Sender struct {
-	clients map[string]*readBatchClient
+	mu    sync.Mutex
+	conns map[endpoint]*grpc.ClientConn
 }
 
 func NewSender() *Sender {
-	return &Sender{clients: make(map[string]*readBatchClient)}
+	return &Sender{conns: make(map[endpoint]*grpc.ClientConn)}
 }
 
 func (s *Sender) Close() {
-	for address, client := range s.clients {
-		_ = client.conn.Close()
-		delete(s.clients, address)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for ep, conn := range s.conns {
+		_ = conn.Close()
+		delete(s.conns, ep)
 	}
+}
+
+// A target only describes the membership of its own group.
+func (s *Sender) prune(target Target) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for ep, conn := range s.conns {
+		if ep.group == target.GroupID && !slices.Contains(target.Addresses, ep.address) {
+			_ = conn.Close()
+			delete(s.conns, ep)
+		}
+	}
+}
+
+func (s *Sender) client(ep endpoint) (spb.ReadBatchServiceClient, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if conn := s.conns[ep]; conn != nil {
+		return spb.NewReadBatchServiceClient(conn), nil
+	}
+	conn, err := grpc.NewClient(ep.address,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(
+			grpc.MaxCallSendMsgSize(MaxReadReportBytes),
+			grpc.MaxCallRecvMsgSize(MaxReadReportBytes),
+		),
+	)
+	if err != nil {
+		return nil, err
+	}
+	if s.conns == nil {
+		s.conns = make(map[endpoint]*grpc.ClientConn)
+	}
+	s.conns[ep] = conn
+	return spb.NewReadBatchServiceClient(conn), nil
 }
 
 func (s *Sender) Send(ctx context.Context, target Target, req *spb.ReportReadsRequest) (*spb.ReportReadsResponse, error) {
@@ -55,23 +94,7 @@ func (s *Sender) Send(ctx context.Context, target Target, req *spb.ReportReadsRe
 		return nil, status.FromContextError(err).Err()
 	}
 
-	if s.clients == nil {
-		s.clients = make(map[string]*readBatchClient)
-	}
-
-	keep := make(map[string]bool, len(target.Addresses))
-	for _, address := range target.Addresses {
-		if address != "" {
-			keep[address] = true
-		}
-	}
-	for address, client := range s.clients {
-		if !keep[address] {
-			_ = client.conn.Close()
-			delete(s.clients, address)
-		}
-	}
-
+	s.prune(target)
 	var lastErr error = status.Error(codes.Unavailable, "no master endpoints are available")
 
 	for _, address := range target.Addresses {
@@ -82,30 +105,14 @@ func (s *Sender) Send(ctx context.Context, target Target, req *spb.ReportReadsRe
 			return nil, status.FromContextError(err).Err()
 		}
 
-		client := s.clients[address]
-		if client == nil {
-			conn, err := grpc.NewClient(
-				address,
-				grpc.WithTransportCredentials(insecure.NewCredentials()),
-				grpc.WithDefaultCallOptions(
-					grpc.MaxCallSendMsgSize(MaxReadReportBytes),
-					grpc.MaxCallRecvMsgSize(MaxReadReportBytes),
-				),
-			)
-			if err != nil {
-				lastErr = err
-				continue
-			}
-
-			client = &readBatchClient{
-				conn:   conn,
-				client: spb.NewReadBatchServiceClient(conn),
-			}
-			s.clients[address] = client
+		client, err := s.client(endpoint{target.GroupID, address})
+		if err != nil {
+			lastErr = err
+			continue
 		}
 
 		attempt, cancel := context.WithTimeout(ctx, DefaultSendTimeout)
-		response, err := client.client.ReportReads(attempt, req)
+		response, err := client.ReportReads(attempt, req)
 		cancel()
 
 		if err == nil {

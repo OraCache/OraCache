@@ -1,11 +1,13 @@
 package store
 
 import (
-	"container/list"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
+
+	"github.com/google/btree"
 )
 
 const (
@@ -90,30 +92,114 @@ type Stats struct {
 	Bytes int64
 }
 
+// entry is the mutable per-key record behind the map. versions is never edited
+// in place: every change installs a new slice, so a slice that was once shared
+// with a frozen view stays valid.
 type entry struct {
+	key                    string
+	versions               []stored
+	latestRev              uint64 // CAS revision survives a targeted delete, even with no history.
+	size                   int64
+	expiresAt, minDeadline int64
+	older, newer           *entry
+	priority               uint64
+	rec                    uint64 // recency, the entry's position in state.order
+}
+
+// recency is an immutable item of the recency tree. Its position is the
+// explicit counter assigned when the key was last written or read with
+// promotion, not the revision of its latest surviving version: deleting a
+// version leaves the position alone.
+type recency struct {
+	rec       uint64
 	key       string
-	versions  []Version
-	latestRev uint64 // CAS revision survives a targeted delete, even with no history.
-	expiresAt int64  // Unix milliseconds. Used by master region only.
-	size      int64
-	elem      *list.Element
+	expiresAt int64
+	latestRev uint64
+}
+
+func lessRecency(a, b recency) bool { return a.rec < b.rec }
+
+const treeDegree = 32
+
+// SingleVersionBytes is the minimum memory budget needed to store a write.
+func SingleVersionBytes(key string, data []byte) int64 {
+	return keyOverhead + int64(len(key)) + versionOverhead + int64(len(data))
 }
 
 func (e *entry) computeSize() int64 {
 	size := int64(keyOverhead + len(e.key))
 	for _, v := range e.versions {
-		size += int64(versionOverhead + len(v.Data))
+		size += int64(versionOverhead + v.dataLen())
 	}
 	return size
 }
 
+// state is everything a restore replaces. It can be built detached from a Store.
+//
+// order is a copy-on-write tree: the most recently used key has the largest
+// recency and the eviction victim the smallest. clock is the last recency
+// assigned. orderBytes is the sum of 4+len(key) over the keys, kept
+// incrementally for the image header.
+type state struct {
+	entries    map[string]*entry
+	order      *btree.BTreeG[recency]
+	clock      uint64
+	used       int64
+	orderBytes int64
+	arena      arena
+	reserved   int64
+	deadlines  *entry
+}
+
+func newState(cfg Config) state {
+	return state{
+		entries: make(map[string]*entry),
+		order:   btree.NewG(treeDegree, lessRecency),
+		arena:   newArena(segmentSizeFor(cfg)),
+	}
+}
+
+// Only appends to the newest end enter the deadline index, including on restore.
+func (st *state) insert(e *entry) {
+	st.entries[e.key] = e
+	st.orderBytes += 4 + int64(len(e.key))
+	st.linkNewest(e)
+}
+
+func (st *state) linkNewest(e *entry) {
+	st.clock++
+	e.rec = st.clock
+	st.order.ReplaceOrInsert(recency{e.rec, e.key, e.expiresAt, e.latestRev})
+	st.indexDeadline(e)
+}
+
+func (st *state) promote(e *entry, deadline int64) {
+	if e.rec == st.clock && deadline <= e.expiresAt {
+		return
+	}
+	st.unlink(e)
+	e.expiresAt = max(e.expiresAt, deadline)
+	st.linkNewest(e)
+}
+
+func (st *state) unlink(e *entry) {
+	st.order.Delete(recency{rec: e.rec})
+	if e.expiresAt > 0 {
+		st.deadlines = st.deadlines.without(e)
+	}
+}
+
+func (st *state) setOrder(front []*entry) {
+	for _, e := range slices.Backward(front) {
+		st.insert(e)
+	}
+}
+
 type Store struct {
-	mu      sync.Mutex
-	cfg     Config
-	seq     uint64
-	entries map[string]*entry
-	lru     *list.List
-	used    int64
+	mu  sync.Mutex
+	cfg Config
+	seq uint64
+	state
 }
 
 func New(cfg Config) (*Store, error) {
@@ -121,11 +207,7 @@ func New(cfg Config) (*Store, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
-	return &Store{
-		cfg:     cfg,
-		entries: make(map[string]*entry),
-		lru:     list.New(),
-	}, nil
+	return &Store{cfg: cfg, state: newState(cfg)}, nil
 }
 
 func (s *Store) Config() Config { return s.cfg }
@@ -134,7 +216,7 @@ func (s *Store) Config() Config { return s.cfg }
 func (s *Store) Get(key string, rev uint64) GetResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.lookup(key, rev, true)
+	return s.lookup(key, rev, true, false)
 }
 
 // Peek is Get without the LRU promotion. Replicated state machines use it so
@@ -142,15 +224,14 @@ func (s *Store) Get(key string, rev uint64) GetResult {
 func (s *Store) Peek(key string, rev uint64) GetResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.lookup(key, rev, false)
+	return s.lookup(key, rev, false, false)
 }
 
-func (s *Store) lookup(key string, rev uint64, touch bool) GetResult {
+func (s *Store) lookup(key string, rev uint64, touch, borrow bool) GetResult {
 	e := s.entries[key]
 	if e == nil {
 		return GetResult{Status: GetMiss}
 	}
-
 	latest := e.latestRev
 	if rev == 0 {
 		if len(e.versions) == 0 || e.versions[len(e.versions)-1].Rev != latest {
@@ -161,10 +242,15 @@ func (s *Store) lookup(key string, rev uint64, touch bool) GetResult {
 	for _, v := range e.versions {
 		if v.Rev == rev {
 			if touch {
-				s.lru.MoveToFront(e.elem)
+				s.promote(e, 0)
 			}
-
-			return GetResult{Status: GetHit, Version: Version{Rev: v.Rev, Data: clone(v.Data)}, LatestRev: latest}
+			data := v.ref.data()
+			if borrow {
+				data = data[:len(data):len(data)]
+			} else {
+				data = clone(data)
+			}
+			return GetResult{Status: GetHit, Version: Version{Rev: v.Rev, Data: data}, LatestRev: latest}
 		}
 	}
 	return GetResult{Status: GetVersionNotFound, LatestRev: latest}
@@ -179,40 +265,47 @@ func (s *Store) CanAllocateRevisions(count int) bool {
 }
 
 // Put stores data without expiration metadata.
-// The master StateMachine will use PutWithExpiration instead.
 func (s *Store) Put(key string, data []byte, expectedRev *uint64) (PutResult, error) {
-	return s.put(key, data, expectedRev, 0, nil)
-}
-
-// PutWithAdmission plans the write and its evictions before changing any state.
-// After validation, admit receives evicted keys in LRU order, the written
-// key's trimmed revisions, and the assigned revision. An error leaves values,
-// revisions and LRU order unchanged. The callback runs under the store lock
-// and must not call back into Store.
-func (s *Store) PutWithAdmission(key string, data []byte, expectedRev *uint64, admit func(evicted []string, trimmed []uint64, rev uint64) error) (PutResult, error) {
-	return s.put(key, data, expectedRev, 0, admit)
+	return s.PutPlanned(key, data, expectedRev, 0, nil)
 }
 
 // PutWithExpiration uses a replicated absolute deadline shared by all versions.
 func (s *Store) PutWithExpiration(key string, data []byte, expectedRev *uint64, expiresAt int64) (PutResult, error) {
-	return s.PutWithExpirationAndAdmission(key, data, expectedRev, expiresAt, nil)
-}
-
-// PutWithExpirationAndAdmission combines TTL with atomic admission of evictions and the write.
-func (s *Store) PutWithExpirationAndAdmission(key string, data []byte, expectedRev *uint64, expiresAt int64, admit func(evicted []string, trimmed []uint64, rev uint64) error) (PutResult, error) {
 	if expiresAt <= 0 {
 		return PutResult{}, fmt.Errorf("store: expiration deadline must be positive")
 	}
-	return s.put(key, data, expectedRev, expiresAt, admit)
+	return s.PutPlanned(key, data, expectedRev, expiresAt, nil)
 }
 
-func (s *Store) put(key string, data []byte, expectedRev *uint64, expiresAt int64, admit func(evicted []string, trimmed []uint64, rev uint64) error) (PutResult, error) {
-	if len(data) > s.cfg.MaxValueBytes {
-		return PutResult{Status: PutTooLarge}, nil
-	}
+// PutPlan describes a write before it commits. Evicted keys are in LRU order.
+// OnImport lists additional evictions if the staged bucket is activated later.
+// PutBatchPlanned reports them once for the final LRU, separately from each plan.
+type PutPlan struct {
+	Rev       uint64
+	ExpiresAt int64
+	Trimmed   []uint64
+	Retained  int
+	Evicted   []string
+	OnImport  []string
+}
 
+// PutPlanned calls admit under the store lock before changing values, revision
+// or LRU. The callback must treat the plan as read-only and not reenter Store.
+// A zero deadline requests no extension. The plan reports the effective deadline.
+func (s *Store) PutPlanned(key string, data []byte, expectedRev *uint64, deadline int64, admit func(PutPlan) error) (PutResult, error) {
+	if deadline < 0 {
+		return PutResult{}, fmt.Errorf("store: invalid expiration deadline")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.putLocked(key, data, expectedRev, deadline, admit, nil)
+}
+
+func (s *Store) putLocked(key string, data []byte, expectedRev *uint64, expiresAt int64, admit func(PutPlan) error, saveForBatch func(*entry)) (PutResult, error) {
+	// Even a single version must fit. A long key must not bypass MaxBytes.
+	if len(data) > s.cfg.MaxValueBytes || int64(len(key))+int64(len(data))+recordHeader > maxRecord || SingleVersionBytes(key, data) > s.cfg.MaxBytes {
+		return PutResult{Status: PutTooLarge}, nil
+	}
 
 	e := s.entries[key]
 	var latest uint64
@@ -225,101 +318,129 @@ func (s *Store) put(key string, data []byte, expectedRev *uint64, expiresAt int6
 	if s.seq == math.MaxUint64 {
 		return PutResult{}, ErrRevisionsExhausted
 	}
-
 	rev := s.seq + 1
-	if err := s.putVersion(key, Version{Rev: rev, Data: data}, expiresAt, admit); err != nil {
-		return PutResult{}, err
+	size := int64(versionOverhead + len(data))
+	used := s.used
+	var old []stored
+	if e == nil {
+		size += int64(keyOverhead + len(key))
+	} else {
+		expiresAt = max(expiresAt, e.expiresAt)
+		old = e.versions
+		size += e.size
+		used -= e.size
 	}
+	first := 0
+	dropOldest := func() {
+		size -= int64(versionOverhead + old[first].dataLen())
+		first++
+	}
+	if len(old) == s.cfg.MaxVersions {
+		dropOldest()
+	}
+	var victims []string
+	var after recency
+	if used+size > s.cfg.MaxBytes {
+		s.order.Ascend(func(it recency) bool {
+			victim := s.entries[it.key]
+			if victim != e {
+				victims = append(victims, it.key)
+				used -= victim.size
+			}
+			after.rec = it.rec + 1
+			return used+size > s.cfg.MaxBytes
+		})
+	}
+	for used+size > s.cfg.MaxBytes && first < len(old) {
+		dropOldest()
+	}
+	retained := len(old) - first + 1
+	if admit != nil {
+		plan := PutPlan{Rev: rev, ExpiresAt: expiresAt, Retained: retained, Evicted: victims}
+		if saveForBatch == nil {
+			plan.OnImport = s.importVictims(used+size, after, lruChange{old: e, newest: key})
+		}
+		for _, v := range old[:first] {
+			plan.Trimmed = append(plan.Trimmed, v.Rev)
+		}
+		if err := admit(plan); err != nil {
+			return PutResult{}, err
+		}
+	}
+	for _, key := range victims {
+		if saveForBatch != nil {
+			saveForBatch(s.entries[key])
+		}
+		s.remove(s.entries[key])
+	}
+	if saveForBatch != nil && e != nil {
+		saveForBatch(e)
+	}
+	if e == nil {
+		e = &entry{key: key, expiresAt: expiresAt, latestRev: rev}
+		s.insert(e)
+	} else {
+		s.unlink(e)
+		e.latestRev = rev
+		e.expiresAt = max(e.expiresAt, expiresAt)
+		s.linkNewest(e)
+	}
+	s.dropVersions(old[:first])
+	e.versions = make([]stored, retained)
+	copy(e.versions, old[first:])
+	e.versions[retained-1] = stored{Rev: rev, ref: s.arena.add(key, rev, data)}
+	s.used = used + size
+	e.size = size
+	s.seq = rev
+	s.reclaim()
 	return PutResult{Status: PutOK, Rev: rev}, nil
 }
 
-// putVersion plans and applies an assigned revision while the caller holds s.mu.
-func (s *Store) putVersion(key string, version Version, expiresAt int64, admit func([]string, []uint64, uint64) error) error {
-	old := s.entries[key]
-	next := &entry{key: key, latestRev: version.Rev, expiresAt: expiresAt}
-	used := s.used
-	if old != nil {
-		next.expiresAt = max(next.expiresAt, old.expiresAt)
-		next.versions = make([]Version, len(old.versions), len(old.versions)+1)
-		copy(next.versions, old.versions)
-		used -= old.size
+func (s *Store) dropVersions(vs []stored) {
+	for _, v := range vs {
+		s.arena.drop(v.ref)
 	}
-	next.versions = append(next.versions, version)
-	first := max(0, len(next.versions)-s.cfg.MaxVersions)
-	used += int64(keyOverhead + len(key))
-	for _, v := range next.versions[first:] {
-		used += int64(versionOverhead + len(v.Data))
-	}
-
-	var victims []*entry
-	for el := s.lru.Back(); used > s.cfg.MaxBytes && el != nil; el = el.Prev() {
-		victim := el.Value.(*entry)
-		if victim == old {
-			continue
-		}
-		victims = append(victims, victim)
-		used -= victim.size
-	}
-	for used > s.cfg.MaxBytes && first < len(next.versions)-1 {
-		used -= int64(versionOverhead + len(next.versions[first].Data))
-		first++
-	}
-
-	if admit != nil {
-		evicted := make([]string, len(victims))
-		for i, victim := range victims {
-			evicted[i] = victim.key
-		}
-		trimmed := make([]uint64, first)
-		for i, v := range next.versions[:first] {
-			trimmed[i] = v.Rev
-		}
-		if err := admit(evicted, trimmed, version.Rev); err != nil {
-			return err
-		}
-	}
-
-	if first > 0 {
-		next.versions = append([]Version(nil), next.versions[first:]...)
-	}
-	next.versions[len(next.versions)-1].Data = clone(version.Data)
-	for _, victim := range victims {
-		s.remove(victim)
-	}
-	if old != nil {
-		s.remove(old)
-	}
-	next.elem = s.lru.PushFront(next)
-	s.entries[key] = next
-	s.resize(next)
-	s.seq = version.Rev
-	return nil
 }
 
 func (s *Store) Delete(key string, rev uint64) bool {
+	deleted, _ := s.DeletePlanned(key, rev, nil)
+	return deleted
+}
+
+// DeletePlanned checks the outbox against the LRU that would remain after
+// this deletion. The callback runs under the lock before any mutation.
+func (s *Store) DeletePlanned(key string, rev uint64, admit func(onImport []string) error) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	e := s.entries[key]
 	if e == nil {
-		return false
+		return false, nil
 	}
-	if rev == 0 {
-		s.remove(e)
-		return true
+	var remaining int64
+	var i int
+	if rev != 0 {
+		i = slices.IndexFunc(e.versions, func(v stored) bool { return v.Rev == rev })
+		if i < 0 {
+			return false, nil
+		}
+		remaining = e.size - int64(versionOverhead+e.versions[i].dataLen())
 	}
-	for i, v := range e.versions {
-		if v.Rev == rev {
-			// Detach from frozen checkpoints and release the deleted payload, even for the last version.
-			kept := make([]Version, len(e.versions)-1)
-			copy(kept, e.versions[:i])
-			copy(kept[i:], e.versions[i+1:])
-			e.versions = kept
-			s.resize(e)
-			return true
+	if admit != nil {
+		onImport := s.importVictims(s.used-e.size+remaining, recency{}, lruChange{old: e, remaining: remaining})
+		if err := admit(onImport); err != nil {
+			return false, err
 		}
 	}
-	return false
+	if remaining == 0 {
+		s.remove(e)
+	} else {
+		s.arena.drop(e.versions[i].ref)
+		e.versions = slices.Concat(e.versions[:i], e.versions[i+1:])
+		s.resize(e)
+	}
+	s.reclaim()
+	return true, nil
 }
 
 func (s *Store) Stats() Stats {
@@ -335,9 +456,11 @@ func (s *Store) resize(e *entry) {
 }
 
 func (s *Store) remove(e *entry) {
+	s.dropVersions(e.versions)
 	s.used -= e.size
-	s.lru.Remove(e.elem)
+	s.unlink(e)
 	delete(s.entries, e.key)
+	s.orderBytes -= 4 + int64(len(e.key))
 }
 
 func clone(b []byte) []byte { return append([]byte(nil), b...) }

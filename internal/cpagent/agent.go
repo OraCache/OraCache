@@ -13,12 +13,13 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
-	"google.golang.org/protobuf/types/known/timestamppb"
-
 	controlplanev1 "github.com/OraCache/oracache/gen/controlplane/v1"
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/internal/cpconfig"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
@@ -94,6 +95,7 @@ type Options struct {
 
 // Agent — встроенный CP Agent. Его нельзя копировать после первого использования.
 type Agent struct {
+	routes   atomic.Pointer[controlplanev1.GetConfigResponse]
 	nodeID   string
 	region   string
 	instance string
@@ -327,30 +329,47 @@ func (a *Agent) pullConfig(ctx context.Context) error {
 	if resp.GetRevision() < known {
 		return fmt.Errorf("get config: revision went backwards from %d to %d", known, resp.GetRevision())
 	}
-	if resp.GetConfig() == nil {
-		if resp.GetRevision() == known {
-			return nil
+	next := a.Config()
+	if resp.Config != nil || resp.Revision > known {
+		if resp.Config == nil {
+			return errors.New("get config: new revision without config body")
 		}
-		return errors.New("get config: new revision without config body")
+		if resp.Config.Revision != resp.Revision {
+			return fmt.Errorf("get config: config revision %d does not match response revision %d",
+				resp.Config.Revision, resp.Revision)
+		}
+		next, err = cpconfig.FromProto(resp.Config)
+		if err != nil {
+			return fmt.Errorf("get config: invalid config: %w", err)
+		}
 	}
-	if resp.GetConfig().GetRevision() != resp.GetRevision() {
-		return fmt.Errorf("get config: config revision %d does not match response revision %d",
-			resp.GetConfig().GetRevision(), resp.GetRevision())
+	top := resp.Topology
+	if prev := a.Topology(); top.GetRevision() < prev.GetRevision() {
+		top = prev
 	}
-	next, err := cpconfig.FromProto(resp.GetConfig())
-	if err != nil {
-		return fmt.Errorf("get config: invalid config: %w", err)
+	if err := next.ValidateTopology(top); err != nil {
+		return err
 	}
-	if err := a.holder.ApplyView(next); err != nil {
-		return fmt.Errorf("get config: apply config: %w", err)
+	if resp.Config != nil {
+		if err := a.holder.ApplyView(next); err != nil {
+			return fmt.Errorf("get config: apply config: %w", err)
+		}
+		a.log.Info("cp config applied", "node_id", a.nodeID, "region", a.region, "config_revision", next.Revision)
 	}
-	a.log.Info("cp config applied",
-		"node_id", a.nodeID,
-		"region", a.region,
-		"config_revision", next.Revision,
-	)
+	// A membership change need not change either the catalog or bucket map.
+	a.routes.Store(&controlplanev1.GetConfigResponse{Topology: top, ReplicationTargets: resp.ReplicationTargets})
 	return nil
 }
+
+// Topology is the immutable bucket map from the last successful config pull.
+func (a *Agent) Topology() *spb.Topology { return a.routes.Load().GetTopology() }
+
+// ReplicationTargets returns nil until the destination reports its membership.
+func (a *Agent) ReplicationTargets(group string) *controlplanev1.ReplicationTargets {
+	return a.routes.Load().GetReplicationTargets()[group]
+}
+
+func (a *Agent) Refresh() { a.triggerPull() }
 
 func (a *Agent) triggerPull() {
 	select {

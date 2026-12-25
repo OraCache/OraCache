@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
@@ -14,7 +15,9 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // Forwarder is the stateless forwarding gateway: it implements the public
@@ -38,15 +41,19 @@ type Forwarder struct {
 	// Dial returns a client for a node address. The default dials plaintext gRPC
 	// and caches the connection.
 	Dial           func(addr string) (pb.CacheGatewayClient, error)
+	Bidi           bool          // multiplex single Get/Put on the default dialer only
+	BidiPending    int           // maximum outstanding calls per storage stream; zero selects the default
 	MaxAttempts    int           // default 12
 	Timeout        time.Duration // hard cap on one request; the caller's deadline applies too, earlier wins; default 10s
 	AttemptTimeout time.Duration // per forwarded call; default 3s
 	Backoff        time.Duration // pause after a full unsuccessful round; default 150ms
 	Logger         *slog.Logger
 	Metrics        *Metrics
-	OnNotLeader    func() // schedules a background refresh, never waits for CP
+	OnRouteChange  func() // schedules a background refresh for a new leader or bucket owner
+	waiting        atomic.Int32
 
 	mu        sync.Mutex
+	pipes     map[*grpc.ClientConn]*pipeClient
 	conns     map[string]*grpc.ClientConn
 	preferred map[forwardRoute]preference
 }
@@ -55,10 +62,14 @@ type Forwarder struct {
 func (f *Forwarder) Close() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	for _, p := range f.pipes {
+		p.cancel()
+	}
 	for _, c := range f.conns {
 		_ = c.Close()
 	}
 	f.conns = nil
+	f.pipes = nil
 }
 
 func (f *Forwarder) client(addr string) (pb.CacheGatewayClient, error) {
@@ -68,7 +79,7 @@ func (f *Forwarder) client(addr string) (pb.CacheGatewayClient, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if c := f.conns[addr]; c != nil {
-		return pb.NewCacheGatewayClient(c), nil
+		return f.cacheClient(c), nil
 	}
 	c, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDisableServiceConfig(),
@@ -81,7 +92,7 @@ func (f *Forwarder) client(addr string) (pb.CacheGatewayClient, error) {
 		f.conns = map[string]*grpc.ClientConn{}
 	}
 	f.conns[addr] = c
-	return pb.NewCacheGatewayClient(c), nil
+	return f.cacheClient(c), nil
 }
 
 func (f *Forwarder) logger() *slog.Logger {
@@ -115,10 +126,10 @@ func notLeaderHint(err error) (addr string, term uint64, ok bool) {
 }
 
 // forward runs call against the partition's group until it succeeds, fails with
-// a non-retryable error or the bounds are exhausted. call receives the node
-// address that served it.
-func (f *Forwarder) forward(ctx context.Context, partition uint32, write, localOnly bool, operation string, call func(context.Context, pb.CacheGatewayClient, string) error) error {
-	route, token, err := f.Router.forwardingRoute(partition, write)
+// a non-retryable error or the bounds are exhausted. Keep the node identity
+// from this attempt even if a cutover retires its route during the RPC.
+func (f *Forwarder) forward(ctx context.Context, partition uint32, mode routeMode, localOnly bool, operation string, call func(context.Context, pb.CacheGatewayClient, Leader) error) error {
+	route, token, err := f.Router.forwardingRoute(partition, mode)
 	if err != nil {
 		return status.Error(codes.Unavailable, err.Error())
 	}
@@ -153,8 +164,12 @@ func (f *Forwarder) forward(ctx context.Context, partition uint32, write, localO
 	}
 
 	// Timeout is a hard cap: the earlier of the caller's deadline and Timeout wins.
-	ctx, cancelAll := context.WithTimeout(ctx, orDefault(f.Timeout, 10*time.Second))
-	defer cancelAll()
+	timeout := orDefault(f.Timeout, 10*time.Second)
+	if d, ok := ctx.Deadline(); !ok || time.Until(d) > timeout {
+		var cancelAll context.CancelFunc
+		ctx, cancelAll = context.WithTimeout(ctx, timeout)
+		defer cancelAll()
+	}
 	attempts, attemptTimeout, backoff := orDefault(f.MaxAttempts, 12), orDefault(f.AttemptTimeout, 3*time.Second), orDefault(f.Backoff, 150*time.Millisecond)
 
 	var (
@@ -170,11 +185,12 @@ func (f *Forwarder) forward(ctx context.Context, partition uint32, write, localO
 			cursor++
 		}
 		hint = ""
-		current, currentToken, err := f.Router.forwardingRoute(partition, write)
+		current, currentToken, err := f.Router.forwardingRoute(partition, mode)
 		if err != nil || current.region != key.region {
 			break
 		}
-		if !current.contains(addr) {
+		node, ok := current.replica(addr)
+		if !ok {
 			continue
 		}
 		cl, derr := f.client(addr)
@@ -185,7 +201,7 @@ func (f *Forwarder) forward(ctx context.Context, partition uint32, write, localO
 		if f.Metrics != nil {
 			f.Metrics.forwards.WithLabelValues(operation, reason).Inc()
 		}
-		err = call(actx, cl, addr)
+		err = call(actx, cl, node)
 		cancel()
 		if err == nil {
 			f.mu.Lock()
@@ -194,7 +210,7 @@ func (f *Forwarder) forward(ctx context.Context, partition uint32, write, localO
 			}
 			// An older in-flight request must not erase a preference learned
 			// after a newer CP observation. Only learn under the current token.
-			if _, latest, err := f.Router.forwardingRoute(partition, write); err == nil && latest == token && currentToken == token {
+			if _, latest, err := f.Router.forwardingRoute(partition, mode); err == nil && latest == token && currentToken == token {
 				f.preferred[key] = preference{address: addr, token: currentToken}
 			}
 			f.mu.Unlock()
@@ -211,8 +227,8 @@ func (f *Forwarder) forward(ctx context.Context, partition uint32, write, localO
 		wait := false
 		if h, term, notLeader := notLeaderHint(err); notLeader {
 			reason = "not_leader"
-			if f.OnNotLeader != nil {
-				f.OnNotLeader()
+			if f.OnRouteChange != nil {
+				f.OnRouteChange()
 			}
 			if h != "" && h != addr && term >= current.observation.term && current.contains(h) {
 				hint = h // follow the actual Raft leader at once
@@ -222,7 +238,7 @@ func (f *Forwarder) forward(ctx context.Context, partition uint32, write, localO
 		} else {
 			switch status.Code(err) {
 			case codes.Unavailable, codes.DeadlineExceeded:
-				if write {
+				if mode == masterWrite {
 					return err // outcome unknown: never retry automatically
 				}
 				reason = "read_failover"
@@ -248,35 +264,84 @@ func (f *Forwarder) forward(ctx context.Context, partition uint32, write, localO
 	return status.Error(codes.Unavailable, fmt.Sprintf("no serving leader for partition %d: %v", partition, lastErr))
 }
 
-func (f *Forwarder) partitionOf(key string) (uint32, error) {
-	p, err := f.Router.Partition(key)
-	if err != nil {
-		return 0, status.Error(codes.Unavailable, err.Error())
-	}
-	return p, nil
-}
-
-func (f *Forwarder) served(addr string, write bool, p uint32) *pb.ServedBy {
-	by := &pb.ServedBy{}
-	if route, _, err := f.Router.forwardingRoute(p, write); err == nil {
-		for _, r := range route.replicas {
-			if r.Address == addr {
-				by.Region, by.Instance = r.Region, r.NodeID
+// Retry a single write only when we know it was not applied, including
+// route rejections at Raft apply. Keep the original deadline across retries.
+func (f *Forwarder) forwardKey(parent context.Context, key string, write, localOnly bool, op string, call func(context.Context, pb.CacheGatewayClient, Leader) error) error {
+	ctx, cancel := context.WithTimeout(parent, orDefault(f.Timeout, 10*time.Second))
+	defer cancel()
+	queued := false
+	for {
+		p, r, mode, err := f.Router.owner(key, write)
+		if err != nil {
+			return status.Error(codes.Unavailable, err.Error())
+		}
+		attempt := ctx
+		if r != nil {
+			encoded, err := proto.Marshal(r)
+			if err != nil {
+				return err
+			}
+			if f.Bidi && f.Dial == nil && (op == "get" || op == "put") {
+				// The shared stream carries the route in each request, not in gRPC headers.
+				attempt = context.WithValue(ctx, pipeRouteKey{}, encoded)
+			} else {
+				attempt = metadata.AppendToOutgoingContext(ctx, "oracache-route-bin", string(encoded))
 			}
 		}
+		safeToReroute := true
+		err = f.forward(attempt, p, mode, localOnly, op, func(ctx context.Context, c pb.CacheGatewayClient, node Leader) error {
+			callErr := call(ctx, c, node)
+			if write && callErr != nil {
+				_, _, safeToReroute = notLeaderHint(callErr)
+			}
+			return callErr
+		})
+		if err == nil || r == nil {
+			return err
+		}
+		// The poller may retire p between owner() and address lookup, or
+		// after NOT_LEADER. A transport failure on a write is ambiguous even
+		// if the map has advanced, so never replay it here.
+		if safeToReroute && status.Code(err) == codes.Unavailable && ctx.Err() == nil {
+			if _, next, _, err := f.Router.owner(key, write); err == nil && next.GetEpoch() > r.Epoch {
+				continue
+			}
+		}
+		if status.Code(err) != codes.FailedPrecondition {
+			return err
+		}
+		switch status.Convert(err).Message() {
+		case "STALE_ROUTE", "BUCKET_SWITCHING":
+		default:
+			return err
+		}
+		if !queued {
+			defer f.waiting.Add(-1)
+			if f.waiting.Add(1) > 256 {
+				return status.Error(codes.ResourceExhausted, "gateway switch queue full")
+			}
+			queued = true
+		}
+		if f.OnRouteChange != nil {
+			f.OnRouteChange()
+		}
+		select {
+		case <-ctx.Done():
+			return status.FromContextError(ctx.Err()).Err()
+		case <-time.After(15 * time.Millisecond):
+		}
 	}
-	return by
+}
+
+func (node Leader) servedBy() *pb.ServedBy {
+	return &pb.ServedBy{Region: node.Region, Instance: node.NodeID}
 }
 
 func (f *Forwarder) Get(ctx context.Context, r *pb.GetRequest) (*pb.GetResponse, error) {
-	p, err := f.partitionOf(r.GetKey())
-	if err != nil {
-		return nil, err
-	}
 	var out *pb.GetResponse
-	err = f.forward(ctx, p, false, r.GetHints().GetLocalOnly(), "get", func(ctx context.Context, c pb.CacheGatewayClient, addr string) (err error) {
+	err := f.forwardKey(ctx, r.GetKey(), false, r.GetHints().GetLocalOnly(), "get", func(ctx context.Context, c pb.CacheGatewayClient, node Leader) (err error) {
 		if out, err = c.Get(ctx, r); err == nil && out.ServedBy == nil {
-			out.ServedBy = f.served(addr, false, p)
+			out.ServedBy = node.servedBy()
 		}
 		return err
 	})
@@ -284,14 +349,10 @@ func (f *Forwarder) Get(ctx context.Context, r *pb.GetRequest) (*pb.GetResponse,
 }
 
 func (f *Forwarder) Put(ctx context.Context, r *pb.PutRequest) (*pb.PutResponse, error) {
-	p, err := f.partitionOf(r.GetKey())
-	if err != nil {
-		return nil, err
-	}
 	var out *pb.PutResponse
-	err = f.forward(ctx, p, true, false, "put", func(ctx context.Context, c pb.CacheGatewayClient, addr string) (err error) {
+	err := f.forwardKey(ctx, r.GetKey(), true, false, "put", func(ctx context.Context, c pb.CacheGatewayClient, node Leader) (err error) {
 		if out, err = c.Put(ctx, r); err == nil && out.ServedBy == nil {
-			out.ServedBy = f.served(addr, true, p)
+			out.ServedBy = node.servedBy()
 		}
 		return err
 	})
@@ -299,14 +360,10 @@ func (f *Forwarder) Put(ctx context.Context, r *pb.PutRequest) (*pb.PutResponse,
 }
 
 func (f *Forwarder) Delete(ctx context.Context, r *pb.DeleteRequest) (*pb.DeleteResponse, error) {
-	p, err := f.partitionOf(r.GetKey())
-	if err != nil {
-		return nil, err
-	}
 	var out *pb.DeleteResponse
-	err = f.forward(ctx, p, true, false, "delete", func(ctx context.Context, c pb.CacheGatewayClient, addr string) (err error) {
+	err := f.forwardKey(ctx, r.GetKey(), true, false, "delete", func(ctx context.Context, c pb.CacheGatewayClient, node Leader) (err error) {
 		if out, err = c.Delete(ctx, r); err == nil && out.ServedBy == nil {
-			out.ServedBy = f.served(addr, true, p)
+			out.ServedBy = node.servedBy()
 		}
 		return err
 	})
@@ -315,35 +372,40 @@ func (f *Forwarder) Delete(ctx context.Context, r *pb.DeleteRequest) (*pb.Delete
 
 var errCrossPartition = errors.New("batch items must belong to one partition")
 
-func (f *Forwarder) batchPartition(keys []string) (uint32, error) {
+func (f *Forwarder) batchPartition(keys []string, write bool) (uint32, routeMode, error) {
 	var first uint32
+	var mode routeMode
+	view := f.Router.cur.Load()
 	for i, k := range keys {
-		p, err := f.partitionOf(k)
+		p, _, target, err := view.owner(f.Router.region, k, write)
 		if err != nil {
-			return 0, err
+			return 0, mode, status.Error(codes.Unavailable, err.Error())
 		}
 		if i == 0 {
-			first = p
-		} else if p != first {
-			return 0, status.Error(codes.InvalidArgument, errCrossPartition.Error())
+			first, mode = p, target
+		} else if p != first || mode != target {
+			return 0, mode, status.Error(codes.InvalidArgument, errCrossPartition.Error())
 		}
 	}
-	return first, nil
+	return first, mode, nil
 }
 
 func (f *Forwarder) BatchGet(ctx context.Context, r *pb.BatchGetRequest) (*pb.BatchGetResponse, error) {
+	if len(r.GetItems()) == 0 {
+		return &pb.BatchGetResponse{}, nil
+	}
 	keys := make([]string, len(r.GetItems()))
 	localOnly := false
 	for i, it := range r.GetItems() {
 		keys[i] = it.GetKey()
 		localOnly = localOnly || it.GetHints().GetLocalOnly()
 	}
-	p, err := f.batchPartition(keys)
+	p, mode, err := f.batchPartition(keys, false)
 	if err != nil {
 		return nil, err
 	}
 	var out *pb.BatchGetResponse
-	err = f.forward(ctx, p, false, localOnly, "batch_get", func(ctx context.Context, c pb.CacheGatewayClient, _ string) (err error) {
+	err = f.forward(ctx, p, mode, localOnly, "batch_get", func(ctx context.Context, c pb.CacheGatewayClient, _ Leader) (err error) {
 		out, err = c.BatchGet(ctx, r)
 		return err
 	})
@@ -351,19 +413,25 @@ func (f *Forwarder) BatchGet(ctx context.Context, r *pb.BatchGetRequest) (*pb.Ba
 }
 
 func (f *Forwarder) BatchPut(ctx context.Context, r *pb.BatchPutRequest) (*pb.BatchPutResponse, error) {
+	if len(r.GetItems()) == 0 {
+		if r != nil && r.IdempotencyKey != nil {
+			return nil, status.Error(codes.InvalidArgument, "idempotent batch requires at least one item")
+		}
+		return &pb.BatchPutResponse{}, nil
+	}
 	keys := make([]string, len(r.GetItems()))
 	for i, it := range r.GetItems() {
 		keys[i] = it.GetKey()
 	}
-	p, err := f.batchPartition(keys)
+	p, mode, err := f.batchPartition(keys, true)
 	if err != nil {
 		return nil, err
 	}
 	var out *pb.BatchPutResponse
-	err = f.forward(ctx, p, true, false, "batch_put", func(ctx context.Context, c pb.CacheGatewayClient, addr string) (err error) {
+	err = f.forward(ctx, p, mode, false, "batch_put", func(ctx context.Context, c pb.CacheGatewayClient, node Leader) (err error) {
 		out, err = c.BatchPut(ctx, r)
 		if err == nil && r.GetIdempotencyKey() != "" {
-			by := f.served(addr, true, p)
+			by := node.servedBy()
 			for _, item := range out.Items {
 				if item.ServedBy == nil {
 					item.ServedBy = by

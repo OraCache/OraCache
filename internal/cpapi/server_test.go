@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -471,6 +472,36 @@ func TestGetConfigGatewayExpiresStaleNode(t *testing.T) {
 	}
 	if state != cpconfig.NodeStateDead {
 		t.Fatalf("eu-1 state = %q, want dead", state)
+	}
+}
+
+func TestStoragePullUsesAppliedVotersAtSameRevision(t *testing.T) {
+	ctx := t.Context()
+	srv, store := testServer(t, time.Unix(1000, 0))
+	cfg := cpconfigtest.ConfigWithCount(3, 1)
+	cfg.Partitions[1].GroupID = "us-0"
+	cfg.Nodes[3].State = cpconfig.NodeStateDraining
+	// The leader has returned with a new address since the bootstrap snapshot.
+	cfg.Nodes = append(cfg.Nodes, cpconfig.Node{ID: "us-4", Region: "us", Address: "old", State: cpconfig.NodeStateDead})
+	if err := store.ApplyConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	m := &cpconfig.GroupMembership{GroupID: "us-0", Region: "us", Index: 20, ReporterID: 4, Members: []cpconfig.GroupMember{
+		{PeerID: 2, NodeID: "us-2", Address: "draining", RaftAddress: "r2", Voter: true},
+		{PeerID: 3, NodeID: "us-3", Address: "follower", RaftAddress: "r3", Voter: true},
+		{PeerID: 4, NodeID: "us-4", Address: "leader", RaftAddress: "r4", Voter: true},
+		{PeerID: 5, NodeID: "us-5", Address: "learner", RaftAddress: "r5", Learner: true},
+	}}
+	_, err := store.UpsertHeartbeat(ctx, statestore.Heartbeat{NodeID: "us-4", Region: "us",
+		Partitions: []statestore.PartitionStatus{{Role: statestore.RaftRoleLeader, Ready: true, Membership: m}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := srv.GetConfig(ctx, &controlplanev1.GetConfigRequest{
+		NodeId: "eu-1", Kind: controlplanev1.AgentKind_AGENT_KIND_STORAGE_NODE, KnownRevision: cfg.Revision,
+	})
+	if err != nil || resp.Config != nil || !slices.Equal(resp.ReplicationTargets["us-0"].GetAddresses(), []string{"leader", "follower"}) {
+		t.Fatalf("unexpected replication routes: %v, %v", resp, err)
 	}
 }
 

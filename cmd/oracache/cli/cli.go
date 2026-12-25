@@ -12,6 +12,7 @@ import (
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	membershipv1 "github.com/OraCache/oracache/gen/membership/v1"
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/sdk"
 	"github.com/alecthomas/kong"
 	"google.golang.org/grpc"
@@ -71,7 +72,22 @@ type membershipCommands struct {
 	Get membershipTarget `cmd:"" help:"Show the applied group membership."`
 }
 
+type shardCommands struct {
+	Add struct {
+		ID    string   `arg:"" help:"Prepared shard ID."`
+		Group []string `required:"" help:"Regional Raft group, REGION=GROUP_ID (repeat for every region)."`
+	} `cmd:"" help:"Allocate buckets to a prepared shard in all regions."`
+	Remove struct {
+		ID string `arg:"" help:"Active shard ID."`
+	} `cmd:"" help:"Move all buckets off this shard in every region. The ID stays reserved."`
+	Status struct {
+		ID string `arg:"" help:"Operation ID returned by shard add or shard remove."`
+	} `cmd:"" help:"Show progress per region."`
+	Map struct{} `cmd:"" help:"Show current bucket owners and the target map."`
+}
+
 type arguments struct {
+	Shard   shardCommands   `cmd:"" help:"Manage shards via the Gateway."`
 	Timeout time.Duration   `default:"5s" help:"Positive RPC timeout."`
 	Get     revisionCommand `cmd:"" help:"Read the latest or a specific revision."`
 	Put     struct {
@@ -137,7 +153,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	case "delete":
 		key = opts.Delete.Key
 	}
-	if command != "membership" && command != "batch-put" && key == "" {
+	if command != "membership" && command != "batch-put" && command != "shard" && key == "" {
 		return errors.New("KEY must be nonempty")
 	}
 	endpoint := os.Getenv("ORACACHE_ENDPOINT")
@@ -224,6 +240,26 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		}
 	} else {
 		switch command {
+		case "shard":
+			admin := spb.NewShardAdminClient(conn)
+			switch strings.Fields(parsed.Command())[1] {
+			case "add":
+				groups := map[string]string{}
+				for _, pair := range opts.Shard.Add.Group {
+					region, id, ok := strings.Cut(pair, "=")
+					if !ok || region == "" || id == "" || groups[region] != "" {
+						return errors.New("expected one --group=REGION=GROUP_ID per region")
+					}
+					groups[region] = id
+				}
+				response, err = admin.AddShard(ctx, &spb.AddShardRequest{ShardId: opts.Shard.Add.ID, RaftGroupIdsByRegion: groups})
+			case "remove":
+				response, err = admin.RemoveShard(ctx, &spb.RemoveShardRequest{ShardId: opts.Shard.Remove.ID})
+			case "status":
+				response, err = admin.GetOperation(ctx, &spb.GetOperationRequest{OperationId: opts.Shard.Status.ID})
+			case "map":
+				response, err = admin.GetConfig(ctx, &spb.GetConfigRequest{})
+			}
 		case "get":
 			response, err = client.Get(ctx, &pb.GetRequest{Key: key, Rev: opts.Get.Rev})
 		case "delete":

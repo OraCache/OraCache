@@ -15,11 +15,114 @@ import (
 
 type snapshotTestMachine struct {
 	StateMachine
-	encode func(context.Context, io.Writer) error
+	transfer uint64
+	encode   func(context.Context, io.Writer) error
 }
+
+func (m snapshotTestMachine) TransferID() uint64 { return m.transfer }
 
 func (m snapshotTestMachine) CaptureCheckpoint() func(context.Context, io.Writer) error {
 	return m.encode
+}
+
+func TestOversizedTransferDefersCompaction(t *testing.T) {
+	m := &snapshotTestMachine{transfer: 7, encode: func(_ context.Context, w io.Writer) error {
+		_, err := w.Write(make([]byte, 4096))
+		return err
+	}}
+	n := Instance{storage: raft.NewMemoryStorage(), cache: m, workerCtx: t.Context(),
+		conf: raftpb.ConfState{Voters: []uint64{1}}, applied: 1,
+		cfg: Config{SnapshotEntries: 1, MaxWireBytes: wireOverhead + 1024}}
+	if err := n.storage.Append([]raftpb.Entry{{Index: 1, Term: 1}, {Index: 2, Term: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	capture := func() {
+		t.Helper()
+		if err := n.maybeCheckpoint(); err != nil || n.checkpointDone == nil {
+			t.Fatalf("checkpoint did not start: %v", err)
+		}
+		result := <-n.checkpointDone
+		n.checkpointDone = nil
+		if err := n.finishCheckpoint(result); err != nil {
+			t.Fatal(err)
+		}
+	}
+	capture()
+	if first, _ := n.storage.FirstIndex(); first != 1 || n.snapshotIndex != 0 {
+		t.Fatal("compacted without a usable snapshot")
+	}
+	if err := n.maybeCheckpoint(); err != nil || n.checkpointDone != nil {
+		t.Fatalf("retried the same oversized transfer: %v", err)
+	}
+	m.transfer = 0
+	m.encode = func(context.Context, io.Writer) error { return nil }
+	n.applied = 2
+	capture()
+	if first, _ := n.storage.FirstIndex(); first != 1 || n.snapshotIndex != 2 {
+		t.Fatal("checkpoint did not resume after transfer")
+	}
+}
+
+func TestCheckpointRetainsLogTail(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		n := Instance{storage: raft.NewMemoryStorage(), workerCtx: t.Context(),
+			cfg:   Config{MaxWireBytes: DefaultMaxWireBytes, SnapshotEntries: 1},
+			cache: snapshotTestMachine{encode: func(context.Context, io.Writer) error { return nil }}}
+		if stream {
+			n.cache = &fakeMachine{}
+		}
+		entries := make([]raftpb.Entry, 501)
+		for i := range entries {
+			entries[i] = raftpb.Entry{Index: uint64(i + 1), Term: 1}
+		}
+		if err := n.storage.Append(entries); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct{ index, first uint64 }{{500, 1}, {501, 2}} {
+			n.applied = tc.index
+			if err := n.maybeCheckpoint(); err != nil {
+				t.Fatal(err)
+			}
+			if n.checkpointDone != nil {
+				if err := n.finishCheckpoint(<-n.checkpointDone); err != nil {
+					t.Fatal(err)
+				}
+				n.checkpointDone = nil
+			}
+
+			first, _ := n.storage.FirstIndex()
+			snap, _ := n.storage.Snapshot()
+			if (n.image != nil) != stream || first != tc.first || snap.Metadata.Index != tc.index {
+				t.Fatalf("stream=%v checkpoint %d: first=%d snapshot=%d", stream, tc.index, first, snap.Metadata.Index)
+			}
+		}
+	}
+}
+
+type transferMachine struct {
+	sizedMachine
+	transfer uint64
+}
+
+func (m *transferMachine) TransferID() uint64 { return m.transfer }
+
+func TestOversizedTransferDefersImage(t *testing.T) {
+	machine := &transferMachine{sizedMachine{&fakeMachine{}, sizedImage{DefaultMaxWireBytes}}, 7}
+	n := Instance{storage: raft.NewMemoryStorage(), cache: machine, applied: 1, cfg: Config{MaxWireBytes: DefaultMaxWireBytes, SnapshotEntries: 1}}
+	if err := n.storage.Append([]raftpb.Entry{{Index: 1, Term: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.maybeCheckpoint(); err != nil || n.deferredFor != 7 || n.snapshotIndex != 0 {
+		t.Fatalf("oversize: %v", err)
+	}
+	machine.image = sizedImage{1}
+	if err := n.maybeCheckpoint(); err != nil || n.snapshotIndex != 0 {
+		t.Fatalf("retried deferred transfer: %v", err)
+	}
+	machine.transfer = 0
+	if err := n.maybeCheckpoint(); err != nil || n.snapshotIndex != 1 {
+		t.Fatalf("checkpoint after transfer: %v", err)
+	}
 }
 
 func TestRegisterCapturedIndexAndCompactOnlyAfterSuccess(t *testing.T) {
@@ -73,7 +176,7 @@ func TestRegisterCapturedIndexAndCompactOnlyAfterSuccess(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || n.applied != 3 || n.snapshotIndex != 2 || first != 3 || snap.Metadata.Index != 2 || snap.Metadata.Term != 1 || !slices.Equal(snap.Metadata.ConfState.Voters, []uint64{1}) {
+			if err != nil || n.applied != 3 || n.snapshotIndex != 2 || first != 1 || snap.Metadata.Index != 2 || snap.Metadata.Term != 1 || !slices.Equal(snap.Metadata.ConfState.Voters, []uint64{1}) {
 				t.Fatalf("wrong snapshot: %v %+v first=%d", err, snap.Metadata, first)
 			}
 			var meta snapshotMetadata
@@ -85,5 +188,57 @@ func TestRegisterCapturedIndexAndCompactOnlyAfterSuccess(t *testing.T) {
 				t.Fatalf("wrong registry: %+v", meta)
 			}
 		})
+	}
+}
+
+func TestCompactionConfig(t *testing.T) {
+	cfg := Config{RegionID: "r", GroupID: "g", PeerID: 1, Peers: []Peer{{ID: 1}}, CompactEntries: DefaultRetainEntries}
+	if _, err := cfg.normalized(); err == nil {
+		t.Fatal("threshold must exceed retained tail")
+	}
+	cfg.RetainEntries = new(uint64)
+	normalized, err := cfg.normalized()
+	if err != nil {
+		t.Fatal(err)
+	}
+	*cfg.RetainEntries = 1
+	if normalized.retained() != 0 || normalized.SnapshotEntries != 0 {
+		t.Fatal("explicit zero retention or threshold mode lost")
+	}
+	cfg.SnapshotEntries = 1
+	if _, err := cfg.normalized(); err == nil {
+		t.Fatal("accepted conflicting checkpoint triggers")
+	}
+}
+
+func TestCompactionThresholdAndTail(t *testing.T) {
+	for _, keep := range []uint64{0, 2} {
+		n := Instance{storage: raft.NewMemoryStorage(), workerCtx: t.Context(), cache: snapshotTestMachine{encode: func(context.Context, io.Writer) error { return nil }}, cfg: Config{CompactEntries: 5, RetainEntries: &keep, MaxWireBytes: DefaultMaxWireBytes}}
+		for i := uint64(1); i <= 10; i++ {
+			if err := n.storage.Append([]raftpb.Entry{{Term: 1, Index: i}}); err != nil {
+				t.Fatal(err)
+			}
+			n.applied = i
+			first, _ := n.storage.FirstIndex()
+			due := i-first+1 == 5
+			if err := n.maybeCheckpoint(); err != nil {
+				t.Fatal(err)
+			}
+			if (n.checkpointDone != nil) != due {
+				t.Fatalf("unexpected trigger at %d first %d", i, first)
+			}
+			if due {
+				result := <-n.checkpointDone
+				n.checkpointDone = nil
+				if err := n.finishCheckpoint(result); err != nil {
+					t.Fatal(err)
+				}
+				first, _ = n.storage.FirstIndex()
+				if first != i-keep+1 {
+					t.Fatal(first)
+				}
+			}
+		}
+		n.workers.Wait()
 	}
 }

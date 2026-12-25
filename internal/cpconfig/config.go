@@ -89,6 +89,9 @@ const (
 
 // Config — одна неизменяемая revision конфигурации кластера.
 type Config struct {
+	// Bootstrap only. The CP publishes the resulting bucket map in GetConfig.
+	// Without this field, partition_count describes fixed hash partitions.
+	BucketCount    uint32                `json:"bucket_count,omitempty"`
 	Revision       uint64                `json:"revision"`
 	PartitionCount uint32                `json:"partition_count"` // в production используется DefaultPartitionCount
 	Regions        []Region              `json:"regions"`
@@ -110,6 +113,12 @@ type GroupMembership struct {
 	Members     []GroupMember `json:"members"`
 	RemovedIDs  []uint64      `json:"removed_ids,omitempty"`
 	Confirmed   bool          `json:"confirmed,omitempty"`
+}
+
+func (m GroupMembership) Clone() GroupMembership {
+	m.Members = append([]GroupMember(nil), m.Members...)
+	m.RemovedIDs = append([]uint64(nil), m.RemovedIDs...)
+	return m
 }
 
 type GroupMember struct {
@@ -175,6 +184,9 @@ func (c *Config) Validate() error {
 	}
 	if c.PartitionCount > DefaultPartitionCount {
 		return fmt.Errorf("%w: partition count %d exceeds the fixed maximum %d", ErrInvalidConfig, c.PartitionCount, DefaultPartitionCount)
+	}
+	if c.BucketCount != 0 && (c.BucketCount != DefaultPartitionCount || len(c.Regions) > 2) {
+		return fmt.Errorf("%w: bucket routing requires %d buckets and at most two regions", ErrInvalidConfig, DefaultPartitionCount)
 	}
 	if len(c.Regions) == 0 {
 		return fmt.Errorf("%w: at least one region is required", ErrInvalidConfig)
@@ -424,9 +436,7 @@ func (c *Config) Clone() *Config {
 	out.Nodes = append([]Node(nil), c.Nodes...)
 	out.Memberships = make([]GroupMembership, len(c.Memberships))
 	for i := range c.Memberships {
-		out.Memberships[i] = c.Memberships[i]
-		out.Memberships[i].Members = append([]GroupMember(nil), c.Memberships[i].Members...)
-		out.Memberships[i].RemovedIDs = append([]uint64(nil), c.Memberships[i].RemovedIDs...)
+		out.Memberships[i] = c.Memberships[i].Clone()
 	}
 	out.Partitions = make([]PartitionAssignment, len(c.Partitions))
 	for i := range c.Partitions {
@@ -451,10 +461,10 @@ func (c *Config) memberVoter(region string, partition uint32, nodeID string) boo
 }
 
 func (c *Config) Membership(region string, partitionID uint32) (GroupMembership, bool) {
-    for _, m := range c.Memberships {
-        if m.Region == region && m.PartitionID == partitionID {
-            return m, true
-        }
-    }
-    return GroupMembership{}, false
+	for _, m := range c.Memberships {
+		if m.Region == region && m.PartitionID == partitionID {
+			return m, true
+		}
+	}
+	return GroupMembership{}, false
 }

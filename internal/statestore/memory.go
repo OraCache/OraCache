@@ -53,7 +53,7 @@ func NewMemory() *MemoryStore {
 	return &MemoryStore{heartbeats: make(map[string]Heartbeat), memberships: make(map[groupKey]cpconfig.GroupMembership)}
 }
 
-// UpsertHeartbeat реализует Store.
+// Validate every reported group before publishing any part of the heartbeat.
 func (s *MemoryStore) UpsertHeartbeat(ctx context.Context, heartbeat Heartbeat) (uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -63,69 +63,10 @@ func (s *MemoryStore) UpsertHeartbeat(ctx context.Context, heartbeat Heartbeat) 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Validate every reported group before publishing any part of the heartbeat.
-	updates := make(map[groupKey]cpconfig.GroupMembership)
-	for _, p := range heartbeat.Partitions {
-		m := p.Membership
-		if m == nil {
-			continue
-		}
-		if p.Role != RaftRoleLeader || m.GroupID == "" || m.Index == 0 || m.Region != heartbeat.Region || m.PartitionID != p.PartitionID || m.ReporterID == 0 || len(m.Members) == 0 {
-			return 0, fmt.Errorf("%w: invalid leader membership report", ErrInvalidHeartbeat)
-		}
-		if s.snapshot.Config == nil {
-			return 0, fmt.Errorf("%w: missing topology", ErrInvalidHeartbeat)
-		}
-		assignment, ok := s.snapshot.Config.Assignment(m.Region, m.PartitionID)
-		if !ok {
-			return 0, fmt.Errorf("%w: unknown group assignment", ErrInvalidHeartbeat)
-		}
-		if assignment.GroupID != "" && assignment.GroupID != m.GroupID {
-			return 0, fmt.Errorf("%w: group incarnation does not match topology", ErrMembershipConflict)
-		}
-		peerIDs, nodeIDs := map[uint64]bool{}, map[string]bool{}
-		outgoingIDs := map[uint64]bool{}
-		reporter := false
-		for _, peer := range m.Members {
-			if peer.PeerID == 0 || peer.NodeID == "" || peer.Address == "" || peer.RaftAddress == "" || peerIDs[peer.PeerID] || nodeIDs[peer.NodeID] || (peer.Voter && peer.Learner) || (!peer.Voter && !peer.Learner && !peer.OutgoingVoter) {
-				return 0, fmt.Errorf("%w: invalid or duplicate member", ErrInvalidHeartbeat)
-			}
-			peerIDs[peer.PeerID], nodeIDs[peer.NodeID] = true, true
-			outgoingIDs[peer.PeerID] = peer.OutgoingVoter
-			if peer.PeerID == m.ReporterID && peer.NodeID == heartbeat.NodeID && peer.Voter {
-				reporter = true
-			}
-		}
-		if !reporter {
-			return 0, fmt.Errorf("%w: reporter is not a voter", ErrInvalidHeartbeat)
-		}
-		removedIDs := map[uint64]bool{}
-		for _, id := range m.RemovedIDs {
-			if id == 0 || (peerIDs[id] && (!m.Joint || !outgoingIDs[id])) || removedIDs[id] {
-				return 0, fmt.Errorf("%w: invalid or duplicate removed peer", ErrInvalidHeartbeat)
-			}
-			removedIDs[id] = true
-		}
-		key := groupKey{m.Region, m.PartitionID}
-		if old, ok := s.memberships[key]; ok {
-			if old.GroupID != m.GroupID {
-				return 0, fmt.Errorf("%w: group incarnation changed", ErrMembershipConflict)
-			}
-			if m.Index < old.Index {
-				continue
-			}
-			if m.Index == old.Index && !sameMembership(old, *m) {
-				return 0, fmt.Errorf("%w: same index has different content", ErrMembershipConflict)
-			}
-		}
-		if old, ok := s.memberships[key]; ok && m.Index == old.Index && p.Term < old.Term {
-			continue
-		}
-		copyOf := *m
-		copyOf.Term = p.Term
-		copyOf.Members = append([]cpconfig.GroupMember(nil), m.Members...)
-		copyOf.RemovedIDs = append([]uint64(nil), m.RemovedIDs...)
-		updates[key] = copyOf
+
+	updates, err := acceptedMemberships(s.snapshot.Config, s.memberships, heartbeat)
+	if err != nil {
+		return 0, err
 	}
 	for key, m := range updates {
 		if m.Index > s.memberships[key].Index {
@@ -133,7 +74,7 @@ func (s *MemoryStore) UpsertHeartbeat(ctx context.Context, heartbeat Heartbeat) 
 		}
 		s.memberships[key] = m
 	}
-	s.recordReplicaReads(heartbeat, updates)
+	s.replicaReads = recordReplicaReads(s.snapshot.Config, s.replicaReads, heartbeat, updates)
 	s.heartbeats[heartbeat.NodeID] = CloneHeartbeat(heartbeat)
 	// Track receipt times by region independently of the routing heartbeat.
 	source := heartbeatSource{nodeID: heartbeat.NodeID, region: heartbeat.Region}
@@ -184,11 +125,11 @@ func (s *MemoryStore) Config(ctx context.Context) (Snapshot, error) {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	var config *cpconfig.Config
-	if s.snapshot.Config != nil {
-		config = s.snapshot.Config.Clone()
+	out := Snapshot{Revision: s.snapshot.Revision, Config: s.snapshot.Config.Clone()}
+	for _, m := range s.memberships {
+		out.AppliedMemberships = append(out.AppliedMemberships, m.Clone())
 	}
-	return Snapshot{Revision: s.snapshot.Revision, Config: config}, nil
+	return out, nil
 }
 
 // ApplyConfig реализует Store.
@@ -201,13 +142,8 @@ func (s *MemoryStore) ApplyConfig(ctx context.Context, config *cpconfig.Config) 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.snapshot.Config != nil {
-		if config.Revision <= s.snapshot.Revision {
-			return fmt.Errorf("%w: have %d, got %d", cpconfig.ErrStaleRevision, s.snapshot.Revision, config.Revision)
-		}
-		if config.PartitionCount != s.snapshot.Config.PartitionCount {
-			return fmt.Errorf("%w: have %d, got %d", cpconfig.ErrPartitionCountChanged, s.snapshot.Config.PartitionCount, config.PartitionCount)
-		}
+	if err := validateConfigTransition(s.snapshot, config); err != nil {
+		return err
 	}
 	for key, m := range s.memberships {
 		if assignment, ok := config.Assignment(key.region, key.partition); !ok || (assignment.GroupID != "" && assignment.GroupID != m.GroupID) {
@@ -262,19 +198,7 @@ func (s *MemoryStore) liveConfigLocked(now time.Time, ttl time.Duration) Snapsho
 			live:      received && now.Sub(heartbeat.ReceivedAt) <= ttl,
 		}
 	})
-	if view.Config != nil {
-		master := view.Config.MasterRegion()
-		for i := range view.Config.Partitions {
-			assignment := &view.Config.Partitions[i]
-			if assignment.Region != master {
-				paused, observed := s.replicaReads[assignment.PartitionID].paused[assignment.Region]
-				assignment.ReplicationReadObserved, assignment.ReplicationReadPaused = observed, paused
-				// Until CP can restore read decisions from disk, a fresh CP must
-				// get the master's explicit permission before reopening local reads.
-				assignment.Readable = assignment.Readable && observed && !paused
-			}
-		}
-	}
+	applyReplicaReads(view.Config, s.replicaReads)
 	view.BootstrapDiscovery = s.bootstrapDiscovery
 	return view
 }
@@ -285,19 +209,18 @@ type replicaReadDecisions struct {
 	paused          map[string]bool
 }
 
-// Keep explicit master decisions across heartbeat expiry. A follower report or
-// a missing field cannot reopen a route that the source leader suspended.
-func (s *MemoryStore) recordReplicaReads(heartbeat Heartbeat, accepted map[groupKey]cpconfig.GroupMembership) {
-	cfg := s.snapshot.Config
-	if cfg == nil || heartbeat.Region != cfg.MasterRegion() {
-		return
+// recordReplicaReads updates explicit master decisions.
+// The caller owns decisions and must synchronize access to it.
+func recordReplicaReads(config *cpconfig.Config, decisions map[uint32]replicaReadDecisions, heartbeat Heartbeat, accepted map[groupKey]cpconfig.GroupMembership) map[uint32]replicaReadDecisions {
+	if config == nil || heartbeat.Region != config.MasterRegion() {
+		return decisions
 	}
 	for _, p := range heartbeat.Partitions {
 		m, ok := accepted[groupKey{heartbeat.Region, p.PartitionID}]
 		if !ok || !p.Ready || len(p.ReplicaReads) == 0 {
 			continue
 		}
-		previous := s.replicaReads[p.PartitionID]
+		previous := decisions[p.PartitionID]
 		if previous.groupID == m.GroupID && (p.Term < previous.term || p.AppliedIndex < previous.index) {
 			continue
 		}
@@ -305,16 +228,22 @@ func (s *MemoryStore) recordReplicaReads(heartbeat Heartbeat, accepted map[group
 			previous.paused = make(map[string]bool)
 		}
 		for region, pause := range p.ReplicaReads {
-			if _, ok := cfg.Assignment(region, p.PartitionID); ok && region != heartbeat.Region {
+			if _, ok := config.Assignment(region, p.PartitionID); ok &&
+				region != heartbeat.Region {
 				previous.paused[region] = pause
 			}
 		}
-		previous.region, previous.groupID, previous.term, previous.index = heartbeat.Region, m.GroupID, p.Term, p.AppliedIndex
-		if s.replicaReads == nil {
-			s.replicaReads = make(map[uint32]replicaReadDecisions)
+		previous.region = heartbeat.Region
+		previous.groupID = m.GroupID
+		previous.term = p.Term
+		previous.index = p.AppliedIndex
+
+		if decisions == nil {
+			decisions = make(map[uint32]replicaReadDecisions)
 		}
-		s.replicaReads[p.PartitionID] = previous
+		decisions[p.PartitionID] = previous
 	}
+	return decisions
 }
 
 func sameMembership(a, b cpconfig.GroupMembership) bool {
@@ -344,4 +273,100 @@ func sameMembership(a, b cpconfig.GroupMembership) bool {
 	slices.Sort(ar)
 	slices.Sort(br)
 	return reflect.DeepEqual(ac, bc) && reflect.DeepEqual(ar, br)
+}
+
+// acceptedMemberships validates all reported groups before returning updates.
+// It does not modify config, current, or heartbeat.
+func acceptedMemberships(config *cpconfig.Config, current map[groupKey]cpconfig.GroupMembership, heartbeat Heartbeat) (map[groupKey]cpconfig.GroupMembership, error) {
+	updates := make(map[groupKey]cpconfig.GroupMembership)
+	for _, p := range heartbeat.Partitions {
+		m := p.Membership
+		if m == nil {
+			continue
+		}
+		if p.Role != RaftRoleLeader || m.GroupID == "" || m.Index == 0 ||
+			m.Region != heartbeat.Region || m.PartitionID != p.PartitionID ||
+			m.ReporterID == 0 || len(m.Members) == 0 {
+			return nil, fmt.Errorf("%w: invalid leader membership report", ErrInvalidHeartbeat)
+		}
+		if config == nil {
+			return nil, fmt.Errorf("%w: missing topology", ErrInvalidHeartbeat)
+		}
+		assignment, ok := config.Assignment(m.Region, m.PartitionID)
+		if !ok {
+			return nil, fmt.Errorf("%w: unknown group assignment", ErrInvalidHeartbeat)
+		}
+		if assignment.GroupID != "" && assignment.GroupID != m.GroupID {
+			return nil, fmt.Errorf("%w: group incarnation does not match topology", ErrMembershipConflict)
+		}
+
+		peerIDs, nodeIDs := map[uint64]bool{}, map[string]bool{}
+		outgoingIDs := map[uint64]bool{}
+		reporter := false
+		for _, peer := range m.Members {
+			if peer.PeerID == 0 || peer.NodeID == "" ||
+				peer.Address == "" || peer.RaftAddress == "" ||
+				peerIDs[peer.PeerID] || nodeIDs[peer.NodeID] ||
+				(peer.Voter && peer.Learner) ||
+				(!peer.Voter && !peer.Learner && !peer.OutgoingVoter) {
+				return nil, fmt.Errorf("%w: invalid or duplicate member", ErrInvalidHeartbeat)
+			}
+			peerIDs[peer.PeerID], nodeIDs[peer.NodeID] = true, true
+			outgoingIDs[peer.PeerID] = peer.OutgoingVoter
+			if peer.PeerID == m.ReporterID && peer.NodeID == heartbeat.NodeID && peer.Voter {
+				reporter = true
+			}
+		}
+		if !reporter {
+			return nil, fmt.Errorf("%w: reporter is not a voter", ErrInvalidHeartbeat)
+		}
+
+		removedIDs := map[uint64]bool{}
+		for _, id := range m.RemovedIDs {
+			if id == 0 || (peerIDs[id] && (!m.Joint || !outgoingIDs[id])) || removedIDs[id] {
+				return nil, fmt.Errorf("%w: invalid or duplicate removed peer", ErrInvalidHeartbeat)
+			}
+			removedIDs[id] = true
+		}
+
+		key := groupKey{m.Region, m.PartitionID}
+		if old, ok := current[key]; ok {
+			if old.GroupID != m.GroupID {
+				return nil, fmt.Errorf("%w: group incarnation changed", ErrMembershipConflict)
+			}
+			if m.Index < old.Index {
+				continue
+			}
+			if m.Index == old.Index && !sameMembership(old, *m) {
+				return nil, fmt.Errorf("%w: same index has different content", ErrMembershipConflict)
+			}
+			if m.Index == old.Index && p.Term < old.Term {
+				continue
+			}
+		}
+
+		copyOf := m.Clone()
+		copyOf.Term = p.Term
+		updates[key] = copyOf
+	}
+	return updates, nil
+}
+
+// applyReplicaReads restricts regional reads using explicit master decisions.
+// It modifies the supplied live configuration.
+func applyReplicaReads(config *cpconfig.Config, decisions map[uint32]replicaReadDecisions) {
+	if config == nil {
+		return
+	}
+	master := config.MasterRegion()
+	for i := range config.Partitions {
+		assignment := &config.Partitions[i]
+		if assignment.Region == master {
+			continue
+		}
+		paused, observed := decisions[assignment.PartitionID].paused[assignment.Region]
+		assignment.ReplicationReadObserved = observed
+		assignment.ReplicationReadPaused = paused
+		assignment.Readable = assignment.Readable && observed && !paused
+	}
 }

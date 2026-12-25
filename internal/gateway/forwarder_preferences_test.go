@@ -39,7 +39,7 @@ func TestForwarderLateOldSuccessCannotEraseNewPreference(t *testing.T) {
 	oldDone := make(chan error, 1)
 	go func() {
 		defer close(oldDone)
-		oldDone <- f.forward(context.Background(), 0, true, false, "put", func(context.Context, pb.CacheGatewayClient, string) error {
+		oldDone <- f.forward(context.Background(), 0, masterWrite, false, "put", func(context.Context, pb.CacheGatewayClient, Leader) error {
 			close(started)
 			<-release
 			return nil
@@ -61,7 +61,8 @@ func TestForwarderLateOldSuccessCannotEraseNewPreference(t *testing.T) {
 	if err := r.ApplyView(view); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.forward(context.Background(), 0, true, false, "put", func(_ context.Context, _ pb.CacheGatewayClient, addr string) error {
+	if err := f.forward(context.Background(), 0, masterWrite, false, "put", func(_ context.Context, _ pb.CacheGatewayClient, node Leader) error {
+		addr := node.Address
 		if addr == "a2" {
 			st, _ := status.New(codes.FailedPrecondition, "not leader").WithDetails(&errdetails.ErrorInfo{Reason: "NOT_LEADER", Domain: "oracache.shardraft", Metadata: map[string]string{"address": "a3", "term": "3"}})
 			return st.Err()
@@ -79,7 +80,7 @@ func TestForwarderLateOldSuccessCannotEraseNewPreference(t *testing.T) {
 		t.Fatal(err)
 	}
 	var first string
-	if err := f.forward(context.Background(), 0, true, false, "put", func(_ context.Context, _ pb.CacheGatewayClient, addr string) error { first = addr; return nil }); err != nil {
+	if err := f.forward(context.Background(), 0, masterWrite, false, "put", func(_ context.Context, _ pb.CacheGatewayClient, node Leader) error { first = node.Address; return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if first != "a3" {
@@ -97,9 +98,9 @@ func TestForwarderHintsCannotCrossConfiguredRegions(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		write                  bool
+		mode                   routeMode
 		first, second, foreign string
-	}{{true, "a1", "a2", "b1"}, {false, "b1", "b2", "a1"}} {
+	}{{masterWrite, "a1", "a2", "b1"}, {localRead, "b1", "b2", "a1"}} {
 		f := &Forwarder{Router: r, Dial: func(addr string) (pb.CacheGatewayClient, error) {
 			if addr == tc.foreign {
 				t.Errorf("cross-region destination %s", addr)
@@ -107,8 +108,8 @@ func TestForwarderHintsCannotCrossConfiguredRegions(t *testing.T) {
 			return nil, nil
 		}}
 		var calls []string
-		if err := f.forward(context.Background(), 0, tc.write, false, "test", func(_ context.Context, _ pb.CacheGatewayClient, addr string) error {
-			calls = append(calls, addr)
+		if err := f.forward(context.Background(), 0, tc.mode, false, "test", func(_ context.Context, _ pb.CacheGatewayClient, node Leader) error {
+			calls = append(calls, node.Address)
 			if len(calls) == 1 {
 				st, _ := status.New(codes.FailedPrecondition, "not leader").WithDetails(&errdetails.ErrorInfo{Reason: "NOT_LEADER", Domain: "oracache.shardraft", Metadata: map[string]string{"address": tc.foreign}})
 				return st.Err()
@@ -118,14 +119,14 @@ func TestForwarderHintsCannotCrossConfiguredRegions(t *testing.T) {
 			t.Fatal(err)
 		}
 		if len(calls) != 2 || calls[0] != tc.first || calls[1] != tc.second {
-			t.Fatalf("write=%t: attempts %v", tc.write, calls)
+			t.Fatalf("mode=%d: attempts %v", tc.mode, calls)
 		}
 	}
 }
 
 func TestForwarderRejectsUnconfiguredLearnedPreference(t *testing.T) {
 	r := preferenceRouter(t)
-	route, token, err := r.forwardingRoute(0, true)
+	route, token, err := r.forwardingRoute(0, masterWrite)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +137,7 @@ func TestForwarderRejectsUnconfiguredLearnedPreference(t *testing.T) {
 		return nil, nil
 	}}
 	var first string
-	if err := f.forward(context.Background(), 0, true, false, "put", func(_ context.Context, _ pb.CacheGatewayClient, addr string) error { first = addr; return nil }); err != nil {
+	if err := f.forward(context.Background(), 0, masterWrite, false, "put", func(_ context.Context, _ pb.CacheGatewayClient, node Leader) error { first = node.Address; return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if first != "a1" {

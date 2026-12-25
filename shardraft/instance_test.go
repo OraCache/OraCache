@@ -14,7 +14,10 @@ import (
 	"time"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/internal/cache"
+	"github.com/OraCache/oracache/internal/sharding"
+	"github.com/OraCache/oracache/internal/store"
 	"github.com/OraCache/oracache/shardraft"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
@@ -75,6 +78,7 @@ func newCluster(t *testing.T, mode shardraft.ReadMode) *cluster {
 	c := &cluster{network: shardraft.NewMemoryNetwork()}
 	for i := 0; i < 3; i++ {
 		cfg := testConfig(uint64(i+1), 3)
+		cfg.RetainEntries = new(uint64)
 		cfg.ReadMode = mode
 		backend := &observedCache{Server: cache.New()}
 		n, err := shardraft.NewInstance(cfg, shardraft.AdaptCache(backend), c.network)
@@ -134,6 +138,97 @@ func put(t *testing.T, n *shardraft.Instance, key, value string) *pb.PutResponse
 		t.Fatalf("Put: %v, %v", r, err)
 	}
 	return r
+}
+
+type stalledReplication struct {
+	*shardraft.MemoryNetwork
+	target         atomic.Uint64
+	heartbeatIndex atomic.Uint64
+}
+
+func (s *stalledReplication) Send(ctx context.Context, group string, to uint64, data []byte) error {
+	if to == s.target.Load() {
+		var m raftpb.Message
+		if err := m.Unmarshal(data); err != nil {
+			return err
+		}
+		if m.Type == raftpb.MsgHeartbeat {
+			s.heartbeatIndex.Store(m.Index)
+		}
+		if m.Type == raftpb.MsgApp {
+			return nil
+		}
+	}
+	return s.MemoryNetwork.Send(ctx, group, to, data)
+}
+
+func TestFollowerReadyRequiresFreshLeaderCommit(t *testing.T) {
+	net := &stalledReplication{MemoryNetwork: shardraft.NewMemoryNetwork()}
+	c := &cluster{network: net.MemoryNetwork}
+	for id := uint64(1); id <= 3; id++ {
+		n, err := shardraft.NewInstance(testConfig(id, 3), shardraft.AdaptCache(cache.New()), net)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := net.Register(n); err != nil {
+			t.Fatal(err)
+		}
+		c.nodes = append(c.nodes, n)
+		runNode(t, n)
+	}
+	leader := c.leader(t, 0)
+	follower := c.nodes[leader.Status().PeerID%3]
+	eventually(t, "initial catchup", func() bool {
+		return follower.Status().Ready && follower.Status().AppliedIndex == leader.Status().CommitIndex
+	})
+	net.target.Store(follower.Status().PeerID)
+	put(t, leader, "key", "missing")
+	eventually(t, "leader heartbeat exposes lag", func() bool {
+		return net.heartbeatIndex.Load() == leader.Status().CommitIndex && !follower.HeartbeatStatus().Ready && !follower.Status().Ready
+	})
+	s, _ := follower.HeartbeatState()
+	if s.Ready || s.LeaderID != leader.Status().PeerID || s.AppliedIndex != s.CommitIndex || s.CommitIndex >= leader.Status().CommitIndex {
+		t.Fatalf("stranded follower ready=%v applied=%d commit=%d leader commit=%d", s.Ready, s.AppliedIndex, s.CommitIndex, leader.Status().CommitIndex)
+	}
+	net.target.Store(0)
+	eventually(t, "catchup", func() bool {
+		return follower.HeartbeatStatus().Ready && follower.Status().AppliedIndex == leader.Status().CommitIndex
+	})
+	for _, n := range c.nodes {
+		net.Cut(s.GroupID, s.PeerID, n.Status().PeerID, true)
+	}
+	eventually(t, "disconnected", func() bool { return !follower.Status().Ready && !follower.HeartbeatStatus().Ready })
+}
+
+func TestFollowerReadyRequiresCurrentTerm(t *testing.T) {
+	cfg := testConfig(1, 3)
+	n, err := shardraft.NewInstance(cfg, shardraft.AdaptCache(cache.New()), shardraft.NewMemoryNetwork())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runNode(t, n)
+	eventually(t, "bootstrap", func() bool { return n.Status().Member })
+	s := n.Status()
+	heartbeat := func(term, index uint64) {
+		t.Helper()
+		m := raftpb.Message{Type: raftpb.MsgHeartbeat, From: 2, To: 1, Term: term, Commit: s.CommitIndex, Index: index}
+		data, err := m.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.Step(context.Background(), cfg.GroupID, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	heartbeat(s.Term+1, s.CommitIndex)
+	eventually(t, "fresh heartbeat", func() bool { return n.Status().Ready })
+	heartbeat(s.Term+2, 0)
+	eventually(t, "same leader in new term", func() bool { return n.Status().Term == s.Term+2 })
+	if n.Status().Ready {
+		t.Fatal("heartbeat without leader commit reused previous term")
+	}
+	heartbeat(s.Term+2, s.CommitIndex)
+	eventually(t, "current term heartbeat", func() bool { return n.Status().Ready })
 }
 
 // TestClusterPutGetAndFailover is the executable PoC: three instances, three
@@ -200,6 +295,49 @@ func TestClusterPutGetAndFailover(t *testing.T) {
 	g, _ = c.caches[leader.Status().PeerID-1].Get(context.Background(), &pb.GetRequest{Key: "no-quorum"})
 	if g.Status != pb.GetStatus_GET_STATUS_MISS {
 		t.Fatal("uncommitted proposal changed cache")
+	}
+}
+
+func TestRepeatedLongKeyFallsBackToInlineCheckpoint(t *testing.T) {
+	c := &cluster{network: shardraft.NewMemoryNetwork()}
+	for id := uint64(1); id <= 3; id++ {
+		cfg := testConfig(id, 3)
+		cfg.MaxCommandBytes, cfg.MaxWireBytes, cfg.SnapshotEntries = 1<<20, 8<<20, 512
+		cfg.ReadMode = shardraft.Local
+		data, err := store.New(store.Config{MaxVersions: 16, MaxBytes: 1 << 20, MaxValueBytes: 1024})
+		if err != nil {
+			t.Fatal(err)
+		}
+		machine := sharding.NewMachine(data, &spb.Group{GroupId: cfg.GroupID, ShardId: "0", Region: "test", MasterRegion: "test"}, 0, nil)
+		n, err := shardraft.NewInstance(cfg, machine, c.network)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.network.Register(n); err != nil {
+			t.Fatal(err)
+		}
+		c.nodes = append(c.nodes, n)
+	}
+	runNode(t, c.nodes[0])
+	runNode(t, c.nodes[1])
+	leader := c.leader(t, 0)
+	// The arena repeats the key per version; the inline checkpoint stores it once.
+	key := strings.Repeat("k", 512<<10)
+	for i := range 16 {
+		put(t, leader, key, fmt.Sprint(i))
+	}
+	for range 500 { // force peer 3 beyond the retained log tail
+		put(t, leader, "tail", "v")
+	}
+	eventually(t, "inline checkpoint", func() bool { return leader.Status().LastCheckpoint.Bytes > 0 })
+	late := c.nodes[2]
+	runNode(t, late)
+	eventually(t, "inline restore", func() bool { return late.Status().SnapshotIndex >= 512 && late.Status().Ready })
+	for rev := uint64(1); rev <= 16; rev++ {
+		got, err := late.Get(t.Context(), &pb.GetRequest{Key: key, Rev: rev})
+		if err != nil || string(got.GetData()) != fmt.Sprint(rev-1) {
+			t.Fatalf("restored revision %d: %v, %v", rev, got, err)
+		}
 	}
 }
 

@@ -14,6 +14,23 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// The catalog also contains prepared groups. Only initial owners have
+// partitions in the warmup bundle, even after subsequent migrations.
+func (n *Node) matchesLayout(cfg *cpconfig.Config) bool {
+	count := cfg.PartitionCount
+	top := n.agent.Topology()
+	if n.cfg.BucketRouting != (top != nil) {
+		return false
+	}
+	if top != nil {
+		count = max(1, top.InitialShards)
+		if count != max(1, n.cfg.InitialShards) {
+			return false
+		}
+	}
+	return n.bootstrapPartitionCount == 0 || n.bootstrapPartitionCount == count
+}
+
 // requireCacheRoute checks the last accepted topology before any client cache
 // operation reaches Raft. One config observation governs the entire batch.
 func (n *Node) requireCacheRoute(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
@@ -32,8 +49,8 @@ func (n *Node) requireCacheRoute(ctx context.Context, req any, info *grpc.UnaryS
 		if config == nil {
 			return nil, status.Error(codes.Unavailable, "storage node has not received its Control Plane configuration")
 		}
-		if count != 0 && count != config.PartitionCount {
-			return nil, status.Error(codes.FailedPrecondition, "configured partition count differs from the bootstrap partition count")
+		if !n.matchesLayout(config) {
+			return nil, status.Error(codes.FailedPrecondition, "storage routing or bootstrap partition count differs from the Control Plane topology")
 		}
 		count = config.PartitionCount
 		assignment, placed := config.Assignment(n.cfg.Region, n.cfg.ShardID)
@@ -61,7 +78,8 @@ func (n *Node) requireCacheRoute(ctx context.Context, req any, info *grpc.UnaryS
 		if key == "" {
 			return errEmptyKey
 		}
-		if partition.Of(key, count) != n.cfg.ShardID {
+		// The bucket FSM validates ownership and epoch at Raft apply time.
+		if !n.cfg.BucketRouting && partition.Of(key, count) != n.cfg.ShardID {
 			return status.Error(codes.FailedPrecondition, "cache key belongs to a different partition")
 		}
 		return nil

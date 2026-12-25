@@ -58,7 +58,7 @@ func (n *Instance) prepareTTLWrite(r request) (request, error) {
 		return r, nil
 	}
 
-	message, err := decodeRequest(r.op, r.data)
+	message, err := decodeRequest(r.op, r.body())
 	if err != nil {
 		return r, err
 	}
@@ -95,7 +95,7 @@ func (n *Instance) prepareTTLWrite(r request) (request, error) {
 		)
 	}
 
-	data, err := proto.Marshal(command)
+	data, err := proto.MarshalOptions{UseCachedSize: true}.MarshalAppend(r.data[:commandHeader], command)
 	if err != nil {
 		return r, status.Error(codes.Internal, "cannot encode TTL write")
 	}

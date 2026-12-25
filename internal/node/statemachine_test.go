@@ -182,7 +182,7 @@ func newMemClusterWithOptions(t *testing.T, ttl time.Duration, wrap func(int, *n
 		inst, err := shardraft.NewInstance(shardraft.Config{
 			RegionID: "r", ShardID: 1, GroupID: "r/s1/test", PeerID: peers[i].ID, Peers: peers,
 			TickInterval: 10 * time.Millisecond, ElectionTicks: 15, HeartbeatTicks: 1,
-			RequestTimeout: 3 * time.Second, SendTimeout: 100 * time.Millisecond, SnapshotEntries: 8,
+			RequestTimeout: 3 * time.Second, SendTimeout: 100 * time.Millisecond, SnapshotEntries: 8, RetainEntries: new(uint64),
 			Logger: &raft.DefaultLogger{Logger: log.New(io.Discard, "", 0)},
 			TTL:    ttl,
 		}, wrap(i, sm), c.network)

@@ -1,14 +1,34 @@
 package shardraft
 
 import (
+	"bytes"
 	"encoding/binary"
 	"testing"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	rpb "github.com/OraCache/oracache/gen/replication/v1"
+	bpb "github.com/OraCache/oracache/gen/sharding/v1"
 	spb "github.com/OraCache/oracache/gen/shardraft/v1"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestBucketPageBorrowsLogEntry(t *testing.T) {
+	page := bytes.Repeat([]byte("arena"), 10000)
+	j := &bpb.Journal{Page: 1, Pages: 1, Snapshot: &bpb.Image{Store: page}}
+	cmd := &bpb.Command{Request: &bpb.Command_Control{Control: &bpb.Control{Step: bpb.Control_IMPORT, Journal: j}}}
+	data, err := proto.Marshal(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := decodeRequest(opBucketCommand, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := decoded.(*bpb.Command).GetControl().Journal.Snapshot.Store
+	if !bytes.Equal(got, page) || &got[0] != &data[bytes.Index(data, page)] || cap(got) != len(got) {
+		t.Fatal("second retained page copy")
+	}
+}
 
 func TestDecodeLegacySnapshotAndTTLCommands(t *testing.T) {
 	point := &rpb.ResyncPoint{Generation: 1}

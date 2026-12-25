@@ -6,6 +6,8 @@ import (
 	"sync"
 
 	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type endpoint struct {
@@ -40,11 +42,26 @@ func (m *MemoryNetwork) Register(n *Instance) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	key := endpoint{n.cfg.GroupID, n.cfg.PeerID}
+	for _, registered := range m.nodes {
+		if registered.cfg.GroupID == n.cfg.GroupID && registered.wireGroup != n.wireGroup {
+			return fmt.Errorf("incompatible FSM configuration for group %s", n.cfg.GroupID)
+		}
+	}
+	key := endpoint{n.wireGroup, n.cfg.PeerID}
 	if _, exists := m.nodes[key]; exists {
 		return fmt.Errorf("peer already registered")
 	}
 	m.nodes[key] = n
+	return nil
+}
+
+func (m *MemoryNetwork) CheckLearner(_ context.Context, group string, peer Peer) error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	n := m.nodes[endpoint{group, peer.ID}]
+	if n == nil || !n.cfg.Join || !n.Status().Running {
+		return status.Error(codes.FailedPrecondition, "expected a compatible running join peer")
+	}
 	return nil
 }
 
@@ -68,10 +85,32 @@ func (m *MemoryNetwork) Send(ctx context.Context, group string, to uint64, data 
 	}
 	m.mu.RLock()
 	n := m.nodes[endpoint{group, to}]
-	blocked := m.blocked[link{group, message.From, to}]
+	blocked := n != nil && m.blocked[link{n.cfg.GroupID, message.From, to}]
 	m.mu.RUnlock()
 	if n == nil || blocked {
 		return fmt.Errorf("peer unavailable")
 	}
 	return n.Step(ctx, group, data)
+}
+
+// SendSnapshot passes the same framed stream a real transport sends, through a
+// pipe, so in-process clusters exercise the streaming receiver.
+func (m *MemoryNetwork) SendSnapshot(ctx context.Context, group string, to uint64, data []byte, image SnapshotImage) error {
+	var message raftpb.Message
+	if err := message.Unmarshal(data); err != nil {
+		return err
+	}
+	m.mu.RLock()
+	n := m.nodes[endpoint{group, to}]
+	blocked := n != nil && m.blocked[link{n.cfg.GroupID, message.From, to}]
+	m.mu.RUnlock()
+	if n == nil || blocked {
+		return fmt.Errorf("peer unavailable")
+	}
+	body, length, err := snapshotBody(ctx, data, image)
+	if err != nil {
+		return err
+	}
+	defer body.Close()
+	return n.ReceiveSnapshot(ctx, group, body, length)
 }

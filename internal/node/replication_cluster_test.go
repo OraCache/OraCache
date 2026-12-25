@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"testing"
 	"time"
@@ -37,10 +38,13 @@ type regionTestGroup struct {
 	cpAddr      string
 	storeConfig store.Config
 	ttl         time.Duration
+
+	snapshotEntries [3]uint64
+	retainEntries   *uint64
 }
 
 func newRegionGroup(t *testing.T, ctx context.Context) *regionTestGroup {
-	g := &regionTestGroup{t: t, ctx: ctx}
+	g := &regionTestGroup{t: t, ctx: ctx, snapshotEntries: [3]uint64{4, 4, 4}}
 	for i := range g.nodes {
 		g.grpc[i], g.raft[i] = storageListen(t), storageListen(t)
 	}
@@ -54,7 +58,13 @@ func (g *regionTestGroup) configure(region string, cfg replication.Config) {
 		peers = append(peers, node.Peer{ID: uint64(i + 1), NodeID: fmt.Sprintf("%s-%d", region, i), ClientAddr: g.grpc[i].Addr().String(), RaftURL: "http://" + g.raft[i].Addr().String() + "/raft"})
 	}
 	for i := range g.nodes {
-		n, err := node.New(node.Config{NodeID: peers[i].NodeID, Region: region, GroupID: region + "/0/test", PeerID: peers[i].ID, Peers: peers, Store: g.storeConfig, TTL: g.ttl, GRPCListener: g.grpc[i], RaftListener: g.raft[i], Replication: cfg, CPAddr: g.cpAddr, ConfigPullInterval: 20 * time.Millisecond, HeartbeatInterval: 20 * time.Millisecond, SnapshotEntries: 4, TickInterval: 20 * time.Millisecond, RequestTimeout: time.Second, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+		n, err := node.New(node.Config{
+			NodeID: peers[i].NodeID, Region: region, GroupID: region + "/0/test", PeerID: peers[i].ID, Peers: peers,
+			Store: g.storeConfig, TTL: g.ttl, GRPCListener: g.grpc[i], RaftListener: g.raft[i],
+			Replication: cfg, CPAddr: g.cpAddr, ConfigPullInterval: 20 * time.Millisecond, HeartbeatInterval: 20 * time.Millisecond,
+			SnapshotEntries: g.snapshotEntries[i], RetainEntries: g.retainEntries,
+			TickInterval: 20 * time.Millisecond, RequestTimeout: time.Second, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
 		if err != nil {
 			g.t.Fatal(err)
 		}
@@ -207,6 +217,10 @@ func TestCrossRegionReplicationBacklogSnapshotsAndLeaderChanges(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	a, b, c := newRegionGroup(t, ctx), newRegionGroup(t, ctx), newRegionGroup(t, ctx)
+	// Force a Raft snapshot without padding the WAN backlog to exceed default log retention.
+	a.retainEntries = new(uint64)
+	// A nonzero snapshot index on the late peer must come from an install, not local replay.
+	a.snapshotEntries[2] = math.MaxUint64
 	b.storeConfig = store.Config{MaxVersions: 4, MaxBytes: 2 * store.DefaultMaxBytes}
 	cpListener := storageListen(t)
 	cpStore := statestore.NewMemory()
@@ -253,14 +267,16 @@ func TestCrossRegionReplicationBacklogSnapshotsAndLeaderChanges(t *testing.T) {
 		}
 		return true
 	})
-	var revisions []uint64
-	for i := 0; i < 6; i++ {
+	beforeWrites := a.nodes[first].Status().AppliedIndex
+	var revisions [6]uint64
+	for i := range revisions {
 		out, err := a.clients[first].Put(ctx, &pb.PutRequest{Key: "k", Data: fmt.Append(nil, i)})
 		if err != nil || out.GetStatus() != pb.PutStatus_PUT_STATUS_OK {
 			t.Fatal(out, err)
 		}
-		revisions = append(revisions, out.Rev)
+		revisions[i] = out.Rev
 	}
+	eventuallyReplication(t, ctx, func() bool { return a.nodes[first].Status().SnapshotIndex > beforeWrites })
 	cLeader := c.leader()
 	eventuallyReplication(t, ctx, func() bool {
 		got, err := c.clients[cLeader].Get(ctx, &pb.GetRequest{Key: "k"})
@@ -276,7 +292,7 @@ func TestCrossRegionReplicationBacklogSnapshotsAndLeaderChanges(t *testing.T) {
 	})
 	a.start(2)
 	eventuallyReplication(t, ctx, func() bool {
-		return a.nodes[2].Status().SnapshotIndex > 0 && a.nodes[2].Store().Peek("k", 0).LatestRev == revisions[5]
+		return a.nodes[2].Status().SnapshotIndex > beforeWrites && a.nodes[2].Store().Peek("k", 0).LatestRev == revisions[5]
 	})
 	a.stop(first)
 	next := a.leader()

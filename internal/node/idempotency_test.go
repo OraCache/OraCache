@@ -10,6 +10,7 @@ import (
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	rpb "github.com/OraCache/oracache/gen/replication/v1"
 	spb "github.com/OraCache/oracache/gen/shardraft/v1"
+	"github.com/OraCache/oracache/internal/mutation"
 	"github.com/OraCache/oracache/internal/replication"
 	"github.com/OraCache/oracache/internal/store"
 	"github.com/OraCache/oracache/shardraft"
@@ -38,7 +39,7 @@ func TestIdempotencyPolicyMatchesExistingSinglePartitionGroups(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := fmt.Sprintf("idempotency_v1/write-fields:%x", sha256.Sum256(legacy))
-	got, budget, err := (IdempotencyConfig{Enabled: true}).policy(0, cfg, replication.Config{})
+	got, budget, err := (IdempotencyConfig{Enabled: true}).policy(0, cfg, replication.Config{}, false)
 	if err != nil || budget != 8<<20 || got != want {
 		t.Fatalf("policy = %s, budget = %d, error = %v, want %s and 8 MiB", got, budget, err, want)
 	}
@@ -81,8 +82,8 @@ func TestFrozenCheckpointKeepsIdempotencyAndOutboxAtCapturedIndex(t *testing.T) 
 		t.Fatal(err)
 	}
 	encode := m.CaptureCheckpoint()
-	m.ExpireIdempotencyRecords(retentionSeconds + 1)
-	if _, err := m.ApplyIdempotent(&pb.PutRequest{IdempotencyKey: new("later"), Key: "later"}, retentionSeconds+1, 4096); err != nil {
+	m.ExpireIdempotencyRecords(mutation.RetentionSeconds + 1)
+	if _, err := m.ApplyIdempotent(&pb.PutRequest{IdempotencyKey: new("later"), Key: "later"}, mutation.RetentionSeconds+1, 4096); err != nil {
 		t.Fatal(err)
 	}
 
@@ -107,7 +108,7 @@ func TestFrozenCheckpointKeepsIdempotencyAndOutboxAtCapturedIndex(t *testing.T) 
 func TestIdempotentReplayBypassesFullRegistry(t *testing.T) {
 	m := replicationMachine(t, true, 1)
 	req := &pb.PutRequest{IdempotencyKey: new("onetime"), Key: "k", Data: []byte("one")}
-	budget := recordCost(13)
+	budget := mutation.RecordCost(13)
 	first, err := m.ApplyIdempotent(req, 0, budget)
 	if err != nil {
 		t.Fatal(err)
@@ -155,7 +156,7 @@ func TestIdempotentBatchAdmissionAndOrderedReplay(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := m.ApplyIdempotent(req, 0, recordCost(45)-1); status.Code(err) != codes.ResourceExhausted {
+		if _, err := m.ApplyIdempotent(req, 0, mutation.RecordCost(45)-1); status.Code(err) != codes.ResourceExhausted {
 			t.Fatalf("got %v for batch without reservation", err)
 		}
 		after, err := m.Checkpoint()
@@ -205,7 +206,7 @@ func TestIdempotentRetentionStartsOnceAndOnlyCommittedExpiryDropsRecord(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	const expires = 10 + retentionSeconds + 1
+	const expires = 10 + mutation.RetentionSeconds + 1
 	for _, clock := range []uint64{9, expires - 1, expires + 100} {
 		m.ExpireIdempotencyRecords(expires - 1)
 		replay, err := m.ApplyIdempotent(req, clock, 4096)
@@ -275,7 +276,7 @@ func TestIdempotencyUpgradeRestoresRawStoreAndFormat2(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacyRaw := bytes.Replace(raw, []byte(`"format":3`), []byte(`"format":1`), 1)
+	legacyRaw := bytes.Replace(raw, []byte(`"format":4`), []byte(`"format":1`), 1)
 	for i, checkpoint := range [][]byte{legacyRaw, format2} {
 		restored := replicationMachine(t, true, 10)
 		if err := restored.Restore(checkpoint); err != nil {
