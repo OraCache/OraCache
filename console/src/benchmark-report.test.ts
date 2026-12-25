@@ -103,4 +103,26 @@ describe('Pulse mixed HTTP reports',()=>{
     expect(html).toContain('Automatic · up to 256');
     expect(benchmarkReport(run,'ru')).toContain('Успешные / по плану');
   });
+  it('labels successful GET-only, PUT-only and overall mixed p95 without changing the strict gate',()=>{
+    const scenario=(readCount:number,writeCount:number):Run=>({...read,settings:{...read.settings,rps:readCount,rate_mode:'fixed',pulse:{auto_concurrency:true,write_rps:writeCount}},results:read.results!.map((base,index)=>{
+      const selects=[readCount,Math.floor(readCount/2),0][index]!;
+      return {...phase(base.mode,base.p95_ms,selects),pulse:{
+        read:{sent:readCount,success:readCount,errors:0,late:0,capacity:0,p95_ms:readCount?base.p95_ms:undefined},
+        write:{sent:writeCount,success:writeCount,errors:0,late:0,capacity:0,p95_ms:writeCount?base.p95_ms:undefined},
+        ops:{select:selects,update:writeCount,get:readCount,fill:selects,invalidate:writeCount},missing:0,peak_in_flight:5,limit:256,verified_writes:writeCount,pg_updates:writeCount,
+      }};
+    })});
+    const kpi=(html:string)=>html.match(/<div class="kpis"><div>(.*?)<\/div>/)?.[1]??'';
+    const reads=kpi(benchmarkReport(scenario(100,0),'ru'));
+    expect(reads).toContain('успешные GET</span>');expect(reads).not.toContain('GET и PUT');expect(reads).toContain('-81,3%');
+    const writes=kpi(benchmarkReport(scenario(0,100),'ru'));
+    expect(writes).toContain('успешные PUT</span>');expect(writes).not.toContain('GET и PUT');expect(writes).toContain('-81,3%');
+    const mixed=scenario(80,20);
+    const mixedKPI=kpi(benchmarkReport(mixed,'ru'));expect(mixedKPI).toContain('Общий HTTP p95 · GET и PUT');expect(mixedKPI).toContain('успешные GET и PUT');expect(mixedKPI).toContain('-81,3%');
+    expect(kpi(benchmarkReport(mixed,'en'))).toContain('Overall HTTP p95 · GET and PUT');
+    mixed.results![1]!.pulse!.read.late=1;
+    const incomplete=kpi(benchmarkReport(mixed,'ru'));
+    expect(incomplete).toContain('Общий HTTP p95 · GET и PUT');expect(incomplete).toContain('Нет валидного относительного сравнения');expect(incomplete).not.toContain('%');
+  });
+
 });

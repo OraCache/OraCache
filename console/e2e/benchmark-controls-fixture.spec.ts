@@ -250,3 +250,65 @@ test('phase matrix isolates read and write samples and filters all charts by key
   expect(await matrix.locator('th,td').evaluateAll(cells=>cells.filter(c=>c.scrollWidth>c.clientWidth+1).map(c=>c.textContent))).toEqual([]);
   expect(errors).toEqual([]);
 });
+
+test('archived phase matrix keeps full names and linked metrics at narrow actual widths',async({page})=>{
+  const errors:string[]=[];page.on('pageerror',error=>errors.push(error.message));
+  await page.addInitScript(()=>localStorage.setItem('oracache-language','ru'));
+  await staticBundle(page);
+  const archived={...mixedPhaseFixture(),id:'e'.repeat(32)};
+  await page.route('**/api/v1/**',async route=>{
+    expect(route.request().method()).toBe('GET');
+    switch(new URL(route.request().url()).pathname){
+      case '/api/v1/config':return route.fulfill({json:configFixture});
+      case '/api/v1/snapshot':return route.fulfill({json:snapshotFixture()});
+      case '/api/v1/benchmark/runs/current':return route.fulfill({json:archived});
+      case '/api/v1/benchmark/runs/history':return route.fulfill({json:[archived]});
+      case '/api/v1/benchmark/runs/history/status':return route.fulfill({json:{persistent:true,saved_runs:1}});
+      case '/api/v1/benchmark/runs/'+archived.id:return route.fulfill({json:archived});
+      case '/api/v1/benchmark/topology':return route.fulfill({json:topologyFixture});
+      default:return route.fulfill({status:404,json:{error:'No external service in the UI fixture'}});
+    }
+  });
+  await page.goto(fixtureOrigin+'/benchmark?archive='+archived.id);
+  const journal=page.getByRole('dialog',{name:'Журнал прогонов'});
+  const matrix=journal.locator('.phase-evidence');
+  const table=matrix.getByRole('table');
+  const warm=matrix.getByRole('button',{name:'Прогретый кэш',exact:true});
+  const all=matrix.getByRole('button',{name:'Все этапы',exact:true});
+  await expect(matrix).toBeVisible();
+  await expect(table.getByRole('row')).toHaveCount(4);await expect(table.getByRole('columnheader')).toHaveCount(3);await expect(table.getByRole('rowheader')).toHaveCount(3);await expect(table.getByRole('cell')).toHaveCount(6);
+  for(const width of [320,390,768,1280]){
+    await page.setViewportSize({width,height:844});
+    const geometry=await matrix.evaluate(el=>({width:el.clientWidth,scroll:el.scrollWidth}));
+    expect(geometry.scroll).toBeLessThanOrEqual(geometry.width+1);
+    const rows=matrix.locator('.phase-row');
+    const labels=await rows.locator('th button').evaluateAll(buttons=>buttons.map(button=>{
+      const node=[...button.childNodes].find(n=>n.nodeType===Node.TEXT_NODE)!;const range=document.createRange();range.selectNodeContents(node);
+      return {text:node.textContent,lineCount:range.getClientRects().length,overflow:button.scrollWidth>button.clientWidth+1};
+    }));
+    expect(labels.map(x=>x.text)).toEqual(['Напрямую','Холодный кэш','Прогретый кэш']);
+    expect(labels.some(x=>x.overflow)).toBe(false);
+    if(geometry.width<=400){
+      expect(labels.every(x=>x.lineCount===1)).toBe(true);
+      await expect(rows.first()).toHaveCSS('display','grid');
+      const layout=await rows.evaluateAll(items=>items.map(row=>{const title=row.querySelector('th')!.getBoundingClientRect();const cells=[...row.querySelectorAll('td')].map(cell=>cell.getBoundingClientRect());return cells.length===2&&cells.every(cell=>cell.top>=title.bottom-1)&&Math.abs(cells[0]!.top-cells[1]!.top)<1;}));
+      expect(layout.every(Boolean)).toBe(true);
+      await expect(matrix.locator('.phase-narrow-label').first()).toBeVisible();
+      expect(await table.ariaSnapshot()).toContain('cell "11 мс"');
+      expect(await table.ariaSnapshot()).not.toContain('cell "p95');
+    }else{
+      await expect(rows.first()).toHaveCSS('display','table-row');
+      await expect(matrix.locator('.phase-narrow-label').first()).not.toBeVisible();
+    }
+    expect(await page.locator('body').evaluate(body=>body.scrollWidth)).toBeLessThanOrEqual(width);
+    await warm.focus();await warm.press('Enter');await expect(warm).toHaveAttribute('aria-pressed','true');await expect(warm).toBeFocused();
+    await expect(journal.locator('.pulse-charts [data-series="warm"]')).toHaveCount(4);
+    await all.focus();await all.press('Space');await expect(all).toHaveAttribute('aria-pressed','true');
+  }
+  expect(await table.getByRole('cell').evaluateAll(cells=>cells.every(cell=>cell.getAttribute('headers')?.split(' ').every(id=>!!document.getElementById(id))))).toBe(true);
+  await page.setViewportSize({width:390,height:844});
+  await matrix.getByRole('button',{name:'Запись',exact:true}).click();
+  for(const label of await matrix.locator('.phase-row td:nth-child(3) .phase-narrow-label').allTextContents())expect(label).toBe('Записей в БД');
+  await expect(matrix.locator('.phase-row.phase-cold td b')).toHaveText(['202 мс','20']);
+  expect(errors).toEqual([]);
+});

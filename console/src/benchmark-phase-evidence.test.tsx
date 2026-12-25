@@ -42,4 +42,20 @@ describe('phase evidence',()=>{
     const r=run();const p=r.results![2]!.pulse!;p.read.success=0;
     const html=render(r);expect(html).toContain('—');expect(html).not.toContain('class="phase-change"');
   });
+  it('keeps one semantic table with operation-specific compact labels and linked headers',()=>{
+    const r=run();
+    const ru=(showRead:boolean,showWrite:boolean)=>renderToStaticMarkup(<I18nProvider initialLang="ru"><PhaseEvidence run={r} showRead={showRead} showWrite={showWrite}/></I18nProvider>);
+    for(const html of [ru(true,false),ru(true,true)]){
+      expect(html).toContain('role="table"');expect(html).toContain('Задержка чтения · p95');
+      expect(html.match(/class="phase-narrow-label" aria-hidden="true">p95/g)).toHaveLength(3);
+      expect(html.match(/class="phase-narrow-label" aria-hidden="true">Чтений в БД/g)).toHaveLength(3);
+      expect(html.match(/role="cell" headers="[^" ]+ [^" ]+"/g)).toHaveLength(6);
+      expect(html.match(/role="rowheader"/g)).toHaveLength(3);
+      expect(html).toContain('Прогретый кэш');expect(html).not.toContain('Записей в БД');
+    }
+    const write=ru(false,true);expect(write).toContain('Задержка записи · p95');
+    expect(write.match(/class="phase-narrow-label" aria-hidden="true">Записей в БД/g)).toHaveLength(3);
+    expect(write).not.toContain('Чтений в БД');
+  });
+
 });

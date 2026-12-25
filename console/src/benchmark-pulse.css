@@ -90,7 +90,7 @@
 
 /* Comparable facts share a scale across stages. The rail itself remains empty
    until a real measurement exists; zero is printed as zero. */
-.phase-evidence { margin:14px 0; }
+.phase-evidence { margin:14px 0; container-type:inline-size; }
 .phase-change{font-size:12px;font-weight:700;color:var(--sub)}
 .phase-change[data-sign=lower]{color:var(--green)}
 .phase-change[data-sign=higher]{color:var(--accent)}
@@ -156,3 +156,28 @@
  .phase-cell b{text-align:start;min-width:0}
 }
 @media(prefers-reduced-motion:reduce){.phase-grid tr[data-active=true] th button svg{animation:none}}
+
+/* At the actual evidence width (including a narrow archive column), a whole
+   stage name gets its own row. Keep the same table, scopes, header IDs and
+   buttons; explicit table roles preserve the accessible grid semantics. */
+.phase-narrow-label{display:none}
+@container(max-width:400px){
+ .phase-grid{display:block}
+ .phase-grid thead,.phase-grid tbody{display:block}
+ .phase-grid tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:8px;align-items:start}
+ .phase-grid th,.phase-grid td{min-width:0;width:auto;padding:5px 6px;overflow-wrap:normal}
+ .phase-grid th:first-child{width:auto;grid-column:1/-1;position:relative}
+ .phase-grid thead{padding-bottom:3px;border-bottom:1px solid var(--edge)}
+ .phase-grid thead th{border-bottom:0;font-size:11px}
+ .phase-grid thead th:not(:first-child):not(:has(.phase-change)){padding:0;min-height:0}
+ .phase-grid thead th:not(:first-child):not(:has(.phase-change)) .phase-header-label{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+ .phase-grid tbody tr{padding:1px 0 6px;border-bottom:1px solid var(--edge)}
+ .phase-grid tbody th{border:0;padding:2px 6px}
+ .phase-grid th button{white-space:nowrap;word-break:normal;overflow-wrap:normal;min-height:40px;padding:4px 8px;gap:6px;max-width:100%;font-size:12px}
+ .phase-grid td{border:0;padding-top:0}
+ .phase-grid .phase-cell{display:grid;grid-template-columns:1fr;gap:4px;justify-items:stretch}
+ .phase-grid .phase-narrow-label{display:block;font-size:11px;font-weight:550;line-height:1.3;color:var(--sub);order:-1}
+ .phase-grid .phase-cell b{min-width:0;font-size:13px;text-align:start;white-space:nowrap}
+ .phase-grid .phase-cell b small{display:inline;margin:0;font-size:10px}
+ .phase-grid .phase-cell .phase-track{order:2;width:100%;height:4px}
+}
