@@ -2,7 +2,8 @@ import {Circle, LoaderCircle, Square, Triangle} from 'lucide-react';
 import {useState} from 'react';
 import type {Run, Result} from './benchmark';
 import {modes, phaseLabel, type Phase} from './benchmark-chart-utils';
-import {useI18n} from './i18n';
+import {useI18n,type Translate} from './i18n';
+import {readComparisonConstraint,type ReadComparisonConstraint} from './benchmark-repeatability';
 
 type Metric = 'read' | 'write' | 'select' | 'update';
 type Slots = [number | undefined, number | undefined, number | undefined];
@@ -16,28 +17,29 @@ function measure(r: Result | undefined, what: Metric) {
   return what === 'read' && r.success > 0 ? finite(r.p95_ms) : undefined;
 }
 
-// Totals and percentiles are valid comparisons only for a complete, equally
-// served trace on a stable topology. Raw observations remain visible otherwise.
-export function phaseEvidenceComparable(run?: Run): boolean {
-  if (run?.state !== 'done' || run.topology_status !== 'matched') return false;
-  const rows = modes.map(m => run.results?.find(r => r.mode === m));
-  if (rows.some(r => !r || r.errors || r.success !== r.requests || r.requests !== run.settings.requests || r.pg_selects !== r.db_selects || ['reset_or_eviction','counter_decreased','counter_inconsistent'].includes(r.pg_work_issue ?? ''))) return false;
-  const counts = rows.map(r => [r?.pulse?.read.success ?? r?.success, r?.pulse?.write.success ?? 0]);
-  return rows.every((r,i) => {
-    const p = r?.pulse;
-    return counts[i]![0] === counts[0]![0] && counts[i]![1] === counts[0]![1] &&
-      (!p || (p.missing === 0 && p.read.errors+p.write.errors+p.read.late+p.write.late+p.read.capacity+p.write.capacity === 0));
-  });
+export function phaseEvidenceComparable(run?:Run){return readComparisonConstraint(run)===undefined}
+function comparisonNote(c:ReadComparisonConstraint,t:Translate){
+  switch(c){
+    case 'topology':return t('No percentage: unchanged topology was not confirmed.','Без процентов: не подтверждено, что топология не менялась.');
+    case 'network':return t('No percentage: the configured network conditions were not verified.','Без процентов: не подтверждены условия сети.');
+    case 'errors':return t('No percentage: some requests failed.','Без процентов: часть запросов завершилась ошибкой.');
+    case 'skips':return t('No percentage: the generator skipped requests.','Без процентов: нагрузчик пропустил часть запросов.');
+    case 'counters':return t('No percentage: operation counters disagree or are incomplete.','Без процентов: счётчики операций не совпали или неполны.');
+    case 'workload':return t('No percentage: stages served different workloads.','Без процентов: этапы обработали разную нагрузку.');
+    case 'incomplete':return t('No percentage: the experiment is incomplete.','Без процентов: эксперимент не завершён.');
+  }
 }
 
 type Filter=Phase|'all';
-function Change({values,allowed}:{values:Slots;allowed:boolean}){
+function Change({values,allowed,latency}:{values:Slots;allowed:boolean;latency:boolean}){
   const {t,locale}=useI18n();
   const [direct,,warm]=values;
   if(!allowed||!direct||warm===undefined)return null;
   const pct=(warm-direct)/direct*100;
-  const sign=Math.abs(pct)<0.05?'same':pct<0?'lower':'higher';
-  return <span className="phase-change" data-sign={sign} title={t('Warm cache vs direct database','Прогретый кэш относительно прямой БД')}>{sign==='same'?'0':(pct<0?'−':'+')+Math.abs(pct).toLocaleString(locale,{maximumFractionDigits:1})}%</span>;
+  const sign=pct===0?'same':pct<0?'lower':'higher';
+  const percent=(Math.abs(pct)<.1?'<'+(.1).toLocaleString(locale):Math.abs(pct).toLocaleString(locale,{maximumFractionDigits:1}))+'%';
+  const word=latency?(pct<0?t('shorter','короче'):t('longer','дольше')):(pct<0?t('fewer','меньше'):t('more','больше'));
+  return <span className="phase-change" data-sign={sign} title={t('Warm cache vs direct database','Прогретый кэш относительно прямой БД')}>{sign==='same'?t('no change','без изменений'):locale.startsWith('ru')?`на ${percent} ${word}`:`${percent} ${word}`}</span>;
 }
 
 export function PhaseEvidence({run,showWrite,showRead=true,filter='all',setFilter}: {
@@ -48,7 +50,7 @@ export function PhaseEvidence({run,showWrite,showRead=true,filter='all',setFilte
   const op=showRead&&showWrite?choice:showWrite?'write':'read';
   const rows=modes.map(m=>run?.results?.find(r=>r.mode===m));
   const finished=run?.state==='done'&&rows.every(Boolean);
-  const comparable=phaseEvidenceComparable(run);
+  const reason=readComparisonConstraint(run),comparable=!reason;
   const current=(m:Phase)=>run?.state==='running'&&run.phase===m;
   const values=(metric:Metric):Slots=>modes.map((phase,i)=>{
     const live=current(phase)&&run?.live?.mode===phase?run.live:undefined;
@@ -65,7 +67,7 @@ export function PhaseEvidence({run,showWrite,showRead=true,filter='all',setFilte
     {showRead&&showWrite&&<div className="phase-op" role="group" aria-label={t('Compare operation','Сравнить операцию')}>{(['read','write'] as const).map(x=><button type="button" key={x} aria-pressed={x===op} onClick={()=>choose(x)}>{x==='read'?t('Read','Чтение'):t('Write','Запись')}</button>)}</div>}
     <table className="phase-grid"><caption className="sr-only">{t('Compare measured phases. Select a row to filter the charts.','Сравнение этапов. Нажмите название этапа, чтобы отфильтровать графики.')}</caption>
       <thead><tr><th scope="col"><button type="button" aria-pressed={filter==='all'} className="phase-all" onClick={()=>setFilter?.('all')} title={t('Show all phases in charts','Показать на графиках все этапы')}>{t('All stages','Все этапы')}</button></th>
-        {columns.map(col=><th key={col.key} scope="col"><span title={col.unit?t('95% of successful responses completed within this time','За это время завершились 95% успешных ответов'):undefined}>{col.label}</span><Change values={col.values} allowed={comparable}/></th>)}</tr></thead>
+        {columns.map(col=><th key={col.key} scope="col"><span title={col.unit?t('95% of successful responses completed within this time','За это время завершились 95% успешных ответов'):undefined}>{col.label}</span><Change values={col.values} allowed={comparable} latency={!!col.unit}/></th>)}</tr></thead>
       <tbody>{modes.map((phase,i)=>{
         const active=current(phase), Icon=active?LoaderCircle:phase==='direct'?Circle:phase==='cold'?Square:Triangle;
         const expected=run?.settings.requests??0;
@@ -80,6 +82,6 @@ export function PhaseEvidence({run,showWrite,showRead=true,filter='all',setFilte
       })}</tbody></table>
     {finished&&<p className={'phase-basis'+(comparable?'':' note')}>{comparable?
       t('Change: warm cache vs direct database.','Изменение: прогретый кэш относительно прямой БД.'):
-      t('Raw measurements only: equal workload and stable conditions were not confirmed.','Только замеры: равная нагрузка и неизменные условия не подтверждены.')}</p>}
+      comparisonNote(reason!,t)}</p>}
   </div>;
 }

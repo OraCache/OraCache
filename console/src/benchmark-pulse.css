@@ -73,7 +73,7 @@
 :root .pulse-dial .track {stroke:var(--control-line);}
 :root .pulse-chart-tools select{border-color:var(--control-line);}
 
-:root .pulse-board :is(button,input,select,summary):focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+:root .pulse-board :is(button,input,select,summary,svg[tabindex]):focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 /* Defense view: one primary experiment, selectable nodes, result-first summary. */
 .pulse-rtt{display:flex;flex-direction:column;align-items:center;font-size:10px;gap:3px;white-space:normal;text-align:center}
 .pulse-rtt input{width:53px;min-width:0;padding:2px 3px;text-align:center;font-size:13px;font-variant-numeric:tabular-nums}
@@ -147,7 +147,7 @@
  .phase-grid th:first-child{width:32%}
  .phase-grid th button{font-size:11px;min-height:36px;padding:3px;gap:3px}
  .phase-grid thead th{font-size:11px;line-height:1.25}
- .phase-grid thead .phase-change{display:block;margin-left:0;font-size:11px}
+ .phase-grid thead .phase-change{display:block;margin-left:0;font-size:11px;white-space:normal}
  .phase-cell{display:grid;grid-template-columns:1fr;gap:2px;justify-items:stretch}
  .phase-cell .phase-track{order:2;width:100%;height:3px}
  .phase-cell b{text-align:start;min-width:0}

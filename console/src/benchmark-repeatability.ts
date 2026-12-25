@@ -42,22 +42,43 @@ export function completeReadPhase(r:Result|undefined,n:number):boolean {
   return !!r&&r.requests===n&&r.success===n&&r.errors===0&&validMS(r.p50_ms)&&validMS(r.p95_ms)&&validMS(r.p99_ms)&&r.p50_ms<=r.p95_ms&&r.p95_ms<=r.p99_ms&&validMS(r.rps)&&
     validCount(r.db_selects)&&r.db_selects===r.pg_selects&&!['reset_or_eviction','counter_decreased','counter_inconsistent'].includes(r.pg_work_issue??'');
 }
+/** Shared gate for the HTTP comparison matrix, detailed charts, history
+ * and standalone report. Raw observations remain available when it fails. */
+export type ReadComparisonConstraint='incomplete'|'topology'|'network'|'errors'|'skips'|'counters'|'workload';
+export function readComparisonConstraint(run?:Run):ReadComparisonConstraint|undefined {
+  if(!run||experimentScenario(run)!=='read'||run.state!=='done'||run.completed!==run.total||!validCount(run.settings.requests)||run.settings.requests===0)return 'incomplete';
+  if(run.topology_status!=='matched')return 'topology';
+  const network=networkEvidence(run),rtt=run.settings.network;
+  if(network==='failed'||network==='partial'||(network==='legacy'&&rtt&&[rtt.client_rtt_ms,rtt.db_rtt_ms,rtt.cache_rtt_ms].some(x=>x>0)))return 'network';
+  const rows=modes.map(m=>run.results?.find(r=>r.mode===m)).filter((r):r is Result=>r!==undefined);
+  if(rows.length!==modes.length||run.results?.length!==modes.length)return 'incomplete';
+  if(rows.some(r=>r.errors||r.pulse&&(r.pulse.read.errors||r.pulse.write.errors)))return 'errors';
+  if(rows.some(({pulse:p})=>p&&(p.read.late||p.write.late||p.read.capacity||p.write.capacity)))return 'skips';
+  if(rows.some(r=>{
+    const p=r.pulse;
+    return !validCount(r.db_selects)||r.db_selects!==r.pg_selects||['reset_or_eviction','counter_decreased','counter_inconsistent'].includes(r.pg_work_issue??'')||
+      p&&(p.missing!==0||p.ops.select!==r.pg_selects||(p.write.success>0||p.pg_updates!==undefined)&&p.ops.update!==p.pg_updates);
+  }))return 'counters';
+  const first=rows[0]!;
+  if(rows.some(r=>!completeReadPhase(r,run.settings.requests)||!!r.pulse!==!!run.settings.pulse||
+    (r.pulse?.read.success??r.success)!==(first.pulse?.read.success??first.success)||(r.pulse?.write.success??0)!==(first.pulse?.write.success??0)||
+    r.pulse&&(r.pulse.read.success+r.pulse.write.success!==r.success||r.pulse.read.sent!==r.pulse.read.success||r.pulse.write.sent!==r.pulse.write.success||
+      [r.pulse.read,r.pulse.write].some(op=>!validCount(op.success)||op.success>0&&(op.p95_ms===undefined||!validMS(op.p95_ms))))))return 'workload';
+  return undefined;
+}
+
 export function completeEvidence(run:Run):boolean {
+  const scenario=experimentScenario(run);
   // Native stress has separate operation pools, not the fixed read/probe plan.
-  if(experimentScenario(run)==='stress')return false;
+  if(scenario==='stress')return false;
+  if(scenario==='read')return readComparisonConstraint(run)===undefined;
   const network=networkEvidence(run);
   if((network!=='legacy'&&network!=='verified')||(run.topology_status!==undefined&&run.topology_status!=='matched')||run.state!=='done'||run.completed!==run.total||!validCount(run.settings.requests)||run.settings.requests===0)return false;
   const n=run.settings.requests;
-  if(experimentScenario(run)==='replication'){
-    const a=run.write_ack,targets=regionTargets(run),rows=run.replication_results??[];
-    return !!a&&targets.length>0&&a.attempted===n&&a.success===n&&a.errors===0&&(a.cancelled??0)===0&&validMS(a.p95_ms)&&
-      rows.length===targets.length&&same(rows.map(r=>r.region).sort(),targets)&&
-      rows.every(r=>r.attempted===n&&r.delivered===n&&r.mismatches===0&&r.timeouts===0&&(r.cancelled??0)===0&&validMS(r.p95_ms));
-  }
-  return run.results?.length===3&&modes.every(mode=>{
-    const r=run.results?.find(item=>item.mode===mode);
-    return completeReadPhase(r,n);
-  })===true;
+  const a=run.write_ack,targets=regionTargets(run),rows=run.replication_results??[];
+  return !!a&&targets.length>0&&a.attempted===n&&a.success===n&&a.errors===0&&(a.cancelled??0)===0&&validMS(a.p95_ms)&&
+    rows.length===targets.length&&same(rows.map(r=>r.region).sort(),targets)&&
+    rows.every(r=>r.attempted===n&&r.delivered===n&&r.mismatches===0&&r.timeouts===0&&(r.cancelled??0)===0&&validMS(r.p95_ms));
 }
 
 /** Normalize only ordering; preserve actual topology revisions, roles, IDs,

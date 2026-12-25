@@ -22,7 +22,9 @@ describe('native stress scenario',()=>{
   });
   it('renders independent native controls without profile workload or direct/warm phases',()=>{
     const html=renderToStaticMarkup(<I18nProvider initialLang="ru"><MemoryRouter initialEntries={['/benchmark?scenario=stress']}><BenchmarkPage config={{benchmark_enabled:true,profile:'demo',regions:[],grafana:'',version:'test',write_enabled:false,docker_writes:false,image:'',network:''}}/></MemoryRouter></I18nProvider>);
-    expect(html).toContain('Стресс-тест GET / PUT');expect(html).toContain('Целевой GET RPS');expect(html).toContain('Целевой PUT RPS');
+    expect(html).toContain('Стресс-тест GET / PUT');expect(html).toContain('Чтение (GET), запр./с');expect(html).toContain('Запись (PUT), запр./с');
+    expect(html).toContain('Только OraCache · без PostgreSQL');expect(html).toMatch(/<details class="stress-advanced"[^>]*><summary/);
+    expect(html).not.toMatch(/<details class="stress-advanced"[^>]* open=/);
     expect(html).toContain('105');expect(html).toContain('128 синтетических ключей');
     expect(html).not.toContain('Расширенный профиль');expect(html).not.toContain('Холодный кэш');
   });

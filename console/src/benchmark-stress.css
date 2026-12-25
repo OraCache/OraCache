@@ -120,3 +120,27 @@
 @media(prefers-reduced-motion:reduce){.stress-flow-marker{animation:none;transform:translateX(45%);}.stress-gauge-needle{transition:none;}}
 
 .stress-record-id{font-size:11px;color:var(--muted);}
+
+/* Primary workload choices stay readable in the cockpit sidebar; native RPC
+   implementation details are available in one native disclosure. */
+.stress-scope{color:var(--muted);font-size:12px;line-height:1.35;margin:0;}
+.stress-quick-fields,.stress-advanced-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;min-width:0;}
+.stress-input{display:grid;gap:4px;line-height:1.35;font-size:12px;color:var(--muted);min-width:0;align-content:space-between;}
+.stress-input input,.stress-input select{width:100%;min-width:0;min-height:36px;font-variant-numeric:tabular-nums;padding-inline:8px;}
+.stress-input.read_rps input{border-top-color:var(--stress-read);}
+.stress-input.write_rps input{border-top-color:var(--stress-write);}
+.stress-input.duration_sec,.stress-input.stress-concurrency-mode,.stress-input.payload_bytes{grid-column:1/-1;}
+.stress-presets button[aria-pressed=true]{border-color:var(--accent);color:var(--text);background:var(--accent-wash);}
+.stress-launch-form .stress-action{min-height:42px;width:100%;justify-content:center;white-space:normal;}
+.stress-advanced{min-width:0;background:var(--canvas);border:1px solid var(--line);border-radius:8px;}
+.stress-advanced>summary{list-style:none;display:flex;align-items:center;gap:7px;min-height:40px;padding:8px 10px;font-size:12px;font-weight:650;color:var(--muted);cursor:pointer;}
+.stress-advanced>summary::-webkit-details-marker{display:none;}
+.stress-advanced>summary>span{flex:1;min-width:0;}
+.stress-advanced>summary>small{font-size:10px;font-weight:600;}
+.stress-advanced>summary>svg{flex:none;}
+.stress-advanced[open] .stress-advanced-chevron{transform:rotate(180deg);}
+.stress-advanced[data-invalid=true]{border-color:var(--amber);}
+.stress-advanced[data-invalid=true]>summary>small{color:var(--amber);}
+.stress-advanced-body{display:grid;gap:12px;min-width:0;border-top:1px solid var(--line);padding:10px;}
+.stress-advanced-body .stress-planned{padding:10px 0;border-top:1px solid var(--line);}
+.stress-advanced-body .stress-region-picker[aria-invalid=true]{border:1px solid var(--amber);border-radius:6px;padding:5px;}

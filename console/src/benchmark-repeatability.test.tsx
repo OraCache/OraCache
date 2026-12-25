@@ -12,7 +12,8 @@ const top:BenchmarkTopology={ready:true,revision:1,partition_count:1,routing_mod
   {id:'b',role:'slave',gateways:[{id:'bg',ready:true}],partitions:[{id:0,group_id:'b-p0',leader:'b1',replicas:[{id:'b1',role:'leader',ready:true}]}]}
 ]};
 const result:Result={mode:'direct',requests:100,success:100,errors:0,duration_ms:1000,rps:100,p50_ms:1,p95_ms:4,p99_ms:8,db_selects:100,pg_selects:100,hits:0,misses:0,hit_rate:0};
-const base:Run={id:'a'.repeat(32),state:'done',phase:'done',completed:350,total:350,settings:{scenario:'read',view:'overview',requests:100,concurrency:8,rps:100,rate_mode:'fixed',seed:42,access_pattern:'hot',network:{client_rtt_ms:4,cache_rtt_ms:4,db_rtt_ms:60,replication_rtt_ms:{b:0}}},
+const checks=['applied','prepared','after_direct','after_cold','before_cleanup','cleared'].map((stage,i)=>({stage,status:'matched' as const,observed_at:new Date(1760000000000+i*1000).toISOString(),verified_proxies:3}));
+const base:Run={topology_status:'matched',network_checks:checks,id:'a'.repeat(32),state:'done',phase:'done',completed:350,total:350,settings:{scenario:'read',view:'overview',requests:100,concurrency:8,rps:100,rate_mode:'fixed',seed:42,access_pattern:'hot',network:{client_rtt_ms:4,cache_rtt_ms:4,db_rtt_ms:60,replication_rtt_ms:{b:0}}},
   workload_plan:{trace_version:'pcg-profile-id-v1',access_pattern:'hot',requests:100,unique_profiles:80,repeat_requests:20,hot_requests:80,trace_sha256:'0123456789abcdef'.repeat(4)},
   topology:top,results:[result,{...result,mode:'cold',p95_ms:8},{...result,mode:'warm',p95_ms:2,pg_selects:0,db_selects:0,hits:100,hit_rate:1}]};
 const next=(id:string,p95:number):Run=>({...base,id:id.repeat(32),results:base.results!.map(r=>r.mode==='warm'?{...r,p95_ms:p95}:r)});
@@ -29,6 +30,10 @@ describe('repeatability uses demonstrated records',()=>{
     expect(sameRequestPlan(legacy,legacy)).toBe(false);
     expect(completeEvidence(inconsistent)).toBe(false);
     expect(completeEvidence({...base,results:[result]})).toBe(false);
+    const noTopology={...base,topology_status:undefined};
+    const unverifiedWAN={...base,network_checks:undefined};
+    expect(completeEvidence(noTopology)).toBe(false);expect(repetitionCohort(noTopology,[base])).toEqual([]);
+    expect(completeEvidence(unverifiedWAN)).toBe(false);expect(repetitionCohort(unverifiedWAN,[base])).toEqual([]);
     const cohort=repetitionCohort(base,[base,b,c,changedWAN,changedTopology,legacy,partial,inconsistent]);
     expect(cohort.map(r=>r.id)).toEqual([base.id,b.id,c.id]);
     expect(repeatedMetrics(cohort,english).find(m=>m.key==='warm')).toMatchObject({median:3,minimum:2,maximum:5});
@@ -62,12 +67,12 @@ describe('repeatability uses demonstrated records',()=>{
     const newTerm={...enriched,regions:enriched.regions.map(r=>({...r,partitions:r.partitions.map(p=>({...p,observed_term:'3',membership_term:'3'}))}))};
     expect(recordedTopologyKey(newTerm)).not.toBe(recordedTopologyKey(enriched));
     expect(topologyObservationLabel(observed,english)).toBe('Start/end snapshots match');
-    expect(topologyObservationLabel(base,english)).toBe('End snapshot not recorded');
+    expect(topologyObservationLabel({...base,topology_status:undefined},english)).toBe('End snapshot not recorded');
     expect(topologySnapshotRows(enriched,'Start',english)[0]).toContain('12');
     expect(gatewaySnapshotRows(enriched,'End',english)[0]).toContain('ag1:9000');
   });
   it('keeps ACK and individual regional delivery as separate repeated metrics',()=>{
-    const replication:Run={...base,id:'a'.repeat(32),settings:{...base.settings,scenario:'replication',requests:4,concurrency:1,rps:0,rate_mode:'unlimited'},completed:4,total:4,results:[],workload_plan:undefined,
+    const replication:Run={...base,network_checks:checks.filter(c=>['applied','before_cleanup','cleared'].includes(c.stage)),id:'a'.repeat(32),settings:{...base.settings,scenario:'replication',requests:4,concurrency:1,rps:0,rate_mode:'unlimited'},completed:4,total:4,results:[],workload_plan:undefined,
       replication_plan:{protocol:'route-observation-v2',shard_strategy:'fixed_round_robin',poll_interval_ms:20,slave_deadline_ms:5000},
       write_ack:{attempted:4,success:4,errors:0,p50_ms:1,p95_ms:2,p99_ms:2},replication_results:[{region:'b',attempted:4,delivered:4,mismatches:0,timeouts:0,p50_ms:20,p95_ms:30,p99_ms:30}]};
     const second={...replication,id:'c'.repeat(32),write_ack:{...replication.write_ack!,p95_ms:4},replication_results:[{...replication.replication_results![0]!,p95_ms:50}]};

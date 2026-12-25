@@ -33,7 +33,7 @@ export function BenchmarkResults({results,run}:{results:Result[];run?:Run}) {
   const hasPG=results.some(r=>r.pg_work||r.pg_work_issue);
   const pg=(r:Result,field:'execution_ms'|'shared_blks_hit'|'shared_blks_read'|'rows'|'temp_blks_read'|'temp_blks_written')=>r.pg_work?fmt(r.pg_work[field],field==='execution_ms'?3:0):'—';
   const workRows:readonly (readonly [string,(r:Result)=>string])[]=hasPG?[
-    [t('PG SQL execution (total ms)','Выполнение SQL (мс всего)'),r=>pg(r,'execution_ms')],
+    [t('PG SELECT execution (total ms)','Выполнение SELECT (мс всего)'),r=>pg(r,'execution_ms')],
     [t('PG shared buffer hits','Попадания в shared buffers'),r=>pg(r,'shared_blks_hit')],
     [t('PG shared buffer reads','Чтения shared buffers'),r=>pg(r,'shared_blks_read')],
     [t('PG rows returned','Строки, возвращённые SQL'),r=>pg(r,'rows')],

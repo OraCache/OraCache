@@ -31,7 +31,7 @@ function WorkChart({metric,results}:{metric:WorkMetric;results:readonly Result[]
   const values=modes.map(mode=>pgWorkValue(results.find(r=>r.mode===mode),metric));
   const ceiling=axisLimit(Math.max(0,...values.map(v=>v??0)));
   const unit=metric==='execution'?t('ms / 100','мс / 100'):t('blocks / 100','блоков / 100');
-  const label=metric==='execution'?t('SQL execution time','Время выполнения SQL'):t('Shared buffer accesses','Обращения к shared buffers');
+  const label=metric==='execution'?t('Profile SELECT execution time','Время SELECT профилей'):t('Shared buffer accesses','Обращения к shared buffers');
   const format=(value:number)=>value.toLocaleString(locale,{maximumFractionDigits:2});
   return <section className="pg-work-chart" aria-label={label}>
     <header><h4>{label}</h4><small>{unit}</small></header>
@@ -53,9 +53,9 @@ export function PGWorkPanel({results}:{results:readonly Result[]}) {
   if(!hasWork)return null;
   const issues=results.filter(r=>r.pg_work_issue);
   return <section className="pg-work-panel" aria-label={t('PostgreSQL statement workload','Работа PostgreSQL')}>
-    <header><div><h3><Database size={16} aria-hidden="true"/>{t('PostgreSQL statement workload','Работа PostgreSQL')}</h3><p>{t('Observed per 100 successful HTTP responses; sampled at phase boundaries.','На 100 успешных HTTP-ответов; измерено на границах этапов.')}</p></div><small>pg_stat_statements</small></header>
+    <header><div><h3><Database size={16} aria-hidden="true"/>{t('PostgreSQL statement workload','Работа PostgreSQL')}</h3><p>{t('Profile SELECT only, per 100 successful HTTP responses; sampled at phase boundaries.','Только SELECT профилей, на 100 успешных HTTP-ответов; измерено на границах этапов.')}</p></div><small>pg_stat_statements</small></header>
     <div className="pg-work-grid"><WorkChart metric="execution" results={results}/><WorkChart metric="buffers" results={results}/></div>
     {!!issues.length&&<p className="pg-work-issues" role="status">{issues.map(r=>`${phaseLabel(r.mode,t)}: ${pgWorkIssueText(r.pg_work_issue??'',t)}`).join(' · ')}</p>}
-    <p className="plot-caption">{t('Execution time is summed PostgreSQL statement time, not CPU or HTTP latency. Buffer accesses are shared_blks_hit + shared_blks_read, not physical disk reads.','Время — сумма выполнения SQL, не CPU и не HTTP-задержка. Буферы — shared_blks_hit + shared_blks_read, не физические чтения с диска.')}</p>
+    <p className="plot-caption">{t('Execution time sums profile SELECT only, not UPDATE, CPU or HTTP latency. Buffer accesses cover the same SELECT queries, not physical disk reads.','Время — сумма выполнения SELECT профилей, не UPDATE, CPU и не HTTP-задержка. Буферы относятся к тем же SELECT, не к физическим чтениям с диска.')}</p>
   </section>;
 }

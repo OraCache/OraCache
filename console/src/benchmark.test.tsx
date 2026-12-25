@@ -60,7 +60,7 @@ it('shows observed live metrics, then signed changes even when latency gets wors
   expect(html).toContain('100.0');
   expect(html).toContain('2.45 ms');
   expect(html).not.toContain('class="band-mark p99"');
-  const final = renderToStaticMarkup(<BenchmarkMonitor run={{ state: 'done', phase: 'done', settings, completed: 330, total: 330, results: [direct,{...direct,mode:'cold'},warm] }} />);
+  const final = renderToStaticMarkup(<BenchmarkMonitor run={{ topology_status:'matched', state: 'done', phase: 'done', settings, completed: 330, total: 330, results: [direct,{...direct,mode:'cold'},warm] }} />);
   expect(final).toContain('Comparison complete');
   expect(final).toContain('+33.3%');
   expect(final).toContain('−100.0%');
@@ -236,14 +236,17 @@ it('shows cancelled progress and permits exporting an incomplete measured run',(
 describe('run journal comparison',()=>{
   const cold={...direct,mode:'cold' as const};
   const plan={trace_version:'pcg-profile-id-v1',access_pattern:'hot' as const,requests:100,unique_profiles:80,repeat_requests:20,hot_requests:80,trace_sha256:'0123456789abcdef'.repeat(4)};
-  const baseRun={id:'a'.repeat(32),state:'done' as const,phase:'done',completed:330,total:330,settings,results:[direct,cold,warm],workload_plan:plan};
+  const baseRun={id:'a'.repeat(32),topology_status:'matched' as const,state:'done' as const,phase:'done',completed:330,total:330,settings,results:[direct,cold,warm],workload_plan:plan};
   it('only calculates relative changes for matching complete request plans',async()=>{
     const {sameRequestPlan,RunComparison}=await import('./benchmark-history');
-    const remote={...baseRun,id:'b'.repeat(32),settings:{...settings,network:{...localNetwork,db_rtt_ms:60}},results:[direct,cold,{...warm,p95_ms:2}]};
+    const checks=['applied','prepared','after_direct','after_cold','before_cleanup','cleared'].map((stage,i)=>({stage,status:'matched' as const,observed_at:new Date(1760000000000+i*1000).toISOString(),verified_proxies:3}));
+    const remote={...baseRun,network_checks:checks,id:'b'.repeat(32),settings:{...settings,network:{...localNetwork,db_rtt_ms:60}},results:[direct,cold,{...warm,p95_ms:2}]};
     expect(sameRequestPlan(baseRun,remote)).toBe(true);
     expect(sameRequestPlan(baseRun,{...remote,settings:{...remote.settings,seed:43}})).toBe(false);
     const markup=renderToStaticMarkup(<RunComparison selected={baseRun} comparison={remote}/>);
     expect(markup).toContain('+100%');
+    const unverified=renderToStaticMarkup(<RunComparison selected={baseRun} comparison={{...remote,network_checks:undefined}}/>);
+    expect(unverified).not.toContain('+100%');expect(unverified).toContain('incomplete or invalid');
     const mismatched=renderToStaticMarkup(<RunComparison selected={baseRun} comparison={{...remote,settings:{...remote.settings,seed:43}}}/>);
     expect(mismatched).toContain('Different or unverified request plans');
     expect(mismatched).not.toContain('+100%');
@@ -354,13 +357,13 @@ it('distinguishes measured database effort from missing, reset, and invalid SQL 
   const panel=renderToStaticMarkup(<PGWorkPanel results={[a,{...direct,mode:'cold',pg_work_issue:'reset_or_eviction'},b]}/>);
   expect(panel).toContain('Shared buffer accesses');
   expect(panel).toContain('Statistics reset or statement eviction');
-  expect(panel).toContain('not CPU or HTTP latency');
+  expect(panel).toContain('not UPDATE, CPU or HTTP latency');
   expect(panel).toContain('data-measured="false"');
   expect(renderToStaticMarkup(<PGWorkPanel results={[direct,warm]}/>)).toBe('');
   const exact=renderToStaticMarkup(<BenchmarkResults results={[a,b]}/>);
-  expect(exact).toContain('PG SQL execution (total ms)');
+  expect(exact).toContain('PG SELECT execution (total ms)');
   expect(exact).toContain('PG shared buffer hits');
-  const instrument=renderToStaticMarkup(<BenchmarkMonitor run={{state:'done',phase:'done',settings,completed:330,total:330,results:[a,{...a,mode:'cold'},b]}}/>);
-  expect(instrument).toContain('PG exec ms / 100');
+  const instrument=renderToStaticMarkup(<BenchmarkMonitor run={{topology_status:'matched',state:'done',phase:'done',settings,completed:330,total:330,results:[a,{...a,mode:'cold'},b]}}/>);
+  expect(instrument).toContain('PG SELECT ms / 100');
   expect(instrument).toContain('−100.0%');
 });

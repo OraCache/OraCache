@@ -24,7 +24,7 @@ test('native concurrent GET and PUT on actual Gateway, rate bounds and exact exp
   await expect(start).toBeEnabled();await page.getByRole('button',{name:'10 000 / 500',exact:true}).click();await expect(page.locator('input[name="stress_read_rps"]')).toHaveValue('10000');await expect(page.locator('input[name="stress_write_rps"]')).toHaveValue('500');
   await page.screenshot({path:join(capture,'stress-config.png')});
   await page.getByRole('button',{name:'Короткая проверка',exact:true}).click();
-  if(regional){await page.locator('.stress-region-choice').filter({hasText:'region-b'}).getByRole('checkbox').check();await page.locator('.stress-region-choice').filter({hasText:'region-c'}).getByRole('checkbox').check();}
+  if(regional){await page.locator('.stress-advanced > summary').click();await page.locator('.stress-region-choice').filter({hasText:'region-b'}).getByRole('checkbox').check();await page.locator('.stress-region-choice').filter({hasText:'region-c'}).getByRole('checkbox').check();}
   await expect(start).toBeEnabled();await start.click();
   await expect(page.getByRole('button',{name:'Остановить прогон',exact:true})).toBeVisible();
   await expect.poll(async()=>{const r:Run=await(await page.request.get('/api/v1/benchmark/runs/current')).json();return r.stress?.read.started??0;},{timeout:55_000}).toBeGreaterThan(0);

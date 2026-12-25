@@ -28,7 +28,7 @@ export function comparisonRows(a:Run,b:Run,t:Translate):CompareRow[] {
     {label:`${phaseLabel(mode,t)} · RPS`,unit:'RPS',a:findPhase(a,mode)?.rps,b:findPhase(b,mode)?.rps,lower:false},
     {label:`${phaseLabel(mode,t)} · SQL SELECT`,unit:'',a:findPhase(a,mode)?.pg_selects,b:findPhase(b,mode)?.pg_selects,lower:true},
     ...(a.results?.some(r=>r.pg_work)||b.results?.some(r=>r.pg_work)?[
-      {label:`${phaseLabel(mode,t)} · PG exec / 100`,unit:ms,a:pgWorkValue(findPhase(a,mode),'execution'),b:pgWorkValue(findPhase(b,mode),'execution'),lower:true},
+      {label:`${phaseLabel(mode,t)} · PG SELECT / 100`,unit:ms,a:pgWorkValue(findPhase(a,mode),'execution'),b:pgWorkValue(findPhase(b,mode),'execution'),lower:true},
       {label:`${phaseLabel(mode,t)} · ${t('PG buffers / 100','PG буферы / 100')}`,unit:'',a:pgWorkValue(findPhase(a,mode),'buffers'),b:pgWorkValue(findPhase(b,mode),'buffers'),lower:true},
     ]:[]),
   ]);

@@ -68,15 +68,15 @@ function stressData(run:Run|undefined,draft:Run,t:Translate):Pick<CockpitData,'f
   const face=(op:'read'|'write'):Face=>{
     const target=op==='read'?settings?.read_rps:settings?.write_rps;
     const stats=sample?.[op],disabled=target===0;
-    return {title:op==='read'?'GET':'PUT',unit:'RPS',target:valid(target),actual:measured&&!disabled?valid(stats?.success_rps):undefined,disabled,
-      note:disabled?t('Stream disabled','Поток отключён'):t('Successful native RPCs/s','Успешные нативные RPC/с'),
+    return {title:op==='read'?t('Read · GET','Чтение · GET'):t('Write · PUT','Запись · PUT'),unit:'RPS',target:valid(target),actual:measured&&!disabled?valid(stats?.success_rps):undefined,disabled,
+      note:disabled?t('Stream disabled','Поток отключён'):t('Successful cache responses/s','Успешных ответов кэша/с'),
       facts:[{label:'p95',value:stats?.success?valid(stats.p95_ms):undefined,unit:t('ms','мс'),digits:2},{label:t('Successful','Успешно'),value:measured?stats?.success:undefined},{label:t('Errors','Ошибки'),value:measured?stats?.errors:undefined},{label:t('Dropped','Пропущено'),value:measured?stats?.dropped:undefined}]};
   };
   return {faces:[face('read'),face('write')],stages};
 }
 function replicationData(run:Run|undefined,draft:Run,t:Translate):Pick<CockpitData,'faces'|'stages'> {
   const settings=run?.settings??draft.settings;
-  const topology=run?.topology??draft.topology;
+  const topology=run?run.topology:draft.topology;
   const slaveCount=topology?.regions.filter(r=>r.role==='slave').length;
   const expected=slaveCount===undefined?undefined:settings.requests*slaveCount;
   const ack=run?.write_ack;
@@ -95,8 +95,8 @@ function replicationData(run:Run|undefined,draft:Run,t:Translate):Pick<CockpitDa
     finishStage(run,t,run?.state==='running'&&ackDone&&deliveriesDone),
   ];
   return {stages,faces:[
-    {title:'MASTER ACK',unit:t('writes','записей'),target:valid(settings.requests),actual:valid(ack?.success),note:t('Successful confirmations','Успешные подтверждения'),facts:[{label:'p95',value:ack?.success?valid(ack.p95_ms):undefined,unit:t('ms','мс'),digits:2},{label:t('Attempted','Попыток'),value:ack?.attempted},{label:t('Errors','Ошибки'),value:ack?.errors}]},
-    {title:t('SLAVE DELIVERY','ДОСТАВКА SLAVE'),unit:t('deliveries','доставок'),target:valid(expected),actual:valid(observed),note:t('Verified local deliveries','Подтверждено локальными чтениями'),facts:[{label:t('Max regional p95','Макс. региональный p95'),value:valid(maxP95),unit:t('ms','мс'),digits:2},{label:t('Attempted','Попыток'),value:attempts},{label:t('Failed / cancelled','Ошибка / отмена'),value:failures}]},
+    {title:t('Write confirmed','Запись подтверждена'),unit:t('writes','записей'),target:valid(settings.requests),actual:valid(ack?.success),note:t('Acknowledged by the primary region','Ответ главного региона'),facts:[{label:'p95',value:ack?.success?valid(ack.p95_ms):undefined,unit:t('ms','мс'),digits:2},{label:t('Attempted','Попыток'),value:ack?.attempted},{label:t('Errors','Ошибки'),value:ack?.errors}]},
+    {title:t('Regional delivery','Доставка по регионам'),unit:t('deliveries','доставок'),target:valid(expected),actual:valid(observed),note:slaveCount===undefined?t('Verified by local reads','Проверено локальным чтением'):t('Plan: writes × regions','План: записи × регионы')+` · ${settings.requests} × ${slaveCount}`,facts:[{label:t('After confirmation · worst regional p95','После подтверждения · макс. p95 по регионам'),value:valid(maxP95),unit:t('ms','мс'),digits:2},{label:t('Attempted','Попыток'),value:attempts},{label:t('Failed / cancelled','Ошибка / отмена'),value:failures}]},
   ]};
 }
 /** Never project the previous scenario's measurements onto a freshly selected draft. */

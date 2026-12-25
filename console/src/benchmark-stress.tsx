@@ -1,5 +1,5 @@
 import { useId, useState } from 'react';
-import { ArrowDown, ArrowRight, Activity, Gauge, Play, Square, Server, Zap, MapPin, Layers3 } from 'lucide-react';
+import { ArrowRight, Activity, Gauge, Play, Square, Server, MapPin, Layers3, ChevronDown, SlidersHorizontal } from 'lucide-react';
 import { useI18n, type Translate } from './i18n';
 import type { Run } from './benchmark';
 import { CacheTopologyBlock, type BenchmarkTopology } from './benchmark-topology';
@@ -36,23 +36,40 @@ export function StressControls({settings,onChange,topology,locked,valid,validati
     onChange(next);
   };
   const invalid=(field:string)=>validation?.fields.includes(field)||undefined;
-  const field=(key:Exclude<keyof StressSettings,'read_regions'|'auto_concurrency'>,name:string,disabled=false)=><label>{name}<input name={`stress_${key}`} type="number" aria-invalid={invalid(key)} aria-describedby={invalid(key)?hintId:undefined} min={key.endsWith('_concurrency')&&!disabled?1:stressBounds[key].min} max={stressBounds[key].max} step={1} required={!disabled} value={Number.isNaN(settings[key])?'':settings[key]} disabled={locked||disabled} onChange={e=>update(key,e.target.valueAsNumber)}/></label>;
-  return <form className="stress-launch-form" onSubmit={e=>{e.preventDefault();start();}}>
-    <div className="stress-intro"><div><strong>{t('Native Gateway stress test','Нативный стресс-тест Gateway')}</strong><small>{t('Two independent gRPC streams. No PostgreSQL or HTTP profile service.','Два независимых потока gRPC. Без PostgreSQL и HTTP-сервиса профилей.')}</small></div><div className="stress-presets" role="group" aria-label={t('Stress presets','Пресеты стресс-теста')}>
-      <button type="button" className="button" disabled={locked} onClick={()=>choose('mixed')}><Activity size={14} aria-hidden="true"/>10 000 / 500</button>
-      <button type="button" className="button" disabled={locked} onClick={()=>choose('read')}>{t('Read only','Только чтение')}</button>
-      <button type="button" className="button" disabled={locked} onClick={()=>choose('write')}>{t('Write only','Только запись')}</button>
-      <button type="button" className="button" disabled={locked} onClick={()=>choose('smoke')}>{t('Short smoke test','Короткая проверка')}</button>
-    </div></div>
-    <label>{t('Concurrency','Параллельность')} <select aria-label={t('Stress concurrency','Параллельность RPC')} disabled={locked} value={settings.auto_concurrency?'auto':'manual'} onChange={e=>onChange({...settings,auto_concurrency:e.target.value==='auto',...(e.target.value==='auto'?{read_concurrency:settings.read_rps>0?stressBounds.read_concurrency.max:0,write_concurrency:settings.write_rps>0?stressBounds.write_concurrency.max:0}:{})})}><option value="auto">{t('Automatic · up to 256 GET and 64 PUT','Авто · до 256 GET и 64 PUT')}</option><option value="manual">{t('Manual limits','Ручные лимиты')}</option></select></label>
-    <div className="stress-setup-streams">
-      <section className="stress-setup-lane read" aria-label={opName('read',t)}><header><span className="stress-glyph"><ArrowDown size={18} aria-hidden="true"/></span><div><h3>{opName('read',t)}</h3><small>{t('Local-only in selected regions','Local-only в выбранных регионах')}</small></div></header><div className="stress-field-grid">{field('read_rps',t('Target GET RPS','Целевой GET RPS'))}{!settings.auto_concurrency&&field('read_concurrency',t('Max in flight','Макс. одновременно'),settings.read_rps===0)}</div>
-        <fieldset className="stress-region-picker" aria-invalid={invalid('read_regions')} aria-describedby={invalid('read_regions')?hintId:undefined} disabled={locked||settings.read_rps===0}><legend>{t('Read regions','Регионы чтения')}</legend>{regions.length?regions.map(region=><label key={region.id} className="stress-region-choice"><input type="checkbox" checked={settings.read_regions.includes(region.id)} onChange={e=>onChange({...settings,read_regions:e.target.checked?[...settings.read_regions,region.id]:settings.read_regions.filter(id=>id!==region.id)})}/><span><b>{region.id}</b><small>{region.role==='master'?'Master':'Slave'} · {region.gateways.length} GW</small></span></label>):<small>{t('Waiting for topology','Ожидаем топологию')}</small>}</fieldset>
-      </section>
-      <section className="stress-setup-lane write" aria-label={opName('write',t)}><header><span className="stress-glyph"><Zap size={18} aria-hidden="true"/></span><div><h3>{opName('write',t)}</h3><small>{t('Confirmed master writes','Подтверждённые записи master')}</small></div></header><div className="stress-field-grid">{field('write_rps',t('Target PUT RPS','Целевой PUT RPS'))}{!settings.auto_concurrency&&field('write_concurrency',t('Max in flight','Макс. одновременно'),settings.write_rps===0)}</div><div className="stress-master"><MapPin size={16} aria-hidden="true"/><span>{t('Write region','Регион записи')}<b>{master??'—'}</b></span><small>{t('Master only','Только master')}</small></div></section>
+  const advancedInvalid=!!validation?.fields.some(key=>['read_concurrency','write_concurrency','read_regions','payload_bytes'].includes(key));
+  const field=(key:Exclude<keyof StressSettings,'read_regions'|'auto_concurrency'>,name:string,disabled=false)=><label className={`stress-input ${key}`} key={key}>{name}<input name={`stress_${key}`} type="number" aria-invalid={invalid(key)} aria-describedby={invalid(key)?hintId:undefined} min={key.endsWith('_concurrency')&&!disabled&&(key==='read_concurrency'?settings.read_rps:settings.write_rps)>0?1:stressBounds[key].min} max={stressBounds[key].max} step={1} required={!disabled} value={Number.isNaN(settings[key])?'':settings[key]} disabled={locked||disabled} onChange={e=>update(key,e.target.valueAsNumber)}/></label>;
+  const selectedPreset=(id:StressPreset)=>{
+    const preset=stressPreset(id,master);
+    return !!settings.auto_concurrency&&settings.read_rps===preset.read_rps&&settings.write_rps===preset.write_rps&&settings.duration_sec===preset.duration_sec&&settings.payload_bytes===preset.payload_bytes&&settings.read_regions.length===preset.read_regions.length&&settings.read_regions.every(region=>preset.read_regions.includes(region));
+  };
+  const presets: Array<{id:StressPreset;label:string}>=[{id:'mixed',label:'10 000 / 500'},{id:'read',label:t('Read only','Только чтение')},{id:'write',label:t('Write only','Только запись')},{id:'smoke',label:t('Short smoke test','Короткая проверка')}];
+  return <form className="stress-launch-form" onSubmit={e=>{e.preventDefault();if(valid&&!locked&&!active)start();}}>
+    <p className="stress-scope">{t('OraCache only · no PostgreSQL','Только OraCache · без PostgreSQL')}</p>
+    <div className="stress-presets" role="group" aria-label={t('Stress presets','Пресеты стресс-теста')}>
+      {presets.map(({id,label})=><button key={id} type="button" className="button" aria-pressed={selectedPreset(id)} disabled={locked} onClick={()=>choose(id)}>{id==='mixed'&&<Activity size={14} aria-hidden="true"/>}{label}</button>)}
     </div>
-    <div className="stress-run-settings">{field('duration_sec',t('Offer duration, s','Длительность подачи, с'))}{field('payload_bytes',t('Value bytes','Байт в значении'))}<div className="stress-planned"><small>{t('Planned RPC attempts','Запланировано RPC')}</small><strong>{Number.isFinite(total)&&total>=0?integer(locale,total):'—'}</strong><span>{t('Limit','Лимит')} {integer(locale,maxStressRequests)}</span></div>{active?<button type="button" className="bench-stop" onClick={stop} disabled={stopping}><Square size={15} aria-hidden="true"/>{stopping?t('Stopping…','Остановка…'):t('Stop run','Остановить прогон')}</button>:<button type="submit" className="primary" aria-describedby={validation?hintId:undefined} disabled={!valid||locked}><Play size={16} aria-hidden="true"/>{t('Start stress test','Запустить стресс-тест')}</button>}</div>
-    <details className="cockpit-stress-method"><summary>{t('Limits and scheduling','Лимиты и подача')}</summary><p className="stress-launch-note">{t('0 disables a stream. Rates are total per stream, not per Gateway. Saturated slots or generator scheduling delays drop offers; actual RPS may be lower. 128 synthetic keys per stream.','0 отключает поток. RPS суммарный на поток, не на Gateway. Пропуски: занятые слоты или задержка генератора. Фактический RPS может быть ниже. По 128 синтетических ключей на поток.')}</p></details>
+    <div className="stress-quick-fields">
+      {field('read_rps',t('Read (GET), req/s','Чтение (GET), запр./с'))}
+      {field('write_rps',t('Write (PUT), req/s','Запись (PUT), запр./с'))}
+      {field('duration_sec',t('Duration, s','Длительность, с'))}
+    </div>
+    {active?<button type="button" className="bench-stop stress-action" onClick={stop} disabled={stopping}><Square size={15} aria-hidden="true"/>{stopping?t('Stopping…','Остановка…'):t('Stop run','Остановить прогон')}</button>:<button type="submit" className="primary stress-action" aria-describedby={validation?hintId:undefined} disabled={!valid||locked}><Play size={16} aria-hidden="true"/>{t('Start stress test','Запустить стресс-тест')}</button>}
+    <details className="stress-advanced" data-invalid={advancedInvalid||undefined}>
+      <summary aria-describedby={advancedInvalid?hintId:undefined}><SlidersHorizontal size={14} aria-hidden="true"/><span>{t('Advanced','Дополнительно')}</span>{advancedInvalid&&<small>{t('Needs attention','Проверьте')}</small>}<ChevronDown size={15} aria-hidden="true" className="stress-advanced-chevron"/></summary>
+      <div className="stress-advanced-body">
+        <div className="stress-advanced-fields">
+          <label className="stress-input stress-concurrency-mode">{t('Concurrency','Параллельность')}<select aria-label={t('Stress concurrency','Параллельность RPC')} disabled={locked} value={settings.auto_concurrency?'auto':'manual'} onChange={e=>onChange({...settings,auto_concurrency:e.target.value==='auto',...(e.target.value==='auto'?{read_concurrency:settings.read_rps>0?stressBounds.read_concurrency.max:0,write_concurrency:settings.write_rps>0?stressBounds.write_concurrency.max:0}:{})})}><option value="auto">{t('Automatic · up to 256 GET and 64 PUT','Авто · до 256 GET и 64 PUT')}</option><option value="manual">{t('Manual limits','Ручные лимиты')}</option></select></label>
+          {(!settings.auto_concurrency||invalid('read_concurrency'))&&field('read_concurrency',t('GET in flight','Чтений одновременно (GET)'),settings.read_rps===0&&!invalid('read_concurrency'))}
+          {(!settings.auto_concurrency||invalid('write_concurrency'))&&field('write_concurrency',t('PUT in flight','Записей одновременно (PUT)'),settings.write_rps===0&&!invalid('write_concurrency'))}
+          {field('payload_bytes',t('Value bytes','Байт в значении'))}
+        </div>
+        <fieldset className="stress-region-picker" aria-invalid={invalid('read_regions')} aria-describedby={invalid('read_regions')?hintId:undefined} disabled={locked||(settings.read_rps===0&&!invalid('read_regions'))}><legend>{t('Read regions','Регионы чтения')}</legend>{regions.length?regions.map(region=><label key={region.id} className="stress-region-choice"><input type="checkbox" checked={settings.read_regions.includes(region.id)} onChange={e=>onChange({...settings,read_regions:e.target.checked?[...settings.read_regions,region.id]:settings.read_regions.filter(id=>id!==region.id)})}/><span><b>{region.id}</b><small>{region.role==='master'?t('Master','Мастер'):t('Replica','Реплика')} · {region.gateways.length} GW</small></span></label>):<small>{t('Waiting for topology','Ожидаем топологию')}</small>}</fieldset>
+        <div className="stress-master"><MapPin size={16} aria-hidden="true"/><span>{t('Write region','Регион записи')}<b>{master??'—'}</b></span><small>{t('Master only','Только мастер')}</small></div>
+        <div className="stress-planned"><small>{t('Planned RPC attempts','Запланировано RPC')}</small><strong>{Number.isFinite(total)&&total>=0?integer(locale,total):'—'}</strong><span>{t('Limit','Лимит')} {integer(locale,maxStressRequests)}</span></div>
+        <p className="stress-launch-note">{t('GET reads locally in selected regions (LocalOnly); PUT goes to master. 128 synthetic keys per stream.','GET читает локально в выбранных регионах (LocalOnly), PUT идёт в мастер. По 128 синтетических ключей на поток.')}</p>
+        <p className="stress-launch-note">{t('0 disables a stream. RPS is total per stream. Saturated slots or scheduling delays drop offers; actual RPS may be lower.','0 отключает поток. RPS суммарный на поток. Пропуски: занятые слоты или задержка генератора. Фактический RPS может быть ниже.')}</p>
+      </div>
+    </details>
   </form>;
 }
 

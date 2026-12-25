@@ -5,7 +5,8 @@ import {recordSetReport,benchmarkReport} from './benchmark-report';
 import {recordedTopologyKey} from './benchmark-repeatability';
 
 const phase=(mode:Result['mode'],p95:number,sql:number):Result=>({mode,requests:100,success:100,errors:0,duration_ms:1000,rps:100,p50_ms:p95/2,p95_ms:p95,p99_ms:p95*2,db_selects:sql,pg_selects:sql,hits:mode==='direct'?0:100-sql,misses:mode==='direct'?0:sql,hit_rate:mode==='direct'?0:(100-sql)/100});
-const base:Run={id:'a'.repeat(32),state:'done',phase:'done',completed:350,total:350,settings:{scenario:'read',view:'overview',requests:100,concurrency:8,rps:100,seed:42,rate_mode:'fixed',access_pattern:'hot',network:{client_rtt_ms:0,cache_rtt_ms:0,db_rtt_ms:60}},
+const checks=['applied','prepared','after_direct','after_cold','before_cleanup','cleared'].map((stage,i)=>({stage,status:'matched' as const,observed_at:new Date(1760000000000+i*1000).toISOString(),verified_proxies:3}));
+const base:Run={topology_status:'matched',network_checks:checks,id:'a'.repeat(32),state:'done',phase:'done',completed:350,total:350,settings:{scenario:'read',view:'overview',requests:100,concurrency:8,rps:100,seed:42,rate_mode:'fixed',access_pattern:'hot',network:{client_rtt_ms:0,cache_rtt_ms:0,db_rtt_ms:60}},
   workload_plan:{trace_version:'pcg-profile-id-v1',access_pattern:'hot',requests:100,unique_profiles:80,repeat_requests:20,hot_requests:80,trace_sha256:'0123456789abcdef'.repeat(4)},
   topology:{ready:true,revision:1,routing_mode:'fixed',partition_count:1,regions:[{id:'a',role:'master',gateways:[{id:'g-a',ready:true}],partitions:[{id:0,group_id:'p-a',leader:'a1',replicas:[{id:'a1',role:'leader',ready:true}]}]}]},
   results:[phase('direct',75,100),phase('cold',80,70),phase('warm',12,0)]};

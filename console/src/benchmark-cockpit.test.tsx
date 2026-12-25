@@ -43,7 +43,7 @@ describe('cockpit evidence',()=>{
   it('uses two independent native targets, successful RPS, actual dropped counts and distinct stages',()=>{
     const native:Run={...draft,settings:{...draft.settings,scenario:'stress',stress:{...stressPreset('smoke','a'),duration_sec:1}},state:'running',phase:'stress',completed:220,total:220,stress:{protocol:'native',write_region:'a',read_regions:['a'],prepare_ms:100,elapsed_ms:1020,offered_ms:1000,read:stats,write:{...stats,target_rps:20,scheduled:20,started:20,success:20,errors:0,cancelled:0,dropped:0,completed_rps:19.61,success_rps:19.61},windows:[]}};
     const measured=cockpitData('stress',native,draft,false,english);
-    expect(measured.faces.map(f=>[f.title,f.target,f.actual])).toEqual([['GET',200,170],['PUT',20,19.61]]);
+    expect(measured.faces.map(f=>[f.title,f.target,f.actual])).toEqual([['Read · GET',200,170],['Write · PUT',20,19.61]]);
     expect(measured.faces[0].facts.find(f=>f.label==='Dropped')?.value).toBe(20);
     expect(measured.stages.find(s=>s.id==='offered')?.state).toBe('done');
     expect(measured.stages.find(s=>s.id==='drain')?.state).toBe('active');
@@ -55,6 +55,10 @@ describe('cockpit evidence',()=>{
     const measured=cockpitData('replication',replication,draft,false,english);
     expect(measured.faces.map(f=>[f.actual,f.target,f.unit])).toEqual([[3,5,'writes'],[5,10,'deliveries']]);
     expect(measured.faces[1].facts[0]?.value).toBe(6);
+    expect(measured.faces[1].note).toContain('5 × 2');
+    // Do not retrofit a historical run with the current deployment's region count.
+    const unknown=cockpitData('replication',{...replication,topology:undefined},{...draft,topology:replication.topology},false,english);
+    expect(unknown.faces[1].target).toBeUndefined();expect(unknown.faces[1].note).not.toContain('×');
     expect(measured.stages.find(s=>s.id==='delivery')?.state).toBe('active');
     const complete=cockpitData('replication',{...replication,state:'done',phase:'done',replication_results:replication.replication_results!.map(r=>({...r,attempted:5,delivered:r.region==='c'?4:5}))},draft,false,english);
     expect(complete.stages.find(s=>s.id==='delivery')?.state).toBe('issue');

@@ -226,13 +226,14 @@ SELECT/UPDATE сверяются с фактическими дельтами `p
 ### Сопоставимость данных и изоляция
 
 Pulse работает на отдельной синтетической копии профилей
-`pulse_profiles` (ID 2–10 000). Исходные профили и профиль №1 для ручной
+`pulse_profiles` (ID от 2 до выбранного числа профилей: 10 000, 100 000 или 1 000 000). Исходные профили и профиль №1 для ручной
 демонстрации не изменяются. Перед каждым Direct / Cold / Warm этапом
 копия восстанавливается из одного исходного набора, создаётся новое
 пространство имён кэша и повторяется одна детерминированная последовательность
 ID, методов и расписания на основе настроек и seed. Cold начинает без
-прогрева своего namespace, Warm предварительно заполняется из восстановленной
-БД. Общая схема, view, размер профиля, WAN и условия подключения неизменны.
+прогрева своего namespace, Warm использует другое пустое пространство имён,
+которое **до измерения** заполняется всеми уникальными ключами запланированной
+нагрузки из восстановленной БД. Это не перенос результатов Cold. Общая схема, view, размер профиля, WAN и условия подключения неизменны.
 Все обращения для подготовки и итоговой проверки исключены из замера.
 
 Пользовательская запись изменяет значение города на воспроизводимое
@@ -297,7 +298,7 @@ curl -sS "$BASE/api/v1/benchmark/runs/current"
   Явное `rate_mode: unlimited` требует `rps: 0` или отсутствия поля `rps`;
   запрос старого API без режима и с `rps: 0` как прежде означает 200 RPS.
   80% выбора ID из 100 горячих ключей, 20% из остальных.
-- Перед измерением прогревается PostgreSQL чтением всех уникальных ID; эти
+- Для прежнего API **без `pulse`** перед измерением прогревается PostgreSQL чтением всех уникальных ID; эти
   запросы не входят в измерения. Direct, Cold и Warm повторяют один trace ID
   с теми же настройками подачи запросов и пулом соединений. Cold начинает в
   новом пространстве имён кэша, Warm воспроизводит trace после Cold. Каждое
@@ -537,10 +538,10 @@ The cache dialog distinguishes the CP snapshot frozen at run start from the live
 ### Reproducible profile access patterns
 The payload view (basic indexed lookup or overview query), key access pattern, dispatch mode, concurrency, request count, seed and RTT are independent. Default `access_pattern=hot` preserves the previous 80/20 trace exactly: with 80% probability choose among IDs 2–101, otherwise among IDs 102–10,000. Profile 1 remains reserved for manual inspection. The new `uniform` pattern draws from all 9,999 eligible IDs with replacement; `distinct` samples without replacement (up to 5,000 IDs, each once per phase). All three phases replay the same selected ordered IDs; database preparation reads the exact distinct set and is outside measured latency. This illustrates both locality-sensitive and low-reuse workloads, not a standardized YCSB score. [YCSB core workload C](https://github.com/brianfrankcooper/YCSB/blob/master/workloads/workloadc) motivates varying key locality for user-profile reads; [k6 execution models](https://grafana.com/docs/k6/latest/using-k6/scenarios/concepts/open-vs-closed/) motivate distinguishing bounded closed throughput from fixed-rate dispatch.
 
-Every read run saves a `workload_plan`: generator version, access pattern, number of requests, distinct profiles, repeated selections, selections from IDs 2–101 and a SHA-256 digest of the ordered 32-bit big-endian profile IDs. This is the **actual generated plan**, not a predicted cache hit rate. The same seed/count/pattern yields the same digest, independent of the random per-run cache namespace. Each new namespace intentionally starts cold and can alter physical shard placement across runs; within a run both cache phases use the same namespace. The journal only shows relative differences for matching access pattern, request plan and digest/protocol (legacy records without an identical proof are absolute-only). Actual response checks, hit/miss outcomes, application SQL counts and PostgreSQL `pg_stat_statements.calls` remain the measurement; see [PostgreSQL pg_stat_statements](https://www.postgresql.org/docs/16/pgstatstatements.html).
+Every read run saves a `workload_plan`: generator version, access pattern, number of requests, distinct profiles, repeated selections, selections from IDs 2–101 and a SHA-256 digest of the ordered 32-bit big-endian profile IDs. This is the **actual generated plan**, not a predicted cache hit rate. The same seed/count/pattern yields the same digest, independent of the random per-run cache namespace. Each new namespace intentionally starts cold and can alter physical shard placement across runs; within a legacy run without `pulse`, both cache phases use the same namespace. In Pulse (the current UI default), each phase has an independent namespace and the warm namespace is filled with all unique planned keys before timing. The journal only shows relative differences for matching access pattern, request plan and digest/protocol (legacy records without an identical proof are absolute-only). Actual response checks, hit/miss outcomes, application SQL counts and PostgreSQL `pg_stat_statements.calls` remain the measurement; see [PostgreSQL pg_stat_statements](https://www.postgresql.org/docs/16/pgstatstatements.html).
 
 ### PostgreSQL statement work (not CPU or physical IO)
-In addition to the application/PG SELECT counts, the **same boundary sample** of `pg_stat_statements` now reads the cumulative `total_exec_time`, `shared_blks_hit`, `shared_blks_read`, `rows`, `temp_blks_read` and `temp_blks_written` for exactly the two demo profile SELECT shapes in the configured database. The measured result stores their after−before difference per phase. It does not poll while HTTP requests are being measured or reset server statistics. SQL execution time is **summed statement execution**, not CPU utilization, DB wall time or HTTP latency (concurrent statement durations may overlap). Shared buffer accesses are hits+reads, not unique blocks or physical disk IO; OS caching may satisfy reads. The exact raw counters are available alongside the normalized per-100-successful-HTTP-response charts.
+In addition to the application/PG SELECT counts, the **same boundary sample** of `pg_stat_statements` now reads the cumulative `total_exec_time`, `shared_blks_hit`, `shared_blks_read`, `rows`, `temp_blks_read` and `temp_blks_written` for exactly the two demo profile SELECT shapes (on either the original or Pulse table) in the configured database. UPDATE calls are counted separately; their time and buffer activity are not included in this work metric. The measured result stores their after−before difference per phase. It does not poll while HTTP requests are being measured or reset server statistics. SQL execution time is **summed statement execution**, not CPU utilization, DB wall time or HTTP latency (concurrent statement durations may overlap). Shared buffer accesses are hits+reads, not unique blocks or physical disk IO; OS caching may satisfy reads. The exact raw counters are available alongside the normalized per-100-successful-HTTP-response charts.
 
 A warm phase with zero SELECTs reports measured zero if all work counters are unchanged; missing data is not zero. A reset or entry eviction during the interval (checked with `pg_stat_statements_info`), decreasing or inconsistent counter, or missing fields suppresses the work delta with an explicit reason. Older profile services with only SELECT counts remain compatible. Relative work graphs require complete, correct and counter-consistent phases. The original latency, throughput, SQL, hit and error measurements remain unchanged. See [PostgreSQL 16 pg_stat_statements](https://www.postgresql.org/docs/16/pgstatstatements.html).
 
