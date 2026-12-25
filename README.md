@@ -1,5 +1,9 @@
 # OraCache
 
+**Показать, что меняет кэш?** Запустите Docker, затем в корне проекта выполните
+`python3 scripts/profile-stand-manager.py` и откройте [демостенд](http://127.0.0.1:4090/benchmark).
+При первом запуске нажмите **Запустить стенд**. [Требования, Colima и сценарий защиты →](docs/console/demo-defense.md)
+
 ## Прогрев пустого кэша из файла
 
 `make build` собирает `bin/oracache-warmup`. Выберите `-mode=batch-put`
