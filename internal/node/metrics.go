@@ -10,10 +10,11 @@ import (
 )
 
 type raftMetrics struct {
-	replica    *Node
-	gauges     []*prometheus.Desc
-	stages     map[shardraft.TimingStage]prometheus.Observer
-	sendErrors prometheus.Counter
+	replica            *Node
+	gauges             []*prometheus.Desc
+	stages             map[shardraft.TimingStage]prometheus.Observer
+	sendErrors         prometheus.Counter
+	snapshotSendErrors prometheus.Counter
 }
 
 func newRaftMetrics(reg prometheus.Registerer, n *Node) *raftMetrics {
@@ -40,6 +41,9 @@ func newRaftMetrics(reg prometheus.Registerer, n *Node) *raftMetrics {
 		sendErrors: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "oracache_raft_transport_send_errors_total", Help: "Failed outbound Raft transport sends.", ConstLabels: labels,
 		}),
+		snapshotSendErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "oracache_raft_transport_snapshot_send_errors_total", Help: "Failed outbound Raft snapshot transport sends.", ConstLabels: labels,
+		}),
 	}
 	durations := cpmetrics.NewDuration(prometheus.WrapRegistererWith(labels, reg),
 		"oracache_raft_stage_duration_seconds", "Raft stage duration in seconds.", "stage")
@@ -49,7 +53,7 @@ func newRaftMetrics(reg prometheus.Registerer, n *Node) *raftMetrics {
 		shardraft.StageCheckpoint: durations.WithLabelValues("checkpoint"),
 		shardraft.StageRestore:    durations.WithLabelValues("restore"),
 	}
-	reg.MustRegister(m, m.sendErrors)
+	reg.MustRegister(m, m.sendErrors, m.snapshotSendErrors)
 	return m
 }
 
@@ -87,7 +91,8 @@ func (m *raftMetrics) ObserveDuration(stage shardraft.TimingStage, duration time
 	m.stages[stage].Observe(duration.Seconds())
 }
 
-func (m *raftMetrics) RecordSendError() { m.sendErrors.Inc() }
+func (m *raftMetrics) RecordSendError()         { m.sendErrors.Inc() }
+func (m *raftMetrics) RecordSnapshotSendError() { m.snapshotSendErrors.Inc() }
 
 func registerIdempotencyMetrics(reg prometheus.Registerer) func(string) {
 	counter := prometheus.NewCounterVec(prometheus.CounterOpts{

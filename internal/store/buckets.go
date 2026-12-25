@@ -1,8 +1,8 @@
 package store
 
 import (
-	"container/list"
 	"errors"
+	"slices"
 )
 
 var ErrNoSpace = errors.New("store: insufficient space for bucket")
@@ -15,6 +15,7 @@ func (s *Store) RemoveSubset(match func(string) bool) {
 			s.remove(e)
 		}
 	}
+	s.reclaim()
 }
 
 // The staging store is separate from the live LRU. The master uses its
@@ -43,10 +44,10 @@ func (s *Store) ReserveImport(b *Store, allowEviction bool) error {
 func (s *Store) ImportVictims() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.importVictims(s.used, s.lru.Back(), lruChange{})
+	return s.importVictims(s.used, recency{}, lruChange{})
 }
 
-// Project one pending mutation without modifying the live list. A Put
+// Project one pending mutation without modifying the live LRU. A Put
 // replaces the old entry and becomes newest. A version Delete keeps its
 // position with a smaller size. Zero remaining bytes skips the old entry.
 type lruChange struct {
@@ -55,24 +56,25 @@ type lruChange struct {
 	newest    string
 }
 
-func (s *Store) importVictims(used int64, oldest *list.Element, change lruChange) []string {
-	if s.reserved == 0 {
+func (s *Store) importVictims(used int64, oldest recency, change lruChange) []string {
+	if used <= s.cfg.MaxBytes-s.reserved {
 		return nil
 	}
 	var keys []string
 	need := used - (s.cfg.MaxBytes - s.reserved)
-	for el := oldest; need > 0 && el != nil; el = el.Prev() {
-		e := el.Value.(*entry)
+	s.order.AscendGreaterOrEqual(oldest, func(it recency) bool {
+		e := s.entries[it.key]
 		size := e.size
 		if e == change.old {
 			size = change.remaining
 			if size == 0 {
-				continue
+				return true
 			}
 		}
 		keys = append(keys, e.key)
 		need -= size
-	}
+		return need > 0
+	})
 	if need > 0 && change.newest != "" {
 		keys = append(keys, change.newest)
 	}
@@ -82,14 +84,18 @@ func (s *Store) importVictims(used int64, oldest *list.Element, change lruChange
 func (s *Store) ActivateImport(b *Store) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for s.used > s.cfg.MaxBytes-b.used {
-		s.remove(s.lru.Back().Value.(*entry))
-	}
-	for el := b.lru.Back(); el != nil; el = el.Prev() {
-		e := el.Value.(*entry)
-		e.elem = s.lru.PushFront(e)
-		s.entries[e.key] = e
-	}
+	s.evictTo(s.cfg.MaxBytes - b.used)
+	// Segment IDs and live-byte accounting belong to one arena only.
+	b.order.Ascend(func(it recency) bool {
+		src := b.entries[it.key]
+		e := &entry{key: it.key, size: src.size, expiresAt: it.expiresAt, versions: slices.Clone(src.versions)}
+		for i, v := range e.versions {
+			e.versions[i].ref = s.arena.addRaw(v.ref.record())
+		}
+		s.insert(e)
+		return true
+	})
+	s.reclaim()
 	s.seq = max(s.seq, b.seq)
 	s.used += b.used
 	s.reserved = 0

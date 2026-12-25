@@ -232,7 +232,7 @@ func (m *machine) destinationStep(c *spb.Control, s *slot) (*spb.Result, error) 
 				return nil, invalid
 			}
 			if m.staging == nil {
-				b, err := m.restoreImage(c.Transfer.Bucket, j.Snapshot)
+				b, err := m.restoreImage(c.Transfer.Bucket, j.Snapshot, nil)
 				if err != nil {
 					return nil, status.Error(codes.InvalidArgument, err.Error())
 				}

@@ -93,6 +93,9 @@ type Config struct {
 	ElectionTicks       int
 	RequestTimeout      time.Duration
 	SnapshotEntries     uint64
+	CompactEntries      uint64
+	RetainEntries       *uint64
+	StreamRecovery      bool
 	MaxRaftWireBytes    int64
 	SnapshotSendTimeout time.Duration
 
@@ -222,7 +225,7 @@ func New(cfg Config) (*Node, error) {
 			return nil, fmt.Errorf("node: restore bootstrap snapshot: %w", err)
 		}
 	}
-	n.httpCli = &http.Client{Timeout: max(2*time.Second, cfg.SnapshotSendTimeout)}
+	n.httpCli = &http.Client{Timeout: 2 * time.Second}
 	transport, err := shardraft.NewHTTPTransport(addrs, n.httpCli)
 	if err != nil {
 		return nil, err
@@ -251,7 +254,9 @@ func New(cfg Config) (*Node, error) {
 		RegionID: cfg.Region, ShardID: cfg.ShardID, GroupID: cfg.GroupID,
 		PeerID: cfg.PeerID, Peers: raftPeers, Join: cfg.Join, ReadMode: cfg.ReadMode,
 		TickInterval: cfg.TickInterval, ElectionTicks: cfg.ElectionTicks,
-		RequestTimeout: cfg.RequestTimeout, SnapshotEntries: cfg.SnapshotEntries, MaxWireBytes: cfg.MaxRaftWireBytes,
+		RequestTimeout: cfg.RequestTimeout, SnapshotEntries: cfg.SnapshotEntries,
+		CompactEntries: cfg.CompactEntries, RetainEntries: cfg.RetainEntries, StreamRecovery: cfg.StreamRecovery,
+		MaxWireBytes:      cfg.MaxRaftWireBytes,
 		IdempotencyPolicy: policy, IdempotencyBytes: registryBytes,
 		SnapshotOnBootstrap: bootstrap,
 		SnapshotSendTimeout: cfg.SnapshotSendTimeout,
@@ -346,10 +351,10 @@ func New(cfg Config) (*Node, error) {
 	n.grpcSrv = grpc.NewServer(grpc.MaxRecvMsgSize(16<<20), grpc.ChainUnaryInterceptor(
 		cpmetrics.CacheRPCInterceptor(metrics.Prometheus()), n.requireCacheRoute, n.identifyProtectedResult,
 	))
-	gateway := shardraft.GatewayServer(n.inst)
+	// Direct GET borrows immutable bytes until gRPC marshals the response.
+	gateway := &cacheServer{CacheGatewayServer: shardraft.GatewayServer(n.inst), n: n}
 	if cfg.BucketRouting {
 		bpb.RegisterBucketTransferServer(n.grpcSrv, &transferServer{n: n})
-		gateway = &cacheServer{CacheGatewayServer: gateway, n: n}
 	}
 	pb.RegisterCacheGatewayServer(n.grpcSrv, gateway)
 	membershipv1.RegisterMembershipAdminServer(n.grpcSrv, &membershipServer{n: n})
