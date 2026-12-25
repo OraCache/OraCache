@@ -36,9 +36,38 @@ type storageStatus struct {
 		MaxBytes                   int64
 		MaxVersions, MaxValueBytes int
 	}
-	Replication struct {
-		SourceRegion, SourceGroupID, TargetRegion string
-		OutboxLimit                               int
+	Replication storageReplication
+}
+
+// Storage Node /status returns the normalized replication configuration, with
+// all destinations (not the legacy single TargetRegion).
+type storageReplication struct {
+	SourceRegion, SourceGroupID string
+	TargetRegions               []string
+	OutboxLimit, ReadLagLimit   int
+	OutboxBytesLimit            int64
+}
+
+func (r storageReplication) equal(other storageReplication) bool {
+	return r.SourceRegion == other.SourceRegion && r.SourceGroupID == other.SourceGroupID &&
+		slices.Equal(r.TargetRegions, other.TargetRegions) && r.OutboxLimit == other.OutboxLimit &&
+		r.ReadLagLimit == other.ReadLagLimit && r.OutboxBytesLimit == other.OutboxBytesLimit
+}
+
+func (r storageReplication) supported(region string) bool {
+	if r.OutboxLimit <= 0 || r.ReadLagLimit <= 0 || r.ReadLagLimit > r.OutboxLimit || r.OutboxBytesLimit <= 0 {
+		return false
+	}
+	switch region {
+	case "region-a":
+		// These are the known fixed demo profiles. Never accept a missing,
+		// duplicate or arbitrary target, nor silently omit region-c.
+		return r.SourceRegion == "" && r.SourceGroupID == "" &&
+			(slices.Equal(r.TargetRegions, []string{"region-b"}) || slices.Equal(r.TargetRegions, []string{"region-b", "region-c"}))
+	case "region-b":
+		return len(r.TargetRegions) == 0 && r.SourceRegion == "region-a" && r.SourceGroupID == sourceGroup
+	default:
+		return false
 	}
 }
 
@@ -176,15 +205,19 @@ func (d *dockerProvider) nodePayload(t nodeTemplate, imageID, networkID string, 
 		"--max-bytes=" + strconv.FormatInt(settings.Store.MaxBytes, 10),
 		"--max-versions=" + strconv.Itoa(settings.Store.MaxVersions),
 		"--replication-outbox-limit=" + strconv.Itoa(settings.Replication.OutboxLimit),
+		"--replication-outbox-bytes-limit=" + strconv.FormatInt(settings.Replication.OutboxBytesLimit, 10),
+		"--replication-read-lag-limit=" + strconv.Itoa(settings.Replication.ReadLagLimit),
 		"--peer=" + strings.Join([]string{t.Peer, t.Node, t.clientAddr(), t.raftAddr()}, ",")}
 	for _, seed := range seeds {
 		peer := nodeTemplate{Peer: seed.Peer, Node: seed.Node}
 		cmd = append(cmd, "--peer="+strings.Join([]string{peer.Peer, peer.Node, peer.clientAddr(), peer.raftAddr()}, ","))
 	}
-	if t.Region == "region-a" {
-		cmd = append(cmd, "--replication-target-region=region-b")
-	} else {
-		cmd = append(cmd, "--replication-source-region=region-a", "--replication-source-group="+sourceGroup)
+	for _, target := range settings.Replication.TargetRegions {
+		cmd = append(cmd, "--replication-target-region="+target)
+	}
+	if settings.Replication.SourceRegion != "" {
+		cmd = append(cmd, "--replication-source-region="+settings.Replication.SourceRegion,
+			"--replication-source-group="+settings.Replication.SourceGroupID)
 	}
 	return map[string]any{
 		"Image": imageID, "Entrypoint": []string{"/storage-node"}, "Cmd": cmd, "User": "65532:65532",
@@ -229,7 +262,7 @@ func (d *dockerProvider) ready(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, err.Error())
 		return
 	}
-	if leader.Store != node.Store || leader.Replication != node.Replication {
+	if leader.Store != node.Store || !leader.Replication.equal(node.Replication) {
 		fail(w, 409, "Storage Node Store or replication settings differ from the leader")
 		return
 	}
@@ -286,8 +319,7 @@ func (d *dockerProvider) leaderSettings(ctx context.Context, provision provision
 	if err != nil || !current.Member || current.Role != "StateLeader" {
 		return storageStatus{}, errors.New("Leader did not confirm live Storage Node settings")
 	}
-	if provision.Region == "region-a" && current.Replication.TargetRegion != "region-b" ||
-		provision.Region == "region-b" && (current.Replication.SourceRegion != "region-a" || current.Replication.SourceGroupID != sourceGroup) {
+	if !current.Replication.supported(provision.Region) {
 		return storageStatus{}, errors.New("Leader replication settings do not match the demo template")
 	}
 	return current, nil
