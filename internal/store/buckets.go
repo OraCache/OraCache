@@ -90,7 +90,7 @@ func (s *Store) ActivateImport(b *Store) {
 	adopted := make(map[*segment]*segment, len(b.arena.sealed))
 	b.order.Ascend(func(it recency) bool {
 		src := b.entries[it.key]
-		e := &entry{key: it.key, size: src.size, expiresAt: it.expiresAt, versions: slices.Clone(src.versions)}
+		e := &entry{key: it.key, size: src.size, latestRev: src.latestRev, expiresAt: it.expiresAt, versions: slices.Clone(src.versions)}
 		for i, v := range e.versions {
 			if old := v.ref.seg; old != b.arena.active {
 				seg := adopted[old]

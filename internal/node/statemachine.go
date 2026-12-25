@@ -92,7 +92,7 @@ func (m *StateMachine) get(r *pb.GetRequest, peek func(string, uint64) store.Get
 	case store.GetVersionNotFound:
 		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_VERSION_NOT_FOUND, LatestRev: res.LatestRev}, nil
 	default:
-		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_MISS}, nil
+		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_MISS, LatestRev: res.LatestRev}, nil
 	}
 }
 
@@ -242,7 +242,8 @@ func (m *StateMachine) Restore(data []byte) error {
 	if err := json.Unmarshal(data, &c); err != nil {
 		return err
 	}
-	if len(c.Store) == 0 && (c.Format == 1 || c.Format == 2) {
+	bare := len(c.Store) == 0
+	if bare && (c.Format == 1 || c.Format == 2 || c.Format == 4) {
 		// Store checkpoints are bare; only V1 was supported for a legacy
 		// upgrade into a replication-configured group.
 		if !m.replication.Configured() || c.Format == 1 {
@@ -251,7 +252,7 @@ func (m *StateMachine) Restore(data []byte) error {
 	} else if c.Format == 1 {
 		return fmt.Errorf("node: unsupported replication checkpoint format %d", c.Format)
 	}
-	if len(c.Store) == 0 || c.Format < 1 || c.Format > 3 {
+	if len(c.Store) == 0 || c.Format < 1 || (!bare && c.Format > 3) {
 		return fmt.Errorf("node: invalid checkpoint format %d", c.Format)
 	}
 	restored := m.replication

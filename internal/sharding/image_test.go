@@ -77,7 +77,7 @@ func TestInlineImagePreservesReadyImport(t *testing.T) {
 	image := dst.CaptureImage()
 	step(t, dst, tr, spb.Control_DISCARD, nil)
 	data := imageBytesOf(t, image)
-	if bytes.Count(data, []byte("ORACARN1")) != 2 {
+	if bytes.Count(data, []byte("ORACARN3")) != 2 {
 		t.Fatal("live and staged Stores must both stream arena images")
 	}
 	if err := dst.Restore(data); err != nil {

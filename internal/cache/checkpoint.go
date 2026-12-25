@@ -14,8 +14,9 @@ type checkpoint struct {
 }
 
 type checkpointEntry struct {
-	Sequence uint64            `json:"sequence"`
-	Versions map[uint64][]byte `json:"versions"`
+	Sequence  uint64            `json:"sequence"`
+	Versions  map[uint64][]byte `json:"versions"`
+	Tombstone bool              `json:"tombstone,omitempty"`
 }
 
 // Checkpoint includes counters of deleted keys, so restore never reuses revisions.
@@ -24,7 +25,7 @@ func (s *Server) freeze() checkpoint {
 	defer s.mu.Unlock()
 	c := checkpoint{Format: 1, Keys: make(map[string]checkpointEntry, len(s.keys))}
 	for k, e := range s.keys {
-		c.Keys[k] = checkpointEntry{Sequence: e.sequence, Versions: maps.Clone(e.versions)}
+		c.Keys[k] = checkpointEntry{Sequence: e.sequence, Versions: maps.Clone(e.versions), Tombstone: e.tombstone}
 	}
 	return c
 }
@@ -57,6 +58,9 @@ func (s *Server) Restore(data []byte) error {
 		if k == "" || e.Sequence == 0 {
 			return fmt.Errorf("invalid checkpoint key or sequence")
 		}
+		if e.Tombstone && len(e.Versions) != 0 {
+			return fmt.Errorf("invalid tombstone with live versions")
+		}
 		for rev, value := range e.Versions {
 			if rev == 0 || rev > e.Sequence || len(value) > MaxPayload {
 				return fmt.Errorf("invalid checkpoint revision or payload")
@@ -65,7 +69,7 @@ func (s *Server) Restore(data []byte) error {
 		if e.Versions == nil {
 			e.Versions = make(map[uint64][]byte)
 		}
-		keys[k] = &entry{sequence: e.Sequence, versions: e.Versions}
+		keys[k] = &entry{sequence: e.Sequence, versions: e.Versions, tombstone: e.Tombstone}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

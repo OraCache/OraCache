@@ -53,7 +53,7 @@ func checkInvariants(t *testing.T, s *Store) {
 		t.Fatalf("orderBytes %d, want %d", s.orderBytes, orderBytes)
 	}
 	for _, e := range s.entries {
-		if len(e.versions) == 0 || len(e.versions) > s.cfg.MaxVersions {
+		if e.latestRev == 0 || e.latestRev > s.seq || len(e.versions) > s.cfg.MaxVersions {
 			t.Fatalf("key %q has %d versions", e.key, len(e.versions))
 		}
 		for i := 1; i < len(e.versions); i++ {
@@ -100,8 +100,14 @@ func TestGetPutDelete(t *testing.T) {
 	if !s.Delete("k", 2) {
 		t.Fatal("delete latest")
 	}
-	if r := s.Get("k", 0); r.Version.Rev != 1 || r.LatestRev != 1 {
+	if r := s.Get("k", 0); r.Status != GetMiss || r.LatestRev != 2 || r.Version.Rev != 0 || r.Version.Data != nil {
 		t.Fatalf("after delete latest: %+v", r)
+	}
+	if r := s.Get("k", 1); r.Status != GetHit || r.LatestRev != 2 || string(r.Version.Data) != "v1" {
+		t.Fatalf("history: %+v", r)
+	}
+	if r := s.Get("k", 2); r.Status != GetVersionNotFound || r.LatestRev != 2 {
+		t.Fatalf("deleted version: %+v", r)
 	}
 	if s.Delete("k", 2) {
 		t.Fatal("repeated delete must report not found")
@@ -110,8 +116,17 @@ func TestGetPutDelete(t *testing.T) {
 	if !s.Delete("k", 1) {
 		t.Fatal("delete last version")
 	}
-	if r := s.Get("k", 0); r.Status != GetMiss {
-		t.Fatalf("key must be gone: %+v", r)
+	if r := s.Get("k", 0); r.Status != GetMiss || r.LatestRev != 2 {
+		t.Fatalf("deleting history changed CAS: %+v", r)
+	}
+	if r := s.Get("k", 2); r.Status != GetVersionNotFound || r.LatestRev != 2 {
+		t.Fatalf("deleted version: %+v", r)
+	}
+	if st := s.Stats(); st.Keys != 1 || st.Bytes != keyOverhead+1 {
+		t.Fatalf("tombstone stats: %+v", st)
+	}
+	if !s.Delete("k", 0) || s.Get("k", 0).LatestRev != 0 {
+		t.Fatal("full delete must remove tombstone")
 	}
 	if st := s.Stats(); st.Keys != 0 || st.Bytes != 0 {
 		t.Fatalf("empty store stats: %+v", st)
@@ -120,6 +135,18 @@ func TestGetPutDelete(t *testing.T) {
 		t.Fatal("delete missing key")
 	}
 	checkInvariants(t, s)
+}
+
+func TestTombstoneCAS(t *testing.T) {
+	s := newStore(t, Config{})
+	last := put(t, s, "k", "old", nil).Rev
+	s.Delete("k", last)
+	if r := put(t, s, "k", "stale", ptr(0)); r.Status != PutConflict || r.Rev != last {
+		t.Fatalf("create over tombstone: %+v", r)
+	}
+	if r := put(t, s, "k", "new", &last); r.Status != PutOK || r.Rev <= last || s.Get("k", 0).Version.Rev != r.Rev {
+		t.Fatalf("refill: %+v", r)
+	}
 }
 
 func TestDeleteAll(t *testing.T) {
@@ -223,6 +250,22 @@ func twoKeyStore(t *testing.T) *Store {
 	t.Helper()
 	perKey := int64(keyOverhead + 1 + versionOverhead + 100)
 	return newStore(t, Config{MaxBytes: 2 * perKey, MaxValueBytes: 100})
+}
+
+func TestTombstoneMissDoesNotPromote(t *testing.T) {
+	s := twoKeyStore(t)
+	v := string(bytes.Repeat([]byte("x"), 100))
+	last := put(t, s, "a", v, nil).Rev
+	put(t, s, "b", v, nil)
+	s.Delete("a", last)
+	if got := s.Get("a", 0); got.Status != GetMiss || got.LatestRev != last {
+		t.Fatal(got)
+	}
+	put(t, s, "c", v, nil)
+	if s.Peek("a", 0).LatestRev != 0 || s.Peek("b", 0).Status != GetHit {
+		t.Fatal("LRU must evict the tombstone first")
+	}
+	checkInvariants(t, s)
 }
 
 func TestLRUEvictsLeastRecentlyUsedKey(t *testing.T) {

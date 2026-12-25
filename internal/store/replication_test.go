@@ -87,6 +87,25 @@ func TestApplyReplicaBatchPreservesRevisions(t *testing.T) {
 	}
 }
 
+func TestReplicatedDeleteLatest(t *testing.T) {
+	s := newStore(t, Config{})
+	for _, rev := range []uint64{12, 40} {
+		if err := s.PutReplicated("k", Version{Rev: rev}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Delete("k", 40)
+	if got := s.Peek("k", 0); got.Status != GetMiss || got.LatestRev != 40 {
+		t.Fatalf("replicated delete: %+v", got)
+	}
+	if err := s.PutReplicated("k", Version{Rev: 42}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Peek("k", 0); got.Status != GetHit || got.Version.Rev != 42 || got.LatestRev != 42 {
+		t.Fatalf("replicated refill: %+v", got)
+	}
+}
+
 func TestReplaceVersionsPreservesRevisionsAndRejectsInvalidState(t *testing.T) {
 	s, err := New(Config{})
 	if err != nil {

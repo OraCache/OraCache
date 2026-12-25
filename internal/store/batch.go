@@ -46,7 +46,7 @@ func (s *Store) PutBatchPlanned(items []Write, deadline int64, admit func([]PutP
 			s.entries[key] = old
 			s.used += old.size
 			s.orderBytes += 4 + int64(len(key))
-			s.order.ReplaceOrInsert(recency{old.rec, key, old.expiresAt})
+			s.order.ReplaceOrInsert(recency{old.rec, key, old.expiresAt, old.latestRev})
 		}
 		s.seq, s.clock = start, clock
 		s.deadlines = nil

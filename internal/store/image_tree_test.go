@@ -29,6 +29,8 @@ func referenceImage(t *testing.T, s *Store) []byte {
 		e := s.entries[it.key]
 		keys++
 		order.Write(binary.LittleEndian.AppendUint32(nil, uint32(len(e.key))))
+		order.Write(binary.LittleEndian.AppendUint64(nil, uint64(e.expiresAt)))
+		order.Write(binary.LittleEndian.AppendUint64(nil, e.latestRev))
 		order.WriteString(e.key)
 		for _, v := range e.versions {
 			refs = append(refs, v.ref)
@@ -43,7 +45,7 @@ func referenceImage(t *testing.T, s *Store) []byte {
 		records.Write(r.record())
 	}
 	h := make([]byte, imageHeader)
-	copy(h, imageMagic)
+	copy(h, imageMagicCAS)
 	binary.LittleEndian.PutUint32(h[8:], uint32(s.cfg.MaxVersions))
 	binary.LittleEndian.PutUint32(h[12:], uint32(s.cfg.MaxValueBytes))
 	binary.LittleEndian.PutUint64(h[16:], uint64(s.cfg.MaxBytes))
@@ -252,7 +254,7 @@ func TestCaptureImageCostIsIndependentOfKeys(t *testing.T) {
 	}
 	img := newStore(t, Config{MaxVersions: 3})
 	put(t, img, "k", "v", nil)
-	if n := img.CaptureImage().Size(); n != int64(imageHeader+5+recordHeader+1+1) {
+	if n := img.CaptureImage().Size(); n != int64(imageHeader+21+recordHeader+1+1) {
 		t.Fatalf("size %d", n)
 	}
 }

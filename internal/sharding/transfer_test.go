@@ -1017,7 +1017,7 @@ func TestDeleteDuringStagedImport(t *testing.T) {
 		wantKeys int
 	}{
 		{"entire victim", []int{6000}, 0, 1},
-		{"last version", []int{6000}, 1, 1},
+		{"last version", []int{6000}, 1, 2},
 		{"remaining version fits", []int{3000, 3000}, 1, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

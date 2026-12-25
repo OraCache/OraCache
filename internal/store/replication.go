@@ -20,9 +20,6 @@ type ReplicaChange struct {
 func (c ReplicaChange) apply(versions []Version, cfg Config) ([]Version, error) {
 	v := c.Version
 	if c.Delete {
-		if len(versions) == 0 {
-			return nil, fmt.Errorf("store: missing replica key")
-		}
 		if v.Rev == 0 {
 			return nil, nil
 		}
@@ -49,8 +46,9 @@ func (s *Store) ApplyReplicaBatch(changes []ReplicaChange) error {
 	defer s.mu.Unlock()
 
 	type pending struct {
-		versions []Version
-		removed  bool
+		versions  []Version
+		latestRev uint64
+		removed   bool
 	}
 	next := make(map[string]pending)
 	used, seq := s.used+s.reserved, s.seq
@@ -67,19 +65,32 @@ func (s *Store) ApplyReplicaBatch(changes []ReplicaChange) error {
 				for i, v := range old.versions {
 					versions[i] = Version{Rev: v.Rev, Data: v.ref.data()}
 				}
+				p.latestRev = old.latestRev
 				used -= old.size
 			}
+		}
+		if c.Delete && p.latestRev == 0 {
+			return fmt.Errorf("store: missing replica key")
+		}
+		if !c.Delete {
+			if c.Version.Rev <= p.latestRev {
+				return fmt.Errorf("store: invalid replica version")
+			}
+			p.latestRev = c.Version.Rev
+		} else if c.Version.Rev == 0 {
+			p.latestRev = 0
+			p.removed = true
 		}
 		versions, err := c.apply(versions, s.cfg)
 		if err != nil {
 			return err
 		}
 		seq = max(seq, c.Version.Rev)
-		next[c.Key] = pending{versions, p.removed || len(versions) == 0}
+		next[c.Key] = pending{versions, p.latestRev, p.removed}
 	}
 	for key, p := range next {
 		versions := p.versions
-		if len(versions) > 0 {
+		if p.latestRev != 0 {
 			used += int64(keyOverhead + len(key))
 			for _, v := range versions {
 				used += int64(versionOverhead + len(v.Data))
@@ -100,7 +111,7 @@ func (s *Store) ApplyReplicaBatch(changes []ReplicaChange) error {
 				e = nil
 			}
 			versions := p.versions
-			if len(versions) == 0 {
+			if p.latestRev == 0 {
 				continue
 			}
 			if e == nil {
@@ -109,6 +120,7 @@ func (s *Store) ApplyReplicaBatch(changes []ReplicaChange) error {
 			} else {
 				s.dropVersions(e.versions)
 			}
+			e.latestRev = p.latestRev
 			e.versions = s.storeVersions(c.Key, versions)
 			s.resize(e)
 		}
@@ -136,10 +148,12 @@ func (s *Store) PutReplicated(key string, version Version) error {
 	}
 	e := s.entries[key]
 	if e == nil {
-		e = &entry{key: key}
+		e = &entry{key: key, latestRev: version.Rev}
 		s.insert(e)
 	} else {
-		s.promote(e, 0)
+		s.unlink(e)
+		e.latestRev = version.Rev
+		s.linkNewest(e)
 	}
 	if len(e.versions) == s.cfg.MaxVersions {
 		s.arena.drop(e.versions[0].ref)
@@ -186,7 +200,7 @@ func (s *Store) ReplaceVersions(key string, versions []Version) error {
 		s.reclaim()
 		return nil
 	}
-	e := &entry{key: key, versions: s.storeVersions(key, versions)}
+	e := &entry{key: key, latestRev: prev, versions: s.storeVersions(key, versions)}
 	s.insert(e)
 	s.resize(e)
 

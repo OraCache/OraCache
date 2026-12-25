@@ -205,8 +205,8 @@ func TestImageDeadlineLayout(t *testing.T) {
 		t.Fatal(err)
 	}
 	data := imageBytes(t, s.CaptureImage())
-	row := data[imageHeader : imageHeader+13]
-	if string(data[:8]) != "ORACARN2" || binary.LittleEndian.Uint32(row) != 1 || binary.LittleEndian.Uint64(row[4:]) != 123 || row[12] != 'k' {
+	row := data[imageHeader : imageHeader+21]
+	if string(data[:8]) != "ORACARN3" || binary.LittleEndian.Uint32(row) != 1 || binary.LittleEndian.Uint64(row[4:]) != 123 || binary.LittleEndian.Uint64(row[12:]) != 1 || row[20] != 'k' {
 		t.Fatalf("unexpected deadline row: %x", row)
 	}
 }
@@ -218,7 +218,7 @@ func TestImageWritesOnlyLiveRanges(t *testing.T) {
 	}
 	img := s.CaptureImage()
 	rec := int64(recordHeader + 1 + 90)
-	if want := int64(imageHeader) + 5 + rec; img.Size() != want {
+	if want := int64(imageHeader) + 21 + rec; img.Size() != want {
 		t.Fatalf("image size %d, want %d (header, one key, one live record)", img.Size(), want)
 	}
 	checkArena(t, s)
@@ -233,9 +233,9 @@ func TestImageRejectsBrokenInputWithoutMutation(t *testing.T) {
 	good := imageBytes(t, src.CaptureImage())
 	other := newStore(t, Config{MaxVersions: 2, MaxBytes: 1 << 20, MaxValueBytes: 100})
 
-	// Offsets: header 0..64, order table (3 keys of "[len]kN" = 6 bytes), records.
+	// Offsets: header 0..64, order table (3 keys of "[len][deadline][latest]kN" = 22 bytes), records.
 	order := imageHeader
-	records := order + 18
+	records := order + 66
 	patch := func(f func(b []byte)) func([]byte) []byte {
 		return func(b []byte) []byte { b = bytes.Clone(b); f(b); return b }
 	}
@@ -250,7 +250,8 @@ func TestImageRejectsBrokenInputWithoutMutation(t *testing.T) {
 		"record bytes":    patch(func(b []byte) { binary.LittleEndian.PutUint64(b[48:], 1<<60) }),
 		"zero key length": patch(func(b []byte) { binary.LittleEndian.PutUint32(b[order:], 0) }),
 		"huge key length": patch(func(b []byte) { binary.LittleEndian.PutUint32(b[order:], 1<<31) }),
-		"duplicate key":   patch(func(b []byte) { copy(b[order+6:], b[order:order+6]) }),
+		"duplicate key":   patch(func(b []byte) { copy(b[order+22:], b[order:order+22]) }),
+		"latest zero":     patch(func(b []byte) { binary.LittleEndian.PutUint64(b[order+12:], 0) }),
 		"rev zero":        patch(func(b []byte) { binary.LittleEndian.PutUint64(b[records:], 0) }),
 		"rev above seq":   patch(func(b []byte) { binary.LittleEndian.PutUint64(b[records:], 1<<50) }),
 		"data too long":   patch(func(b []byte) { binary.LittleEndian.PutUint32(b[records+12:], 101) }),
@@ -448,4 +449,40 @@ func TestPagesShareSealedRecordsAcrossActivation(t *testing.T) {
 		t.Fatal(expired, err)
 	}
 	checkArena(t, live)
+}
+
+func TestDeletedLatestSurvivesReplicaBatchAndPage(t *testing.T) {
+	s := newStore(t, Config{})
+	for _, key := range []string{"empty", "history"} {
+		changes := []ReplicaChange{{Key: key, Version: Version{Rev: 1}, Retained: 1}, {Key: key, Version: Version{Rev: 2}, Retained: 2}, {Key: key, Version: Version{Rev: 2}, Delete: true}}
+		if key == "empty" {
+			changes = append(changes, ReplicaChange{Key: key, Version: Version{Rev: 1}, Delete: true})
+		}
+		if err := s.ApplyReplicaBatch(changes); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keep := func(string) bool { return true }
+	pages, err := s.CapturePages(keep, 1, 1<<20)
+	if err != nil || len(pages) != 2 {
+		t.Fatal(len(pages), err)
+	}
+	dst := newStore(t, s.Config())
+	for _, page := range pages {
+		if err := dst.AppendPage(imageBytes(t, page), keep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, key := range []string{"empty", "history"} {
+		if got := dst.Peek(key, 0); got.Status != GetMiss || got.LatestRev != 2 {
+			t.Fatal(key, got)
+		}
+		stale := uint64(1)
+		if got, err := dst.Put(key, nil, &stale); err != nil || got.Status != PutConflict || got.Rev != 2 {
+			t.Fatal(key, got, err)
+		}
+	}
+	if dst.Peek("history", 1).Status != GetHit {
+		t.Fatal("lost retained version")
+	}
 }

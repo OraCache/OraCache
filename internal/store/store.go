@@ -98,6 +98,7 @@ type Stats struct {
 type entry struct {
 	key                    string
 	versions               []stored
+	latestRev              uint64 // CAS revision survives a targeted delete, even with no history.
 	size                   int64
 	expiresAt, minDeadline int64
 	older, newer           *entry
@@ -113,13 +114,12 @@ type recency struct {
 	rec       uint64
 	key       string
 	expiresAt int64
+	latestRev uint64
 }
 
 func lessRecency(a, b recency) bool { return a.rec < b.rec }
 
 const treeDegree = 32
-
-func (e *entry) latest() uint64 { return e.versions[len(e.versions)-1].Rev }
 
 // SingleVersionBytes is the minimum memory budget needed to store a write.
 func SingleVersionBytes(key string, data []byte) int64 {
@@ -169,7 +169,7 @@ func (st *state) insert(e *entry) {
 func (st *state) linkNewest(e *entry) {
 	st.clock++
 	e.rec = st.clock
-	st.order.ReplaceOrInsert(recency{e.rec, e.key, e.expiresAt})
+	st.order.ReplaceOrInsert(recency{e.rec, e.key, e.expiresAt, e.latestRev})
 	st.indexDeadline(e)
 }
 
@@ -232,8 +232,11 @@ func (s *Store) lookup(key string, rev uint64, touch, borrow bool) GetResult {
 	if e == nil {
 		return GetResult{Status: GetMiss}
 	}
-	latest := e.latest()
+	latest := e.latestRev
 	if rev == 0 {
+		if len(e.versions) == 0 || e.versions[len(e.versions)-1].Rev != latest {
+			return GetResult{Status: GetMiss, LatestRev: latest}
+		}
 		rev = latest
 	}
 	for _, v := range e.versions {
@@ -307,7 +310,7 @@ func (s *Store) putLocked(key string, data []byte, expectedRev *uint64, expiresA
 	e := s.entries[key]
 	var latest uint64
 	if e != nil {
-		latest = e.latest()
+		latest = e.latestRev
 	}
 	if expectedRev != nil && *expectedRev != latest {
 		return PutResult{Status: PutConflict, Rev: latest}, nil
@@ -374,10 +377,13 @@ func (s *Store) putLocked(key string, data []byte, expectedRev *uint64, expiresA
 		saveForBatch(e)
 	}
 	if e == nil {
-		e = &entry{key: key, expiresAt: expiresAt}
+		e = &entry{key: key, expiresAt: expiresAt, latestRev: rev}
 		s.insert(e)
 	} else {
-		s.promote(e, expiresAt)
+		s.unlink(e)
+		e.latestRev = rev
+		e.expiresAt = max(e.expiresAt, expiresAt)
+		s.linkNewest(e)
 	}
 	s.dropVersions(old[:first])
 	e.versions = make([]stored, retained)
@@ -418,9 +424,7 @@ func (s *Store) DeletePlanned(key string, rev uint64, admit func(onImport []stri
 		if i < 0 {
 			return false, nil
 		}
-		if len(e.versions) > 1 {
-			remaining = e.size - int64(versionOverhead+e.versions[i].dataLen())
-		}
+		remaining = e.size - int64(versionOverhead+e.versions[i].dataLen())
 	}
 	if admit != nil {
 		onImport := s.importVictims(s.used-e.size+remaining, recency{}, lruChange{old: e, remaining: remaining})
