@@ -152,24 +152,30 @@ func decodeRequest(op operation, data []byte) (proto.Message, error) {
 	case opBucketQuery:
 		message = &bpb.Query{}
 	case opBucketCommand:
-		message = &bpb.Command{}
+		return decodeBucketCommand(data)
 	default:
 		return nil, fmt.Errorf("unknown operation")
 	}
 	if err := proto.Unmarshal(data, message); err != nil {
 		return nil, err
 	}
+	return message, validateRequest(message)
+}
+
+func decodeBucketCommand(data []byte) (proto.Message, error) {
+	cmd := new(bpb.Command)
+	if err := proto.Unmarshal(data, cmd); err != nil {
+		return nil, err
+	}
 	// Immutable committed entries may outlive compaction as Store segments.
 	// Borrow only a dominant page, never pin a large envelope for a tiny field.
-	if cmd, ok := message.(*bpb.Command); ok {
-		img := cmd.GetControl().GetJournal().GetSnapshot()
-		if n := len(img.GetStore()); n > 0 && n >= len(data)/2 {
-			if i := bytes.Index(data, img.Store); i >= 0 {
-				img.Store = data[i : i+n : i+n]
-			}
+	img := cmd.GetControl().GetJournal().GetSnapshot()
+	if n := len(img.GetStore()); n > 0 && n >= len(data)/2 {
+		if i := bytes.Index(data, img.Store); i >= 0 {
+			img.Store = data[i : i+n : i+n]
 		}
 	}
-	return message, validateRequest(message)
+	return cmd, validateRequest(cmd)
 }
 
 func validateRequest(message proto.Message) error {
