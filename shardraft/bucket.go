@@ -9,7 +9,7 @@ import (
 )
 
 // BucketStateMachine extends a cache with routed operations and bucket moves.
-// Queries require ReadIndex even when ordinary reads are configured as Local.
+// Only LeaderLocal may skip ReadIndex for a routed Get.
 type BucketStateMachine interface {
 	ReadBucket(*pb.Query) (*pb.Result, error)
 	ApplyBucket(*pb.Command) (*pb.Result, error)
@@ -21,7 +21,11 @@ func BucketCommandSize(r *pb.Command) int {
 }
 
 func (n *Instance) ReadBucket(ctx context.Context, r *pb.Query) (*pb.Result, error) {
-	out, err := n.call(ctx, opBucketQuery, r, nil)
+	op := opBucketQuery
+	if r.GetGet() != nil && r.GetRoute() != nil {
+		op = opBucketGet
+	}
+	out, err := n.call(ctx, op, r, nil)
 	if err != nil {
 		return nil, err
 	}

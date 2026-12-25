@@ -443,7 +443,7 @@ FailedPrecondition, OutOfRange, AlreadyExists и NotFound. Другие ошиб
 
 ## Чтения и ошибки маршрутизации
 
-По умолчанию `ReadMode = Linearizable`:
+По умолчанию `storage-node` использует `--read-mode=linearizable` (`ReadMode = Linearizable` в Go):
 
 ```text
 Get на лидере → ReadIndex с подтверждением кворума
@@ -468,7 +468,24 @@ sequenceDiagram
     L-->>C: GetResponse
 ```
 
-Get не попадает в журнал. Проверки `role == leader` недостаточно: изолированный
+Get не попадает в журнал.
+
+`--read-mode=leader-local` (`ReadMode = LeaderLocal` в Go) можно включить для
+Storage Node, в том числе с Control Plane. При фиксированном распределении
+ключей `Get` и `BatchGet` читают применённое состояние лидера без `ReadIndex`.
+**Эти чтения не линеаризуемы:** при сетевом разрыве или смене лидера клиент
+может получить старое значение или `MISS` даже после подтверждённой записи.
+Верхней границы отставания нет. Записи по-прежнему требуют кворума и локального apply.
+
+В группах с бакетами `leader-local` пропускает `ReadIndex` только для `Get`
+с маршрутом от Gateway. Лидер сверяет группу, шард, `epoch` и запрет чтения
+по локально применённой карте. При миграции изолированный старый лидер может
+ещё не знать о `SEAL` и ответить по старому маршруту после смены владельца.
+Если это недопустимо, оставьте `linearizable` (по умолчанию).
+Прямые `Get` без маршрута, `BatchGet` на узле и служебные чтения (экспорт,
+очереди репликации) сохраняют `ReadIndex`. Протокол смены владельца не меняется.
+
+Проверки `role == leader` недостаточно: изолированный
 старый лидер может ещё не знать, что большинство выбрало другого.
 
 При `ReadMode = Local` Get/BatchGet читают локальный applied state любой ready-ноды.
@@ -476,7 +493,8 @@ Get не попадает в журнал. Проверки `role == leader` н�
 граница отставания не обещается. Этот режим подходит для случайного выбора
 реплики gateway только при явно принятой eventual-consistency семантике.
 
-Запись follower и строгий Get follower возвращают `*NotLeaderError` до proposal.
+При записи, а также при `Get` и `BatchGet` в режимах `linearizable` и `leader-local`,
+реплика, которая не считает себя лидером, возвращает `*NotLeaderError`.
 В Go его можно разобрать через `errors.As`. Через gRPC это FailedPrecondition
 с ErrorInfo: domain `oracache.shardraft`, reason `NOT_LEADER`, metadata
 `leader_id`, `address`, `term`. Подсказка может быть пустой или устаревшей.

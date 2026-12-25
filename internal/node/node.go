@@ -28,6 +28,7 @@ import (
 	replicationv1 "github.com/OraCache/oracache/gen/replication/v1"
 	bpb "github.com/OraCache/oracache/gen/sharding/v1"
 	spb "github.com/OraCache/oracache/gen/shardraft/v1"
+	"github.com/OraCache/oracache/internal/bidi"
 	"github.com/OraCache/oracache/internal/cpagent"
 	"github.com/OraCache/oracache/internal/cpconfig"
 	"github.com/OraCache/oracache/internal/cpmetrics"
@@ -55,6 +56,7 @@ type Peer struct {
 }
 
 type Config struct {
+	Bidi     bool // expose the internal Gateway stream on the storage listener
 	NodeID   string
 	Region   string
 	ShardID  uint32
@@ -155,8 +157,8 @@ func New(cfg Config) (*Node, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	if cfg.CPAddr != "" && cfg.ReadMode != shardraft.Linearizable {
-		return nil, errors.New("node: Control Plane integration requires linearizable reads")
+	if cfg.CPAddr != "" && cfg.ReadMode != shardraft.Linearizable && cfg.ReadMode != shardraft.LeaderLocal {
+		return nil, errors.New("node: Control Plane integration requires leader reads")
 	}
 	if len(cfg.Replication.TargetRegions) != 0 && cfg.CPAddr == "" {
 		return nil, errors.New("node: outgoing replication requires Control Plane discovery")
@@ -368,8 +370,9 @@ func New(cfg Config) (*Node, error) {
 		_ = json.NewEncoder(w).Encode(n.inst.Status())
 	})
 	n.httpSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	cacheMetrics := cpmetrics.CacheRPCInterceptor(metrics.Prometheus())
 	n.grpcSrv = grpc.NewServer(grpc.MaxRecvMsgSize(16<<20), grpc.ChainUnaryInterceptor(
-		cpmetrics.CacheRPCInterceptor(metrics.Prometheus()), n.requireCacheRoute, n.identifyProtectedResult,
+		cacheMetrics, n.requireCacheRoute, n.identifyProtectedResult,
 	))
 	// Direct GET borrows immutable bytes until gRPC marshals the response.
 	gateway := &cacheServer{CacheGatewayServer: shardraft.GatewayServer(n.inst), n: n}
@@ -377,6 +380,9 @@ func New(cfg Config) (*Node, error) {
 		bpb.RegisterBucketTransferServer(n.grpcSrv, &transferServer{n: n})
 	}
 	pb.RegisterCacheGatewayServer(n.grpcSrv, gateway)
+	if cfg.Bidi {
+		bidi.RegisterPipeServer(n.grpcSrv, &pipeServer{cache: gateway, intercept: n.cacheInterceptor(cacheMetrics)})
+	}
 	membershipv1.RegisterMembershipAdminServer(n.grpcSrv, &membershipServer{n: n})
 	spb.RegisterReadBatchServiceServer(n.grpcSrv, ttlReceiver)
 	if rc.SourceRegion != "" {

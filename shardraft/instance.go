@@ -552,9 +552,11 @@ func (n *Instance) accept(r request) {
 		r.reply <- result{err: unavailable("bootstrap checkpoint is not installed")}
 		return
 	}
-	localRead := r.op == opGet || r.op == opBatchGet
-	read := localRead || r.op == opReadOutbox || r.op == opProbeSnapshot || r.op == opBucketQuery
-	if localRead && n.cfg.ReadMode == Local {
+	direct := r.op == opGet || r.op == opBatchGet
+	read := direct || r.op == opReadOutbox || r.op == opProbeSnapshot || r.op == opBucketQuery || r.op == opBucketGet
+	_, bucketed := n.cache.(BucketStateMachine)
+	leaderRead := r.op == opBucketGet || (direct && !bucketed)
+	if (direct && n.cfg.ReadMode == Local) || (leaderRead && n.cfg.ReadMode == LeaderLocal && s.RaftState == raft.StateLeader) {
 		if s.Lead == 0 || n.applied < s.Commit {
 			r.reply <- result{err: unavailable("replica is not ready")}
 			return
