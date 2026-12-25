@@ -91,7 +91,9 @@ const (
 type Config struct {
 	// Bootstrap only. The CP publishes the resulting bucket map in GetConfig.
 	// Without this field, partition_count describes fixed hash partitions.
-	BucketCount    uint32                `json:"bucket_count,omitempty"`
+	BucketCount uint32 `json:"bucket_count,omitempty"`
+	// InitialShards activates a prefix of the catalog on fresh bucket bootstrap. Zero uses the bundle count or one.
+	InitialShards  uint32                `json:"initial_shards,omitempty"`
 	Revision       uint64                `json:"revision"`
 	PartitionCount uint32                `json:"partition_count"` // в production используется DefaultPartitionCount
 	Regions        []Region              `json:"regions"`
@@ -179,11 +181,19 @@ func (c *Config) Validate() error {
 	if c.Revision == 0 {
 		return fmt.Errorf("%w: revision must be positive", ErrInvalidConfig)
 	}
+	if c.BucketCount != 0 {
+		if _, err := c.BootstrapShards(); err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+		}
+	}
 	if c.PartitionCount == 0 {
 		return fmt.Errorf("%w: partition count must be positive", ErrInvalidConfig)
 	}
 	if c.PartitionCount > DefaultPartitionCount {
 		return fmt.Errorf("%w: partition count %d exceeds the fixed maximum %d", ErrInvalidConfig, c.PartitionCount, DefaultPartitionCount)
+	}
+	if n := c.InitialShards; n != 0 && (c.BucketCount == 0 || n > c.PartitionCount || c.BucketCount%n != 0) {
+		return fmt.Errorf("%w: initial_shards requires bucket routing, must divide bucket_count and cannot exceed partition_count", ErrInvalidConfig)
 	}
 	if c.BucketCount != 0 && (c.BucketCount != DefaultPartitionCount || len(c.Regions) > 2) {
 		return fmt.Errorf("%w: bucket routing requires %d buckets and at most two regions", ErrInvalidConfig, DefaultPartitionCount)

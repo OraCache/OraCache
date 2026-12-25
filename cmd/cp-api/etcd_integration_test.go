@@ -132,6 +132,43 @@ func TestEtcdControlPlane(t *testing.T) {
 			t.Fatalf("missing catalog or initial map after restart: %v, %v", resp, err)
 		}
 	})
+	t.Run("initial_shards_survive_restart", func(t *testing.T) {
+		options.prefix = "/initial-shards"
+		cfg := cpconfigtest.ConfigWithCount(1, 4)
+		cfg.BucketCount, cfg.InitialShards = partition.DefaultCount, 2
+		for i, p := range cfg.Partitions {
+			cfg.Partitions[i].GroupID = fmt.Sprintf("%s-%d", p.Region, p.PartitionID)
+		}
+		store, _, _ := openTestStore(t, options)
+		publishConfig(t, store, cfg)
+		first, _, _ := startTestCP(t, store)
+		req := &controlplanev1.GetConfigRequest{NodeId: "eu-1", Kind: controlplanev1.AgentKind_AGENT_KIND_STORAGE_NODE}
+		before, err := first.GetConfig(t.Context(), req)
+		if err != nil || before.GetTopology().GetInitialShards() != 2 || len(before.GetTopology().GetCurrent()) != 2 {
+			t.Fatalf("initial topology: %v %v", before, err)
+		}
+		for region, m := range before.Topology.Current {
+			if len(m.Buckets) != 128 {
+				t.Fatalf("%s: %d buckets", region, len(m.Buckets))
+			}
+			for i, b := range m.Buckets {
+				if b.ShardId != fmt.Sprint(i%2) {
+					t.Fatalf("%s bucket %d: %v", region, i, b)
+				}
+			}
+		}
+		cfg.Revision++
+		cfg.InitialShards = 1
+		if err := store.ApplyConfig(t.Context(), cfg); !errors.Is(err, cpconfig.ErrInvalidConfig) {
+			t.Fatalf("changed bootstrap: %v", err)
+		}
+		next, _, _ := openTestStore(t, options)
+		second, _, _ := startTestCP(t, next)
+		after, err := second.GetConfig(t.Context(), req)
+		if err != nil || !proto.Equal(before.Topology, after.GetTopology()) {
+			t.Fatalf("topology changed on restart: %v %v", after, err)
+		}
+	})
 	t.Run("bucket_coordinator_takeover", func(t *testing.T) {
 		options.prefix = "/takeover"
 		store, _, _ := openTestStore(t, options)
