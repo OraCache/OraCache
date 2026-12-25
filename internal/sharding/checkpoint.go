@@ -100,13 +100,16 @@ func (b *bucket) freezeMetadata() *spb.Image {
 	if b == nil {
 		return nil
 	}
-	s := b.stream
+	return &spb.Image{Stream: freezeStream(b.stream), Receipts: maps.Clone(b.receipts)}
+}
+
+func freezeStream(s *spb.Stream) *spb.Stream {
 	frozen := &spb.Stream{
 		Sequence: s.Sequence,
 		Pending:  slices.Clone(s.Pending),
 	}
 	frozen.ProtoReflect().SetUnknown(s.ProtoReflect().GetUnknown())
-	return &spb.Image{Stream: frozen, Receipts: maps.Clone(b.receipts)}
+	return frozen
 }
 
 // Capture both LRUs at the same Raft index. JSON and protobuf encoding,
@@ -156,11 +159,12 @@ func (m *machine) checkpointHeader() *spb.Checkpoint {
 func (m *machine) freezeMetadata() *spb.Checkpoint {
 	p := m.checkpointHeader()
 	p.LogicalClock = m.clock
+	p.NextPage, p.Pages = m.nextPage, m.totalPages
 	p.Staging = m.staging.freezeMetadata()
 	p.Buckets = make(map[uint32]*spb.BucketState)
 	p.Transfer, p.Applied, p.Ready = m.transfer, m.applied, m.ready
 	if j := m.export; j != nil {
-		p.Export = &spb.Journal{Position: j.Position, Sealed: j.Sealed, Changes: slices.Clone(j.Changes)}
+		p.Export = &spb.Journal{Position: j.Position, Sealed: j.Sealed, Pages: j.Pages, Changes: slices.Clone(j.Changes)}
 	}
 	for i, s := range m.slots {
 		if s.live == nil && s.last == 0 {
@@ -230,12 +234,18 @@ func (m *machine) prepareMetadata(img *stateImage) error {
 			pending += len(live.stream.Pending)
 		}
 	}
+	if p.NextPage != 0 || p.Pages != 0 {
+		if p.Staging == nil || p.Ready || p.NextPage < 2 || p.NextPage > p.Pages {
+			return fmt.Errorf("invalid snapshot progress")
+		}
+		next.nextPage, next.totalPages = p.NextPage, p.Pages
+	}
 	t := p.Transfer
 	if t == nil {
 		if p.Export != nil || p.Staging != nil || p.Ready || p.Applied != 0 {
 			return fmt.Errorf("orphaned transfer")
 		}
-	} else if t.Bucket >= count || t.Id <= next.slots[t.Bucket].last || t.From.GetEpoch() == 0 || t.To.GetEpoch() == 0 || t.To.Epoch != t.From.Epoch+1 {
+	} else if t.Page != 0 || t.Bucket >= count || t.Id <= next.slots[t.Bucket].last || t.From.GetEpoch() == 0 || t.To.GetEpoch() == 0 || t.To.Epoch != t.From.Epoch+1 {
 		return fmt.Errorf("invalid transfer")
 	} else if p.Staging != nil {
 		if !m.owns(t.To) || next.slots[t.Bucket].live != nil || p.Export != nil {
@@ -281,6 +291,7 @@ func (m *machine) install(img *stateImage, legacy []byte) error {
 	// ReadImage may concurrently read the fixed Store pointer.
 	m.slots, m.transfer, m.export, m.changeBytes = next.slots, next.transfer, next.export, next.changeBytes
 	m.staging, m.applied, m.ready = next.staging, next.applied, next.ready
+	m.pages, m.nextPage, m.totalPages = nil, next.nextPage, next.totalPages
 	m.clock, m.receiptBytes = next.clock, next.receiptBytes
 	m.pendingCount.Store(img.pending)
 	return nil
