@@ -282,6 +282,13 @@ test('archived phase matrix keeps full names and linked metrics at narrow actual
     const geometry=await matrix.evaluate(el=>({width:el.clientWidth,scroll:el.scrollWidth}));
     expect(geometry.scroll).toBeLessThanOrEqual(geometry.width+1);
     const rows=matrix.locator('.phase-row');
+    // A numeric duration and its unit belong on one visual line at every width.
+    const sameLine=await rows.locator('td b:has(small)').evaluateAll(items=>items.map(item=>{
+      const digits=document.createRange();digits.selectNodeContents(item.firstChild!);
+      const number=digits.getBoundingClientRect(),unit=item.querySelector('small')!.getBoundingClientRect();
+      return Math.min(number.bottom,unit.bottom)>Math.max(number.top,unit.top);
+    }));
+    expect(sameLine).toEqual([true,true,true]);
     const labels=await rows.locator('th button').evaluateAll(buttons=>buttons.map(button=>{
       const node=[...button.childNodes].find(n=>n.nodeType===Node.TEXT_NODE)!;const range=document.createRange();range.selectNodeContents(node);
       return {text:node.textContent,lineCount:range.getClientRects().length,overflow:button.scrollWidth>button.clientWidth+1};
