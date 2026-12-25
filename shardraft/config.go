@@ -23,7 +23,7 @@ const (
 	// Local reads use this replica's state and may be arbitrarily stale.
 	Local
 	// LeaderLocal reads the leader's applied state without a quorum round trip.
-	// Bucket state machines keep linearizable reads to fence ownership changes.
+	// In bucket groups only routed Get opts out; an isolated leader may miss a move.
 	LeaderLocal
 )
 

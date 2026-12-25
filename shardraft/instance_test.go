@@ -269,7 +269,7 @@ func TestLeaderLocalReadsWithoutQuorumRoundTrip(t *testing.T) {
 	}
 }
 
-func TestLeaderLocalBucketReadsRequireQuorum(t *testing.T) {
+func TestLeaderLocalBucketReadFences(t *testing.T) {
 	c := &cluster{network: shardraft.NewMemoryNetwork()}
 	for id := uint64(1); id <= 3; id++ {
 		cfg := testConfig(id, 3)
@@ -313,6 +313,23 @@ func TestLeaderLocalBucketReadsRequireQuorum(t *testing.T) {
 		}
 	}
 	routed := &spb.Query{Route: tr.From, Request: &spb.Query_Get{Get: req}}
+	for _, n := range c.nodes {
+		if n != old {
+			var notLeader *shardraft.NotLeaderError
+			if _, err := n.ReadBucket(t.Context(), routed); !errors.As(err, &notLeader) {
+				t.Fatalf("follower GET: %v", err)
+			}
+		}
+	}
+	for _, route := range []*spb.Route{
+		{GroupId: "other", ShardId: "0", Epoch: 1},
+		{GroupId: s.GroupID, ShardId: "1", Epoch: 1},
+		{GroupId: s.GroupID, ShardId: "0", Epoch: 2},
+	} {
+		if _, err := old.ReadBucket(t.Context(), &spb.Query{Route: route, Request: routed.Request}); status.Code(err) != codes.FailedPrecondition || status.Convert(err).Message() != "STALE_ROUTE" {
+			t.Fatalf("wrong route %v: %v", route, err)
+		}
+	}
 	export := &spb.Query{Request: &spb.Query_Export{Export: tr}}
 	for _, read := range []struct {
 		name string
@@ -323,7 +340,10 @@ func TestLeaderLocalBucketReadsRequireQuorum(t *testing.T) {
 			_, err := old.BatchGet(ctx, &pb.BatchGetRequest{Items: []*pb.GetRequest{req}})
 			return err
 		}},
-		{"routed Get", func(ctx context.Context) error { _, err := old.ReadBucket(ctx, routed); return err }},
+		{"pending outbox", func(ctx context.Context) error {
+			_, err := old.ReadBucket(ctx, &spb.Query{Request: &spb.Query_Pending{Pending: &spb.Pending{Region: "other"}}})
+			return err
+		}},
 		{"export", func(ctx context.Context) error { _, err := old.ReadBucket(ctx, export); return err }},
 	} {
 		ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
