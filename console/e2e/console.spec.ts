@@ -3,6 +3,7 @@ import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import {expectedConsoleFixture,expectFixtureMap,expectFixtureOutbox} from './console-topology-fixture';
 
 const capture = process.env.CONSOLE_SCREENSHOTS;
 const testKey = `console:qa:${crypto.randomUUID().slice(0, 8)}`;
@@ -11,6 +12,7 @@ const groupA = 'region-a/shard-0/replication-1';
 const groupB = 'region-b/shard-0/replication-1';
 
 test('shows the live overview, topology, infrastructure, monitoring, and regional grpcui', async ({ page }) => {
+  const fixture=expectedConsoleFixture();
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
   if (capture) await page.setViewportSize({ width: 1920, height: 1080 });
@@ -30,17 +32,15 @@ test('shows the live overview, topology, infrastructure, monitoring, and regiona
   await expect(page.getByRole('heading', { name: 'Recent Events' })).toHaveCount(0);
   await expect(page.getByRole('heading', { name: /^Node: / })).toBeVisible();
   await expect(page.getByText('Logical locations · illustrative coordinates')).toBeVisible();
-  await expect(page.locator('.map-region')).toHaveCount(2);
-  await expect(page.locator('.map-links path')).toHaveCount(1);
+  await expectFixtureMap(page,fixture);
   const width = await page.locator('body').evaluate(body => body.scrollWidth);
   expect(width).toBeLessThanOrEqual(page.viewportSize()?.width ?? 1366);
-  const labels = await page.locator('.map-region').evaluateAll(cards => cards.map(card => {
+  const labels = await page.locator('.map-viewport .map-region').evaluateAll(cards => cards.map(card => {
     const { left, top, right, bottom } = card.getBoundingClientRect();
     return { left, top, right, bottom };
   }));
-  const [firstLabel, secondLabel] = labels;
-  expect(firstLabel && secondLabel && (firstLabel.right <= secondLabel.left || secondLabel.right <= firstLabel.left ||
-    firstLabel.bottom <= secondLabel.top || secondLabel.bottom <= firstLabel.top)).toBe(true);
+  for (const [i,first] of labels.entries()) for (const second of labels.slice(i+1))
+    expect(first.right<=second.left||second.right<=first.left||first.bottom<=second.top||second.bottom<=first.top).toBe(true);
   await page.getByRole('button', { name: 'Zoom in' }).click();
   await page.getByRole('button', { name: 'Fit regions' }).click();
   if (capture) {
@@ -51,13 +51,15 @@ test('shows the live overview, topology, infrastructure, monitoring, and regiona
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
   await page.reload();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
-  await expect(page.locator('.map-region')).toHaveCount(2);
+  await expectFixtureMap(page,fixture);
   expect(await page.locator('body').evaluate(body => body.scrollWidth)).toBeLessThanOrEqual(1366);
   if (capture) await page.screenshot({ path: join(capture, 'topology-light.png') });
   await page.getByRole('button', { name: 'Logical', exact: true }).click();
   await expect(page.locator('.logical').getByText('Control Plane')).toBeVisible();
   await page.goBack();
-  await expect(page.locator('.map-region')).toHaveCount(2);
+  await expectFixtureMap(page,fixture);
+  await page.goto('/replication');
+  await expectFixtureOutbox(page,fixture);
   await page.getByRole('link', { name: 'Containers', exact: true }).click();
   await page.getByRole('button', { name: /-a-1-1$/ }).click();
   await expect(page.getByRole('heading', { name: 'Container Inspector' })).toBeVisible();
@@ -289,8 +291,9 @@ test('replaces a voter with a synchronized learner and removes the former manage
 });
 
 test('keeps cache reads available during dependency outages', async ({ page, request, baseURL }) => {
-  test.setTimeout(130_000);
+  test.setTimeout(170_000);
   const project = disposableProject();
+  const fixture=expectedConsoleFixture();
   const services = ['oracache-docker-provisioner', 'cp-api', 'prometheus', 'grafana'];
   const containers = services.map(service => `${project}-${service}-1`);
   const control = async () => {
@@ -298,17 +301,20 @@ test('keeps cache reads available during dependency outages', async ({ page, req
     return response.json();
   };
   await expect.poll(async () => (await control()).control).toBe('connected');
+  await page.goto('/topology');
+  await expectFixtureMap(page,fixture);
   execFileSync('docker', ['stop', ...containers], { stdio: 'ignore' });
   try {
     await page.goto('/overview');
     await expect(page.locator('.summary').getByText('Stale')).toBeVisible({ timeout: 15_000 });
     await page.getByRole('link', { name: 'Open Topology' }).click();
     await expect(page.getByRole('alert')).toContainText('Last topology at');
-    await expect(page.locator('.map-region')).toHaveCount(2);
     await expect.poll(async () => {
       const view: { docker: string; monitoring: string; grafana: string } = await control();
       return [view.docker, view.monitoring, view.grafana];
     }).toEqual(['unavailable', 'unavailable', 'unavailable']);
+    // Last CP catalog remains visible; unavailable Prometheus has no current edges.
+    await expectFixtureMap(page,fixture,false);
     const result = await request.post('/api/v1/data/get?region=region-b', {
       headers: { Origin: baseURL ?? '' }, data: { key: testKey + ':outage' },
     });
@@ -319,6 +325,11 @@ test('keeps cache reads available during dependency outages', async ({ page, req
   }
   // After a Docker address change gRPC can wait 30s before resolving DNS again.
   await expect.poll(async () => (await control()).control, { timeout: 65_000 }).toBe('connected');
+  await expect.poll(async () => (await control()).monitoring, { timeout: 25000 }).toBe('connected');
+  await page.goto('/topology');
+  await expectFixtureMap(page,fixture);
+  await page.goto('/replication');
+  await expectFixtureOutbox(page,fixture);
 });
 
 test('retains and reconciles the same admission operation across a console restart', async ({ page }) => {

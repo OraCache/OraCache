@@ -19,6 +19,17 @@ cleanup() {
   docker image rm "$ORACACHE_CP_IMAGE" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
+# Export only the topology fields needed by tests, not the environment or
+# credentials. Compose resolves the actual CP mount and endpoint override.
+CONSOLE_TEST_TOPOLOGY="$("${compose[@]}" config --format json | jq -ce '{
+  configPath: (.services["cp-api"].volumes | map(select(.target == "/replication-config.json")) | if length == 1 then .[0].source else error("expected one CP topology mount") end),
+  endpoints: (.services["oracache-console"].environment.CONSOLE_REGIONS | fromjson | map({id, point} | with_entries(select(.value != null)))),
+  storageFlags: [.services[] | select((.entrypoint // []) | (type == "array" and index("/storage-node") != null)) | .entrypoint | map(select(test("^--(region|replication-target-region|replication-source-region)=")))]
+}')"
+export CONSOLE_TEST_TOPOLOGY
+# Browser-only regression fixtures use the host bundle; the Docker image's
+# internal build does not provide console/dist to Playwright on the host.
+npm --prefix "$root/console" run build
 "${compose[@]}" up -d --build
 export ORACACHE_CONSOLE_GRAFANA="http://$("${compose[@]}" port grafana 3000)"
 "${compose[@]}" up -d --no-deps --no-build oracache-console
