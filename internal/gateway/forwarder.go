@@ -41,6 +41,7 @@ type Forwarder struct {
 	// Dial returns a client for a node address. The default dials plaintext gRPC
 	// and caches the connection.
 	Dial           func(addr string) (pb.CacheGatewayClient, error)
+	Bidi           bool          // multiplex single Get/Put on the default dialer only
 	MaxAttempts    int           // default 12
 	Timeout        time.Duration // hard cap on one request; the caller's deadline applies too, earlier wins; default 10s
 	AttemptTimeout time.Duration // per forwarded call; default 3s
@@ -51,6 +52,7 @@ type Forwarder struct {
 	waiting        atomic.Int32
 
 	mu        sync.Mutex
+	pipes     map[*grpc.ClientConn]*pipeClient
 	conns     map[string]*grpc.ClientConn
 	preferred map[forwardRoute]preference
 }
@@ -59,10 +61,14 @@ type Forwarder struct {
 func (f *Forwarder) Close() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	for _, p := range f.pipes {
+		p.cancel()
+	}
 	for _, c := range f.conns {
 		_ = c.Close()
 	}
 	f.conns = nil
+	f.pipes = nil
 }
 
 func (f *Forwarder) client(addr string) (pb.CacheGatewayClient, error) {
@@ -72,7 +78,7 @@ func (f *Forwarder) client(addr string) (pb.CacheGatewayClient, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if c := f.conns[addr]; c != nil {
-		return pb.NewCacheGatewayClient(c), nil
+		return f.cacheClient(c), nil
 	}
 	c, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDisableServiceConfig(),
@@ -85,7 +91,7 @@ func (f *Forwarder) client(addr string) (pb.CacheGatewayClient, error) {
 		f.conns = map[string]*grpc.ClientConn{}
 	}
 	f.conns[addr] = c
-	return pb.NewCacheGatewayClient(c), nil
+	return f.cacheClient(c), nil
 }
 
 func (f *Forwarder) logger() *slog.Logger {

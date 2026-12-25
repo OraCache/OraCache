@@ -42,6 +42,7 @@ func main() {
 		cpAddr         = flag.String("cp-addr", "127.0.0.1:50052", "Control Plane API address")
 		pollInterval   = flag.Duration("poll-interval", gateway.DefaultPollInterval, "config pull interval")
 		rpcTimeout     = flag.Duration("rpc-timeout", gateway.DefaultRPCTimeout, "single CP RPC timeout")
+		bidi           = flag.Bool("storage-bidi", false, "forward GET/PUT over internal Storage streams")
 		listen         = flag.String("listen", "", "client gRPC address (empty serves diagnostics only)")
 		statusListen   = flag.String("status-listen", defaultStatusListen, `HTTP address for /routes, /healthz and /metrics ("none" disables)`)
 		warmupManifest = flag.String("warmup-manifest", "", "local snapshot manifest to require before opening client gRPC")
@@ -121,7 +122,7 @@ func main() {
 			logger.Error("client gRPC listen", "address", *listen, "error", err)
 			os.Exit(1)
 		}
-		done, stopRPC := serveGateway(listener, poller, metrics, logger)
+		done, stopRPC := serveGateway(listener, poller, metrics, logger, *bidi)
 		defer stopRPC()
 		serveErr = done
 		logger.Info("api-gateway client endpoint listening", "address", listener.Addr().String())
@@ -148,8 +149,8 @@ func main() {
 	}
 }
 
-func serveGateway(listener net.Listener, poller *gateway.Poller, metrics *cpmetrics.Metrics, logger *slog.Logger) (<-chan error, func()) {
-	forwarder := &gateway.Forwarder{Router: poller.Router, Logger: logger, OnRouteChange: poller.RequestRefresh, Metrics: poller.Metrics}
+func serveGateway(listener net.Listener, poller *gateway.Poller, metrics *cpmetrics.Metrics, logger *slog.Logger, bidi bool) (<-chan error, func()) {
+	forwarder := &gateway.Forwarder{Bidi: bidi, Router: poller.Router, Logger: logger, OnRouteChange: poller.RequestRefresh, Metrics: poller.Metrics}
 	server := grpc.NewServer(grpc.MaxRecvMsgSize(16<<20), grpc.UnaryInterceptor(cpmetrics.CacheRPCInterceptor(metrics.Prometheus())))
 	gatewayv1.RegisterCacheGatewayServer(server, forwarder)
 	if poller.Admin != nil {

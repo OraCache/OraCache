@@ -71,6 +71,7 @@ func main() {
 	flag.StringVar(&cfg.BootstrapManifest, "bootstrap-manifest", "", "local manifest for a partitioned snapshot bundle")
 	flag.StringVar(&cfg.BootstrapGeneration, "bootstrap-generation", "", "expected generation of the partitioned snapshot bundle")
 	flag.Var(&peers, "peer", "group member id,node-id,client-address,raft-url (repeat for every member, including this one)")
+	flag.BoolVar(&cfg.Bidi, "storage-bidi", false, "accept internal Gateway GET/PUT streams")
 	flag.StringVar(&cfg.GRPCAddr, "grpc-listen", "127.0.0.1:28091", "client gRPC listen address")
 	flag.StringVar(&cfg.RaftAddr, "raft-listen", "127.0.0.1:28191", "Raft HTTP transport listen address")
 	flag.StringVar(&cfg.CPAddr, "cp-addr", "", "Control Plane gRPC address; empty disables heartbeats")

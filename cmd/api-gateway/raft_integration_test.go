@@ -29,11 +29,13 @@ import (
 // Exercise the executable's client endpoint, actual CP heartbeats and Raft
 // over independent loopback listeners. No synthetic leader statuses.
 func TestGatewayRoutesRealRaftThroughLeaderAndControlPlaneLoss(t *testing.T) {
-	t.Run("linearizable", func(t *testing.T) { testGatewayRaftFailover(t, shardraft.Linearizable) })
-	t.Run("leader-local", func(t *testing.T) { testGatewayRaftFailover(t, shardraft.LeaderLocal) })
+	for name, mode := range map[string]shardraft.ReadMode{"linearizable": shardraft.Linearizable, "leader-local": shardraft.LeaderLocal} {
+		t.Run(name+"/unary", func(t *testing.T) { testGatewayRaftFailover(t, mode, false) })
+		t.Run(name+"/bidi", func(t *testing.T) { testGatewayRaftFailover(t, mode, true) })
+	}
 }
 
-func testGatewayRaftFailover(t *testing.T, mode shardraft.ReadMode) {
+func testGatewayRaftFailover(t *testing.T, mode shardraft.ReadMode, bidi bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	t.Cleanup(cancel)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -76,7 +78,7 @@ func testGatewayRaftFailover(t *testing.T, mode shardraft.ReadMode) {
 	stopMember := make(map[string]func(), len(peers))
 	for i, peer := range peers {
 		member, err := node.New(node.Config{
-			NodeID: peer.NodeID, Region: region, GroupID: "integration/group", PeerID: peer.ID, Peers: peers,
+			Bidi: bidi, NodeID: peer.NodeID, Region: region, GroupID: "integration/group", PeerID: peer.ID, Peers: peers,
 			GRPCListener: clientListeners[i], RaftListener: raftListeners[i], CPAddr: cpListener.Addr().String(),
 			HeartbeatInterval: time.Second, ConfigPullInterval: time.Second, TickInterval: 25 * time.Millisecond,
 			ElectionTicks: 10, Logger: logger, ReadMode: mode,
@@ -102,7 +104,7 @@ func testGatewayRaftFailover(t *testing.T, mode shardraft.ReadMode) {
 	poller := gateway.NewPoller(controlplanev1.NewControlPlaneAPIClient(cpConn), router, "test-gateway")
 	poller.Logger, poller.RPCTimeout = logger, 300*time.Millisecond
 	listener := raftTestListener(t)
-	_, stopGateway := serveGateway(listener, poller, cpmetrics.NewRegistry(), logger)
+	_, stopGateway := serveGateway(listener, poller, cpmetrics.NewRegistry(), logger, bidi)
 	t.Cleanup(stopGateway)
 	client := gatewayv1.NewCacheGatewayClient(raftTestClient(t, listener))
 

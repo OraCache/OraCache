@@ -34,7 +34,7 @@ const shardingSnapshotEntries = 64
 
 // Real CP, two public Gateways and four three-voter groups, each replica
 // with its own gRPC and HTTP Raft listeners.
-func startShardingCluster(t *testing.T, ctx context.Context, master, secondary store.Config, poll time.Duration, protected bool, mode shardraft.ReadMode) (*grpc.ClientConn, *grpc.ClientConn, []*node.Node, string) {
+func startShardingCluster(t *testing.T, ctx context.Context, master, secondary store.Config, poll time.Duration, protected bool, mode shardraft.ReadMode, bidi bool) (*grpc.ClientConn, *grpc.ClientConn, []*node.Node, string) {
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	cpLis := raftTestListener(t)
@@ -65,7 +65,7 @@ func startShardingCluster(t *testing.T, ctx context.Context, master, secondary s
 				rc = replication.Config{SourceRegion: "a", SourceGroupID: fmt.Sprintf("a%d", shard)}
 			}
 			for i, p := range peers {
-				n, err := node.New(node.Config{BucketRouting: true, ReadMode: mode, Idempotency: node.IdempotencyConfig{Enabled: region.ID == "a" && protected}, NodeID: p.NodeID, Region: region.ID, GroupID: group, ShardID: shard, PeerID: p.ID, Peers: peers,
+				n, err := node.New(node.Config{BucketRouting: true, ReadMode: mode, Bidi: bidi, Idempotency: node.IdempotencyConfig{Enabled: region.ID == "a" && protected}, NodeID: p.NodeID, Region: region.ID, GroupID: group, ShardID: shard, PeerID: p.ID, Peers: peers,
 					GRPCListener: rpc[i], RaftListener: raft[i], CPAddr: cpLis.Addr().String(), HeartbeatInterval: 100 * time.Millisecond,
 					ConfigPullInterval: poll, TickInterval: 30 * time.Millisecond, ElectionTicks: 20, Replication: rc, Store: storage, SnapshotEntries: shardingSnapshotEntries, Logger: log})
 				if err != nil {
@@ -109,7 +109,7 @@ func startShardingCluster(t *testing.T, ctx context.Context, master, secondary s
 		})
 		go poller.Run(ctx)
 		lis := raftTestListener(t)
-		_, stop := serveGateway(lis, poller, cpmetrics.NewRegistry(), log)
+		_, stop := serveGateway(lis, poller, cpmetrics.NewRegistry(), log, bidi)
 		t.Cleanup(stop)
 		return raftTestClient(t, lis)
 	}
@@ -128,10 +128,15 @@ func runShardingNode(t *testing.T, ctx context.Context, n *node.Node) {
 }
 
 func TestGatewayReplicatesEvictionAcrossBuckets(t *testing.T) {
+	t.Run("unary", func(t *testing.T) { testGatewayEviction(t, false) })
+	t.Run("bidi", func(t *testing.T) { testGatewayEviction(t, true) })
+}
+
+func testGatewayEviction(t *testing.T, bidi bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	cfg := store.Config{MaxBytes: 12 << 10}
-	ca, cb, _, _ := startShardingCluster(t, ctx, cfg, cfg, time.Minute, false, shardraft.Linearizable)
+	ca, cb, _, _ := startShardingCluster(t, ctx, cfg, cfg, time.Minute, false, shardraft.Linearizable, bidi)
 	a, b := pb.NewCacheGatewayClient(ca), pb.NewCacheGatewayClient(cb)
 	// After the seed in bucket 91, the sender visits bucket 25 first. Its
 	// value fits next to the seed, but not next to the intermediate update.
@@ -176,7 +181,7 @@ func TestGatewayBucketGetWithoutQuorum(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
-			ca, _, nodes, _ := startShardingCluster(t, ctx, store.Config{}, store.Config{}, time.Minute, false, mode)
+			ca, _, nodes, _ := startShardingCluster(t, ctx, store.Config{}, store.Config{}, time.Minute, false, mode, true)
 			client := pb.NewCacheGatewayClient(ca)
 			key := keyIn(0)
 			seed, err := client.Put(ctx, &pb.PutRequest{Key: key, Data: []byte("value")})
@@ -214,7 +219,7 @@ func TestGatewayReportsPartialBatchDuringCutover(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	cfg := store.Config{MaxBytes: 12 << 10}
-	ca, _, nodes, _ := startShardingCluster(t, ctx, cfg, cfg, time.Minute, false, shardraft.Linearizable)
+	ca, _, nodes, _ := startShardingCluster(t, ctx, cfg, cfg, time.Minute, false, shardraft.Linearizable, false)
 	client := pb.NewCacheGatewayClient(ca)
 	seed, err := client.Put(ctx, &pb.PutRequest{Key: keyIn(0), Data: make([]byte, 8192)})
 	if err != nil || seed.GetStatus() != pb.PutStatus_PUT_STATUS_OK {
@@ -284,7 +289,7 @@ func TestGatewayReportsPartialBatchDuringCutover(t *testing.T) {
 func TestGatewayRejectsIncompatibleRegionalStores(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	ca, cb, _, _ := startShardingCluster(t, ctx, store.Config{MaxBytes: 24 << 10}, store.Config{MaxBytes: 12 << 10}, time.Minute, false, shardraft.Linearizable)
+	ca, cb, _, _ := startShardingCluster(t, ctx, store.Config{MaxBytes: 24 << 10}, store.Config{MaxBytes: 12 << 10}, time.Minute, false, shardraft.Linearizable, false)
 	admin := spb.NewShardAdminClient(cb)
 	_, err := admin.AddShard(ctx, &spb.AddShardRequest{ShardId: "1", RaftGroupIdsByRegion: map[string]string{"a": "a1", "b": "b1"}})
 	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "incompatible Store limits") {
@@ -300,7 +305,7 @@ func TestRemoveShardThroughGateway(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 	defer cancel()
 	cfg := store.Config{MaxBytes: 12 << 10}
-	ca, cb, nodes, cpAddr := startShardingCluster(t, ctx, cfg, cfg, 200*time.Millisecond, false, shardraft.Linearizable)
+	ca, cb, nodes, cpAddr := startShardingCluster(t, ctx, cfg, cfg, 200*time.Millisecond, false, shardraft.Linearizable, false)
 	a, b := pb.NewCacheGatewayClient(ca), pb.NewCacheGatewayClient(cb)
 	admin, observer := spb.NewShardAdminClient(cb), spb.NewShardAdminClient(ca)
 	finish := func(op *spb.Operation, err error) {
@@ -456,7 +461,7 @@ func TestOnlineShardingThroughGateway(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 	defer cancel()
 	// A stale owner rejection has to trigger an immediate pull.
-	ca, cb, nodes, _ := startShardingCluster(t, ctx, store.Config{}, store.Config{}, time.Minute, true, shardraft.Linearizable)
+	ca, cb, nodes, _ := startShardingCluster(t, ctx, store.Config{}, store.Config{}, time.Minute, true, shardraft.Linearizable, false)
 	a, b := pb.NewCacheGatewayClient(ca), pb.NewCacheGatewayClient(cb)
 	admin := spb.NewShardAdminClient(cb)
 	key, keep, removed := keyIn(0), keyIn(90), keyIn(63)
