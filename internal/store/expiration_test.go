@@ -286,7 +286,7 @@ func TestExpirationAdmissionKeepsOldDeadlineAndVersions(t *testing.T) {
 	if _, err := s.PutWithExpiration("k", []byte("old"), nil, 10); err != nil {
 		t.Fatal(err)
 	}
-	_, err := s.PutPlanned("k", nil, nil, 20, func(p PutPlan) error {
+	_, err := s.PutPlanned(Write{Key: "k"}, 20, func(p PutPlan) error {
 		evicted, trimmed, rev := p.Evicted, p.Trimmed, p.Rev
 		if len(evicted) != 0 || !slices.Equal(trimmed, []uint64{1}) || rev != 2 {
 			t.Fatal(evicted, trimmed, rev)

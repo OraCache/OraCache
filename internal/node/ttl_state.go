@@ -28,6 +28,8 @@ func (m *StateMachine) PutWithExpiration(r *spb.PutWithExpirationRequest) (*pb.P
 	return m.put(r.Request, r.ExpiresAtUnixMs)
 }
 
+func (m *StateMachine) LastRevision() uint64 { return m.s.LastRevision() }
+
 func (m *StateMachine) BatchPutWithExpiration(r *spb.BatchPutWithExpirationRequest) (*pb.BatchPutResponse, error) {
 	if err := m.requireTTLMaster(); err != nil {
 		return nil, err
@@ -45,11 +47,12 @@ func (m *StateMachine) BatchPutWithExpiration(r *spb.BatchPutWithExpirationReque
 		}
 	}
 
+	start := m.LastRevision()
 	out := &pb.BatchPutResponse{Items: make([]*pb.PutResponse, 0, len(r.Request.Items))}
 	for _, item := range r.Request.Items {
 		res, err := m.put(item, r.ExpiresAtUnixMs)
 		if err != nil {
-			return nil, err
+			return nil, shardraft.PartialBatchError(len(out.Items), int(m.LastRevision()-start), err)
 		}
 		out.Items = append(out.Items, res)
 	}

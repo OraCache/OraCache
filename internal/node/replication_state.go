@@ -15,7 +15,7 @@ func (m *StateMachine) ReadOutbox(req *pb.ReadOutboxRequest) (*pb.ReadOutboxResp
 	if entry != nil && entry.Mutation == pb.Mutation_MUTATION_UNSPECIFIED {
 		// Old checkpoints held a key reference, so only those entries read the store.
 		for _, v := range m.s.Versions(entry.Key) {
-			entry.Versions = append(entry.Versions, &pb.Version{Rev: v.Rev, Data: v.Data})
+			entry.Versions = append(entry.Versions, &pb.Version{Rev: v.Rev, Data: v.Data, Version: v.SourceVersion})
 		}
 	}
 	return &pb.ReadOutboxResponse{Entry: entry, Generation: m.replication.Generation(req.GetTargetRegion()),
@@ -61,7 +61,7 @@ func (m *StateMachine) Replicate(req *pb.ReplicateRequest) (*pb.ReplicateRespons
 				return status.Error(codes.InvalidArgument, "replicated put must carry one version")
 			}
 			v := entry.Versions[0]
-			if err := m.s.PutReplicated(entry.Key, store.Version{Rev: v.Rev, Data: v.Data}); err != nil {
+			if err := m.s.PutReplicated(entry.Key, store.Version{Rev: v.Rev, Data: v.Data, SourceVersion: v.Version}); err != nil {
 				return status.Error(codes.InvalidArgument, err.Error())
 			}
 			return nil
@@ -85,7 +85,7 @@ func (m *StateMachine) applyLegacyReplacement(entry *pb.Entry) error {
 		if v == nil {
 			return status.Error(codes.InvalidArgument, "nil version")
 		}
-		versions = append(versions, store.Version{Rev: v.Rev, Data: v.Data})
+		versions = append(versions, store.Version{Rev: v.Rev, Data: v.Data, SourceVersion: v.Version})
 	}
 	if err := m.s.ReplaceVersions(entry.Key, versions); err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strconv"
 
 	"github.com/OraCache/oracache/internal/partition"
 )
@@ -20,11 +21,28 @@ const checkpointFormat = 4
 // Formats 4 and 5 preserve the CAS revision independently of history.
 const bucketCheckpointFormat = 5
 
+// Older readers silently ignore unknown JSON fields. They must reject a
+// checkpoint with source versions instead of restoring it without them.
+const sourceCheckpointFormat = 6
+const sourceBucketFormat = 7
+
+func (s *Store) snapshotFormat(format int) int {
+	if s.arena.versioned == 0 {
+		return format
+	}
+	if format == bucketCheckpointFormat {
+		return sourceBucketFormat
+	}
+	return sourceCheckpointFormat
+}
+
 // MaxBucketCheckpointBytes bounds the complete JSON image of a full Store.
 // Each base64 string adds at most 4*n/3 + 8/3 bytes inside its quotes.
 // Key metadata costs up to 94 bytes including TTL and CAS, a version's at most 39 (20-digit
 // revision, quotes and comma), or 41 with null. These fit in 3/2 of the
 // 64 and 32 bytes already charged to Store. The header fits in 256 bytes.
+// A source version adds at most 25 JSON bytes, covered by the 16-byte
+// trailer and the spare bytes in the original per-version allowance.
 func (s *Store) MaxBucketCheckpointBytes() int64 {
 	const header = 256
 	n := s.cfg.MaxBytes
@@ -51,8 +69,9 @@ type checkpointKey struct {
 }
 
 type checkpointVersion struct {
-	Rev  uint64 `json:"rev"`
-	Data []byte `json:"data"`
+	SourceVersion *int64 `json:"v,omitempty"`
+	Rev           uint64 `json:"rev"`
+	Data          []byte `json:"data"`
 }
 
 // Each size includes a trailing comma. The last version's comma replaces
@@ -62,7 +81,10 @@ func versionBytes(v stored) int64 {
 	for rev := v.Rev; rev >= 10; rev /= 10 {
 		n++
 	}
-	size := v.dataLen()
+	if source := v.ref.sourceVersion(); source != nil {
+		n += len(`,"v":`) + len(strconv.FormatInt(*source, 10))
+	}
+	size := len(v.ref.data())
 	if size == 0 {
 		return int64(n + len("null"))
 	}
@@ -135,7 +157,7 @@ func (s *Store) captureSubset(keep func(string) bool, limit int64, format int) (
 		latestRev uint64
 		expiresAt int64
 	}
-	header, err := json.Marshal(checkpoint{Format: format, Config: s.cfg, Seq: s.seq, Keys: []checkpointKey{}})
+	header, err := json.Marshal(checkpoint{Format: s.snapshotFormat(format), Config: s.cfg, Seq: s.seq, Keys: []checkpointKey{}})
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +205,7 @@ func (s *Store) captureSubset(keep func(string) bool, limit int64, format int) (
 			}
 			versions = versions[:0]
 			for _, v := range k.versions {
-				versions = append(versions, checkpointVersion{Rev: v.Rev, Data: v.ref.data()})
+				versions = append(versions, checkpointVersion{Rev: v.Rev, Data: v.ref.data(), SourceVersion: v.ref.sourceVersion()})
 			}
 			key := k.key
 			if format == bucketCheckpointFormat {
@@ -221,7 +243,7 @@ func (s *Store) WriteCheckpoint(w io.Writer) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	encoder := json.NewEncoder(w)
-	if _, err := fmt.Fprintf(w, `{"format":%d,"config":`, checkpointFormat); err != nil {
+	if _, err := fmt.Fprintf(w, `{"format":%d,"config":`, s.snapshotFormat(checkpointFormat)); err != nil {
 		return fmt.Errorf("write checkpoint header: %w", err)
 	}
 	if err := encoder.Encode(s.cfg); err != nil {
@@ -258,7 +280,7 @@ func (s *Store) WriteCheckpoint(w io.Writer) error {
 func checkpointEntry(e *entry) checkpointKey {
 	k := checkpointKey{Key: e.key, LatestRev: e.latestRev, Versions: make([]checkpointVersion, len(e.versions)), ExpiresAt: e.expiresAt}
 	for i, v := range e.versions {
-		k.Versions[i] = checkpointVersion{Rev: v.Rev, Data: v.ref.data()}
+		k.Versions[i] = checkpointVersion{Rev: v.Rev, Data: v.ref.data(), SourceVersion: v.ref.sourceVersion()}
 	}
 	return k
 }
@@ -320,8 +342,8 @@ func (s *Store) restoreImage(data []byte, mode checkpointRestoreMode, target *sn
 	if err := json.Unmarshal(data, &c); err != nil {
 		return fmt.Errorf("store: decode checkpoint: %w", err)
 	}
-	bucket := c.Format == 3 || c.Format == bucketCheckpointFormat
-	if c.Format < 1 || c.Format > bucketCheckpointFormat {
+	bucket := c.Format == 3 || c.Format == bucketCheckpointFormat || c.Format == sourceBucketFormat
+	if c.Format < 1 || c.Format > sourceBucketFormat {
 		return fmt.Errorf("store: unsupported checkpoint format %d", c.Format)
 	}
 	if mode == importReplicationSnapshot {
@@ -364,18 +386,21 @@ func (s *Store) restoreImage(data []byte, mode checkpointRestoreMode, target *sn
 		first := max(0, len(k.Versions)-s.cfg.MaxVersions)
 		var prev uint64
 		for versionIndex, v := range k.Versions {
-			if v.Rev <= prev || v.Rev > c.Seq || len(v.Data) > c.Config.MaxValueBytes || int64(len(k.Key))+int64(len(v.Data))+recordHeader > maxRecord {
+			if v.SourceVersion != nil && c.Format < sourceCheckpointFormat {
+				return fmt.Errorf("store: source version in legacy checkpoint")
+			}
+			if v.Rev <= prev || v.Rev > c.Seq || len(v.Data) > c.Config.MaxValueBytes || recordSize(k.Key, v.Data, v.SourceVersion) > maxRecord {
 				return fmt.Errorf("store: checkpoint entry %d has an invalid version", i+1)
 			}
 			prev = v.Rev
 			if versionIndex < first {
-				trimmedBytes += int64(versionOverhead + len(v.Data))
+				trimmedBytes += versionOverhead + payloadSize(v.Data, v.SourceVersion)
 				continue
 			}
 			if len(v.Data) > s.cfg.MaxValueBytes {
 				return fmt.Errorf("store: checkpoint entry %d exceeds the receiver's value limit", i+1)
 			}
-			e.versions = append(e.versions, stored{Rev: v.Rev, ref: st.arena.add(k.Key, v.Rev, v.Data)})
+			e.versions = append(e.versions, stored{Rev: v.Rev, ref: st.arena.add(k.Key, v.Rev, v.Data, v.SourceVersion)})
 		}
 		if c.Format < checkpointFormat {
 			k.LatestRev = prev

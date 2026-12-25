@@ -38,22 +38,24 @@ var (
 // A later Put can fail even after CheckBatch, for example when it needs to
 // evict a sealed key. Only successful writes make replaying the prefix unsafe.
 func BatchPutError(done []*pb.PutResponse, cause error) error {
-	if !expectedApplicationError(cause) {
-		return cause
-	}
 	applied := 0
 	for _, item := range done {
 		if item.GetStatus() == pb.PutStatus_PUT_STATUS_OK {
 			applied++
 		}
 	}
-	if applied == 0 {
+	return PartialBatchError(len(done), applied, cause)
+}
+
+// PartialBatchError counts actual mutations, excluding exact retries.
+func PartialBatchError(failed, applied int, cause error) error {
+	if applied == 0 || !expectedApplicationError(cause) {
 		return cause
 	}
 	s := status.Convert(cause)
-	msg := fmt.Sprintf("BATCH_PARTIALLY_APPLIED: %d writes applied, item %d failed: %s", applied, len(done), s.Message())
+	msg := fmt.Sprintf("BATCH_PARTIALLY_APPLIED: %d writes applied, item %d failed: %s", applied, failed, s.Message())
 	return raftStatus(s.Code(), msg, "BATCH_PARTIALLY_APPLIED", map[string]string{
-		"failed_index":  strconv.Itoa(len(done)),
+		"failed_index":  strconv.Itoa(failed),
 		"applied_count": strconv.Itoa(applied),
 		"cause":         s.Message(),
 	}).Err()

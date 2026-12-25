@@ -17,15 +17,18 @@ func (m *machine) PutWithExpiration(r *rpb.PutWithExpirationRequest) (*pb.PutRes
 	return out.GetPut(), err
 }
 
+func (m *machine) LastRevision() uint64 { return m.data.LastRevision() }
+
 func (m *machine) BatchPutWithExpiration(r *rpb.BatchPutWithExpirationRequest) (*pb.BatchPutResponse, error) {
 	if err := m.CheckBatch(r.Request); err != nil {
 		return nil, err
 	}
+	start := m.LastRevision()
 	out := &pb.BatchPutResponse{}
 	for _, put := range r.Request.Items {
 		res, err := m.PutWithExpiration(&rpb.PutWithExpirationRequest{Request: put, ExpiresAtUnixMs: r.ExpiresAtUnixMs})
 		if err != nil {
-			return nil, shardraft.BatchPutError(out.Items, err)
+			return nil, shardraft.PartialBatchError(len(out.Items), int(m.LastRevision()-start), err)
 		}
 		out.Items = append(out.Items, res)
 	}

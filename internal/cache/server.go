@@ -14,6 +14,7 @@ import (
 const MaxPayload = 10 * 1024
 const MaxBatch = 1000
 
+var errVersionUnsupported = status.Error(codes.Unimplemented, "source versions require the Raft data plane")
 var errIdempotencyUnsupported = status.Error(codes.Unimplemented, "idempotent writes require the Raft data plane")
 
 type entry struct {
@@ -98,6 +99,9 @@ func (s *Server) Put(_ context.Context, r *pb.PutRequest) (*pb.PutResponse, erro
 	if r.IdempotencyKey != nil {
 		return nil, errIdempotencyUnsupported
 	}
+	if r.Version != nil {
+		return nil, errVersionUnsupported
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.put(r)
@@ -156,6 +160,9 @@ func (s *Server) BatchPut(_ context.Context, r *pb.BatchPutRequest) (*pb.BatchPu
 	for _, item := range r.Items {
 		if err := validKey(item.GetKey()); err != nil {
 			return nil, err
+		}
+		if item.Version != nil {
+			return nil, errVersionUnsupported
 		}
 		if item.IdempotencyKey != nil {
 			return nil, status.Error(codes.InvalidArgument, "idempotency_key belongs on the batch request")

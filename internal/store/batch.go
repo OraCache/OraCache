@@ -9,6 +9,7 @@ type Write struct {
 	Key         string
 	Data        []byte
 	ExpectedRev *uint64
+	Version     *int64
 }
 
 // PutBatchPlanned applies a protected batch in request order. The admission
@@ -56,7 +57,7 @@ func (s *Store) PutBatchPlanned(items []Write, deadline int64, admit func([]PutP
 	plans := make([]PutPlan, len(items))
 	results := make([]PutResult, len(items))
 	for i, w := range items {
-		result, err := s.putLocked(w.Key, w.Data, w.ExpectedRev, deadline, func(p PutPlan) error {
+		result, err := s.putLocked(w, deadline, func(p PutPlan) error {
 			plans[i] = p
 			return nil
 		}, save)
@@ -64,7 +65,7 @@ func (s *Store) PutBatchPlanned(items []Write, deadline int64, admit func([]PutP
 			rollback()
 			return nil, err
 		}
-		if result.Status == PutOK {
+		if plans[i].Rev != 0 {
 			if _, seen := undo[w.Key]; !seen {
 				undo[w.Key] = nil
 			}
