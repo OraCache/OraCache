@@ -19,8 +19,10 @@ import (
 // live Store (writable) or read from a stream (installable). Encoding, little
 // endian (version 1 without deadlines, version 2 with them):
 //
-//	header 64 bytes: "ORACARN1", "ORACARN2" or "ORACARN3", MaxVersions u32, MaxValueBytes u32,
+//	header 64 bytes: "ORACARN1" through "ORACARN4", MaxVersions u32, MaxValueBytes u32,
 //	  MaxBytes u64, seq u64, keys u64, records u64, recordBytes u64, orderBytes u64
+//	v4 adds one policy byte after the header, and before each key a u32 metadata
+//	length followed by zero bytes or [max i64][rev u64, timestamp i64]...
 //	order table, orderBytes: keys from LRU front to back, each [len u32][deadline i64 since v2][latest revision u64 since v3][key]
 //	records, recordBytes: the arena records of live versions, copied verbatim in
 //	  physical order with adjacent ranges coalesced
@@ -39,6 +41,7 @@ type Image struct {
 	keys, records           int64
 	recordBytes, orderBytes int64
 	size                    int64
+	versioned               bool
 	writable                bool
 	detached                atomic.Pointer[detachedState]
 }
@@ -50,10 +53,11 @@ type detachedState struct {
 }
 
 const (
-	imageMagic    = "ORACARN1"
-	imageMagicTTL = "ORACARN2"
-	imageMagicCAS = "ORACARN3"
-	imageHeader   = 64
+	imageMagic        = "ORACARN1"
+	imageMagicTTL     = "ORACARN2"
+	imageMagicCAS     = "ORACARN3"
+	imageMagicVersion = "ORACARN4"
+	imageHeader       = 64
 )
 
 // Size is the exact encoded length.
@@ -64,9 +68,14 @@ func (img *Image) Size() int64 { return img.size }
 func (s *Store) CapturePages(keep func(string) bool, target, limit int64) ([]*Image, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	versioned := s.metadataBytes > 0 || s.cfg.StaleVersionPolicy != RejectStale
+	header := int64(imageHeader)
+	if versioned {
+		header++
+	}
 	newPage := func() *Image {
 		return &Image{
-			cfg: s.cfg, seq: s.seq, size: imageHeader, writable: true,
+			cfg: s.cfg, seq: s.seq, size: header, versioned: versioned, writable: true,
 			order: btree.NewG(treeDegree, lessRecency), locs: btree.NewG(treeDegree, lessLoc),
 		}
 	}
@@ -79,11 +88,14 @@ func (s *Store) CapturePages(keep func(string) bool, target, limit int64) ([]*Im
 		}
 		versions := s.entries[it.key].versions
 		order := int64(20 + len(it.key))
+		if versioned {
+			order += 4 + int64(len(it.metadata))
+		}
 		size := order
 		for _, v := range versions {
 			size += int64(v.ref.n)
 		}
-		if size+imageHeader > limit {
+		if size+header > limit {
 			err = ErrNoSpace
 			return false
 		}
@@ -159,7 +171,12 @@ func (s *Store) CaptureImage() *Image {
 		writable:    true,
 	}
 	img.orderBytes += 16 * img.keys
-	img.size = imageHeader + img.orderBytes + img.recordBytes
+	img.versioned = s.metadataBytes > 0 || s.cfg.StaleVersionPolicy != RejectStale
+	if img.versioned {
+		img.orderBytes += 4*img.keys + s.metadataBytes
+		img.size++ // policy byte
+	}
+	img.size += imageHeader + img.orderBytes + img.recordBytes
 	return img
 }
 
@@ -171,6 +188,9 @@ func (img *Image) WriteImage(ctx context.Context, w io.Writer) error {
 	bw := bufio.NewWriterSize(w, 64<<10)
 	var h [imageHeader]byte
 	copy(h[:], imageMagicCAS)
+	if img.versioned {
+		copy(h[:], imageMagicVersion)
+	}
 	binary.LittleEndian.PutUint32(h[8:], uint32(img.cfg.MaxVersions))
 	binary.LittleEndian.PutUint32(h[12:], uint32(img.cfg.MaxValueBytes))
 	binary.LittleEndian.PutUint64(h[16:], uint64(img.cfg.MaxBytes))
@@ -180,6 +200,9 @@ func (img *Image) WriteImage(ctx context.Context, w io.Writer) error {
 	binary.LittleEndian.PutUint64(h[48:], uint64(img.recordBytes))
 	binary.LittleEndian.PutUint64(h[56:], uint64(img.orderBytes))
 	bw.Write(h[:])
+	if img.versioned {
+		bw.WriteByte(policyID(img.cfg.StaleVersionPolicy))
+	}
 
 	// Order table: keys from the most to the least recent.
 	var err error
@@ -196,7 +219,14 @@ func (img *Image) WriteImage(ctx context.Context, w io.Writer) error {
 		binary.LittleEndian.PutUint64(h[4:12], uint64(it.expiresAt))
 		binary.LittleEndian.PutUint64(h[12:20], it.latestRev)
 		orderBytes += 16
-		bw.Write(h[:20])
+		if img.versioned {
+			binary.LittleEndian.PutUint32(h[20:], uint32(len(it.metadata)))
+			bw.Write(h[:24])
+			bw.Write(it.metadata)
+			orderBytes += 4 + int64(len(it.metadata))
+		} else {
+			bw.Write(h[:20])
+		}
 		_, err = bw.WriteString(it.key)
 		return err == nil
 	})
@@ -289,7 +319,20 @@ func (s *Store) readHeader(r io.Reader, size int64) (imageLayout, error) {
 	}
 	u32, u64 := binary.LittleEndian.Uint32, binary.LittleEndian.Uint64
 	prefix := uint64(4)
-	if string(h[:8]) == imageMagicCAS {
+	if string(h[:8]) == imageMagicVersion {
+		if size <= imageHeader {
+			return imageLayout{}, errors.New("missing version policy")
+		}
+		var policy [1]byte
+		if _, err := io.ReadFull(r, policy[:]); err != nil {
+			return imageLayout{}, err
+		}
+		if policy[0] != policyID(cfg.StaleVersionPolicy) {
+			return imageLayout{}, errors.New("image version policy mismatch")
+		}
+		prefix = 24
+		size--
+	} else if string(h[:8]) == imageMagicCAS {
 		prefix = 20
 	} else if string(h[:8]) == imageMagicTTL {
 		prefix += 8
@@ -321,12 +364,24 @@ func (s *Store) readImage(r io.Reader, size int64, page []byte) (*Image, error) 
 	front := make([]*entry, 0, min(keys, 1<<16)) // grows with the keys that arrive
 	var maxKey uint64
 	for left, i := orderBytes, uint64(0); i < keys; i++ {
-		var l [20]byte
+		var l [24]byte
 		if left <= prefix {
 			return nil, errors.New("truncated order table")
 		}
 		if _, err := io.ReadFull(r, l[:prefix]); err != nil {
 			return nil, err
+		}
+		metadata := uint64(u32(l[20:]))
+		if metadata > left-prefix || (metadata != 0 && (metadata%16 != 8 || metadata/16 > uint64(cfg.MaxVersions) || metadata > uint64(cfg.MaxBytes))) {
+			return nil, errors.New("invalid version metadata length")
+		}
+		left -= metadata
+		var meta []byte
+		if metadata != 0 {
+			meta = make([]byte, metadata)
+			if _, err := io.ReadFull(r, meta); err != nil {
+				return nil, err
+			}
 		}
 		n := uint64(u32(l[:]))
 		if n == 0 || n > left-prefix || n > uint64(cfg.MaxBytes) {
@@ -344,6 +399,17 @@ func (s *Store) readImage(r io.Reader, size int64, page []byte) (*Image, error) 
 			return nil, errors.New("duplicate key")
 		}
 		e := &entry{key: string(key), expiresAt: deadline, latestRev: u64(l[12:])}
+		if meta != nil {
+			maximum := int64(u64(meta))
+			e.maxVersion = &maximum
+			for meta = meta[8:]; len(meta) > 0; meta = meta[16:] {
+				rev, ts := u64(meta), int64(u64(meta[8:]))
+				if rev == 0 || rev > e.latestRev || ts > maximum {
+					return nil, errors.New("invalid version metadata")
+				}
+				e.versions = append(e.versions, stored{Rev: rev, Timestamp: &ts})
+			}
+		}
 		front = append(front, e)
 		st.entries[e.key] = e
 		left -= prefix + n
@@ -396,7 +462,18 @@ func (s *Store) readImage(r io.Reader, size int64, page []byte) (*Image, error) 
 		}
 		r := ref{seg, uint32(off), uint32(n)}
 		st.arena.track(r)
-		e.versions = append(e.versions, stored{Rev: rev, ref: r})
+		idx := slices.IndexFunc(e.versions, func(v stored) bool { return v.Rev == rev })
+		if idx >= 0 {
+			if e.versions[idx].ref.seg != nil {
+				return nil, errors.New("duplicate record")
+			}
+			e.versions[idx].ref = r
+		} else {
+			e.versions = append(e.versions, stored{Rev: rev, ref: r})
+		}
+		if len(e.versions) > cfg.MaxVersions {
+			return nil, errors.New("too many versions")
+		}
 		left -= n
 	}
 	if count != records {
@@ -404,11 +481,6 @@ func (s *Store) readImage(r io.Reader, size int64, page []byte) (*Image, error) 
 	}
 	for _, e := range front {
 		slices.SortFunc(e.versions, func(a, b stored) int { return cmp.Compare(a.Rev, b.Rev) })
-		for i := 1; i < len(e.versions); i++ {
-			if e.versions[i-1].Rev == e.versions[i].Rev {
-				return nil, fmt.Errorf("key %q repeats a revision", e.key)
-			}
-		}
 		var newest uint64
 		if n := len(e.versions); n > 0 {
 			newest = e.versions[n-1].Rev
@@ -416,18 +488,27 @@ func (s *Store) readImage(r io.Reader, size int64, page []byte) (*Image, error) 
 		if prefix < 20 {
 			e.latestRev = newest
 		}
-		if e.latestRev == 0 || e.latestRev < newest || e.latestRev > seq {
+		if e.latestRev == 0 && (e.maxVersion == nil || e.expiresAt != 0) || e.latestRev < newest || e.latestRev > seq {
 			return nil, fmt.Errorf("invalid latest revision for %q", e.key)
 		}
-		if len(e.versions) > cfg.MaxVersions {
-			return nil, fmt.Errorf("key %q has %d versions", e.key, len(e.versions))
+		if e.maxVersion != nil {
+			if !sortHistory(e.versions) {
+				return nil, errors.New("invalid version history")
+			}
+			for _, v := range e.versions {
+				if v.ref.seg == nil {
+					return nil, errors.New("version metadata without record")
+				}
+			}
 		}
 		e.size = e.computeSize()
-		st.used += e.size
+		if e.latestRev != 0 {
+			st.used += e.size
+		}
 	}
 	st.setOrder(front)
-	if st.used > cfg.MaxBytes {
-		return nil, fmt.Errorf("image uses %d bytes, over the %d limit", st.used, cfg.MaxBytes)
+	if st.used+st.tombstoneBytes > cfg.MaxBytes {
+		return nil, fmt.Errorf("image uses %d bytes, over the %d limit", st.used+st.tombstoneBytes, cfg.MaxBytes)
 	}
 	img := &Image{size: size}
 	img.detached.Store(&detachedState{cfg: cfg, seq: seq, state: st})
@@ -450,4 +531,35 @@ func (s *Store) RestoreImageWithImport(img *Image, staged *Store, allowEviction 
 		return errors.New("store: image config differs from store config")
 	}
 	return s.install(d.seq, d.state, staged, allowEviction)
+}
+func policyID(p StaleVersionPolicy) byte {
+	switch p {
+	case KeepHistory:
+		return 2
+	case IgnoreStale:
+		return 1
+	}
+	return 0
+}
+
+// Freeze only scalar metadata in the order tree, never references to old segments.
+func (st *state) indexOrder(e *entry) {
+	it := recency{rec: e.rec, key: e.key, expiresAt: e.expiresAt, latestRev: e.latestRev}
+	if e.maxVersion != nil {
+		meta := make([]byte, 0, 8+16*len(e.versions))
+		meta = binary.LittleEndian.AppendUint64(meta, uint64(*e.maxVersion))
+		for _, v := range e.versions {
+			if v.Timestamp != nil {
+				meta = binary.LittleEndian.AppendUint64(meta, v.Rev)
+				meta = binary.LittleEndian.AppendUint64(meta, uint64(*v.Timestamp))
+			}
+		}
+		it.metadata = meta
+	}
+	old, _ := st.order.ReplaceOrInsert(it)
+	st.metadataBytes += int64(len(it.metadata) - len(old.metadata))
+	if e.latestRev == 0 {
+		st.tombstones.ReplaceOrInsert(it)
+		st.tombstoneBytes += e.size
+	}
 }

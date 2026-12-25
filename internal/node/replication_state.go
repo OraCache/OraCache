@@ -1,6 +1,9 @@
 package node
 
 import (
+	"cmp"
+	"slices"
+
 	pb "github.com/OraCache/oracache/gen/replication/v1"
 	"github.com/OraCache/oracache/internal/store"
 	"google.golang.org/grpc/codes"
@@ -14,8 +17,11 @@ func (m *StateMachine) ReadOutbox(req *pb.ReadOutboxRequest) (*pb.ReadOutboxResp
 	}
 	if entry != nil && entry.Mutation == pb.Mutation_MUTATION_UNSPECIFIED {
 		// Old checkpoints held a key reference, so only those entries read the store.
-		for _, v := range m.s.Versions(entry.Key) {
-			entry.Versions = append(entry.Versions, &pb.Version{Rev: v.Rev, Data: v.Data})
+		versions, maxVersion := m.s.VersionState(entry.Key)
+		entry.MaxVersion = maxVersion
+		slices.SortFunc(versions, func(first, second store.Version) int { return cmp.Compare(first.Rev, second.Rev) })
+		for _, v := range versions {
+			entry.Versions = append(entry.Versions, &pb.Version{Rev: v.Rev, Data: v.Data, Version: v.Timestamp})
 		}
 	}
 	return &pb.ReadOutboxResponse{Entry: entry, Generation: m.replication.Generation(req.GetTargetRegion()),
@@ -61,7 +67,7 @@ func (m *StateMachine) Replicate(req *pb.ReplicateRequest) (*pb.ReplicateRespons
 				return status.Error(codes.InvalidArgument, "replicated put must carry one version")
 			}
 			v := entry.Versions[0]
-			if err := m.s.PutReplicated(entry.Key, store.Version{Rev: v.Rev, Data: v.Data}); err != nil {
+			if err := m.s.PutReplicated(entry.Key, store.Version{Rev: v.Rev, Data: v.Data, Timestamp: v.Version}); err != nil {
 				return status.Error(codes.InvalidArgument, err.Error())
 			}
 			return nil
@@ -85,9 +91,9 @@ func (m *StateMachine) applyLegacyReplacement(entry *pb.Entry) error {
 		if v == nil {
 			return status.Error(codes.InvalidArgument, "nil version")
 		}
-		versions = append(versions, store.Version{Rev: v.Rev, Data: v.Data})
+		versions = append(versions, store.Version{Rev: v.Rev, Data: v.Data, Timestamp: v.Version})
 	}
-	if err := m.s.ReplaceVersions(entry.Key, versions); err != nil {
+	if err := m.s.ReplaceVersionState(entry.Key, versions, entry.MaxVersion); err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
 	return nil

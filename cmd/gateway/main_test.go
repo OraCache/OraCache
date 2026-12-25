@@ -8,7 +8,9 @@ import (
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
 
@@ -46,5 +48,19 @@ func TestMaximumPayloadBatch(t *testing.T) {
 	}
 	if len(g.Items) != 1000 || len(g.Items[999].Data) != 10240 {
 		t.Fatal("incomplete payload")
+	}
+}
+
+func TestStandaloneGatewayRejectsExplicitVersion(t *testing.T) {
+	zero := int64(0)
+	put := &pb.PutRequest{Key: "key", Version: &zero}
+	for _, request := range []any{put, &pb.BatchPutRequest{Items: []*pb.PutRequest{put}}} {
+		_, err := requireUnversioned(t.Context(), request, nil, func(context.Context, any) (any, error) {
+			t.Fatal("explicit version unexpectedly reached the standalone cache")
+			return nil, nil
+		})
+		if status.Code(err) != codes.Unimplemented {
+			t.Fatal(err)
+		}
 	}
 }

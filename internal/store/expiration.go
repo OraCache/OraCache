@@ -65,7 +65,7 @@ func (s *Store) InitializeBootstrapExpiration(deadline int64) int64 {
 	s.deadlines = nil
 	s.order.Clone().Ascend(func(it recency) bool {
 		e := s.entries[it.key]
-		if e.expiresAt == 0 {
+		if e.latestRev != 0 && e.expiresAt == 0 {
 			e.expiresAt = deadline
 			it.expiresAt = deadline
 			s.order.ReplaceOrInsert(it)
@@ -132,7 +132,7 @@ func (s *Store) expire(cutoff int64, limit int, accept func(string) bool, admit 
 	}
 
 	for _, key := range expired {
-		s.remove(s.entries[key])
+		s.evict(s.entries[key])
 	}
 	s.reclaim()
 	return expired, nil

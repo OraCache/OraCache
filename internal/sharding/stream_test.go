@@ -47,7 +47,7 @@ func acknowledge(t *testing.T, src *machine, key string, first, last uint64) {
 }
 
 func TestOutboxCapacityAndOnlySuccessfulChanges(t *testing.T) {
-	src, _ := streamPair(t, store.Config{MaxBytes: 420, MaxValueBytes: 256, MaxVersions: 1}, 3)
+	src, _ := streamPair(t, store.Config{MaxBytes: 500, MaxValueBytes: 256, MaxVersions: 1}, 3)
 	ctx := t.Context()
 	resp, err := src.Put(ctx, &pb.PutRequest{Key: "a", ExpectedRev: proto.Uint64(99)})
 	if err != nil || resp.GetStatus() != pb.PutStatus_PUT_STATUS_CONFLICT {
@@ -202,7 +202,7 @@ func TestStreamCheckpointFreezesPendingEvents(t *testing.T) {
 }
 
 func TestDelayedEvictionCannotEraseRecreatedKey(t *testing.T) {
-	src, dst := streamPair(t, store.Config{MaxBytes: 128, MaxValueBytes: 16}, 10)
+	src, dst := streamPair(t, store.Config{MaxBytes: 176, MaxValueBytes: 16}, 10)
 	k := keyIn(0)
 	read := func() *spb.Command {
 		t.Helper()
@@ -235,7 +235,7 @@ func TestReplicationDropsEvictedVersions(t *testing.T) {
 		kept int
 	}{
 		{store.Config{MaxVersions: 2}, 2},
-		{store.Config{MaxBytes: 160, MaxValueBytes: 64}, 1},
+		{store.Config{MaxBytes: 208, MaxValueBytes: 64}, 1},
 	} {
 		src, dst := streamPair(t, tc.cfg, 10)
 		for i := range 3 {

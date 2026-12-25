@@ -24,9 +24,10 @@ const (
 var ErrRevisionsExhausted = errors.New("store: revision sequence exhausted")
 
 type Config struct {
-	MaxVersions   int
-	MaxBytes      int64
-	MaxValueBytes int
+	MaxVersions        int
+	MaxBytes           int64
+	MaxValueBytes      int
+	StaleVersionPolicy StaleVersionPolicy `json:",omitempty"`
 }
 
 func (c Config) withDefaults() Config {
@@ -39,11 +40,16 @@ func (c Config) withDefaults() Config {
 	if c.MaxValueBytes == 0 {
 		c.MaxValueBytes = DefaultMaxValueBytes
 	}
+	if c.StaleVersionPolicy == "" {
+		c.StaleVersionPolicy = RejectStale
+	}
 	return c
 }
 
 func (c Config) validate() error {
 	switch {
+	case c.StaleVersionPolicy != IgnoreStale && c.StaleVersionPolicy != RejectStale && c.StaleVersionPolicy != KeepHistory:
+		return fmt.Errorf("store: unknown stale version policy %q", c.StaleVersionPolicy)
 	case c.MaxVersions < 1:
 		return fmt.Errorf("store: MaxVersions must be >= 1, got %d", c.MaxVersions)
 	case c.MaxValueBytes < 1:
@@ -56,9 +62,18 @@ func (c Config) validate() error {
 }
 
 type Version struct {
-	Rev  uint64
-	Data []byte
+	Rev       uint64
+	Data      []byte
+	Timestamp *int64
 }
+
+type StaleVersionPolicy string
+
+const (
+	IgnoreStale StaleVersionPolicy = "IGNORE_STALE"
+	RejectStale StaleVersionPolicy = "REJECT_STALE"
+	KeepHistory StaleVersionPolicy = "KEEP_HISTORY"
+)
 
 type GetStatus int
 
@@ -80,6 +95,8 @@ const (
 	PutOK PutStatus = iota
 	PutConflict
 	PutTooLarge
+	PutIgnored
+	PutUnchanged
 )
 
 type PutResult struct {
@@ -96,6 +113,7 @@ type Stats struct {
 // in place: every change installs a new slice, so a slice that was once shared
 // with a frozen view stays valid.
 type entry struct {
+	maxVersion             *int64
 	key                    string
 	versions               []stored
 	latestRev              uint64 // CAS revision survives a targeted delete, even with no history.
@@ -111,6 +129,7 @@ type entry struct {
 // promotion, not the revision of its latest surviving version: deleting a
 // version leaves the position alone.
 type recency struct {
+	metadata  []byte
 	rec       uint64
 	key       string
 	expiresAt int64
@@ -121,15 +140,23 @@ func lessRecency(a, b recency) bool { return a.rec < b.rec }
 
 const treeDegree = 32
 
-// SingleVersionBytes is the minimum memory budget needed to store a write.
+// SingleVersionBytes is the minimum budget for a gateway write, including
+// its source version and the per-key watermark.
 func SingleVersionBytes(key string, data []byte) int64 {
+	return unversionedBytes(key, data) + 2*timestampBytes
+}
+
+func unversionedBytes(key string, data []byte) int64 {
 	return keyOverhead + int64(len(key)) + versionOverhead + int64(len(data))
 }
 
 func (e *entry) computeSize() int64 {
 	size := int64(keyOverhead + len(e.key))
+	if e.maxVersion != nil {
+		size += timestampBytes
+	}
 	for _, v := range e.versions {
-		size += int64(versionOverhead + v.dataLen())
+		size += v.size()
 	}
 	return size
 }
@@ -141,21 +168,24 @@ func (e *entry) computeSize() int64 {
 // assigned. orderBytes is the sum of 4+len(key) over the keys, kept
 // incrementally for the image header.
 type state struct {
-	entries    map[string]*entry
-	order      *btree.BTreeG[recency]
-	clock      uint64
-	used       int64
-	orderBytes int64
-	arena      arena
-	reserved   int64
-	deadlines  *entry
+	tombstones                    *btree.BTreeG[recency]
+	tombstoneBytes, metadataBytes int64
+	entries                       map[string]*entry
+	order                         *btree.BTreeG[recency]
+	clock                         uint64
+	used                          int64
+	orderBytes                    int64
+	arena                         arena
+	reserved                      int64
+	deadlines                     *entry
 }
 
 func newState(cfg Config) state {
 	return state{
-		entries: make(map[string]*entry),
-		order:   btree.NewG(treeDegree, lessRecency),
-		arena:   newArena(segmentSizeFor(cfg)),
+		tombstones: btree.NewG(treeDegree, lessRecency),
+		entries:    make(map[string]*entry),
+		order:      btree.NewG(treeDegree, lessRecency),
+		arena:      newArena(segmentSizeFor(cfg)),
 	}
 }
 
@@ -169,7 +199,7 @@ func (st *state) insert(e *entry) {
 func (st *state) linkNewest(e *entry) {
 	st.clock++
 	e.rec = st.clock
-	st.order.ReplaceOrInsert(recency{e.rec, e.key, e.expiresAt, e.latestRev})
+	st.indexOrder(e)
 	st.indexDeadline(e)
 }
 
@@ -183,7 +213,12 @@ func (st *state) promote(e *entry, deadline int64) {
 }
 
 func (st *state) unlink(e *entry) {
-	st.order.Delete(recency{rec: e.rec})
+	it, _ := st.order.Delete(recency{rec: e.rec})
+	st.metadataBytes -= int64(len(it.metadata))
+	if e.latestRev == 0 {
+		st.tombstones.Delete(it)
+		st.tombstoneBytes -= e.size
+	}
 	if e.expiresAt > 0 {
 		st.deadlines = st.deadlines.without(e)
 	}
@@ -229,15 +264,19 @@ func (s *Store) Peek(key string, rev uint64) GetResult {
 
 func (s *Store) lookup(key string, rev uint64, touch, borrow bool) GetResult {
 	e := s.entries[key]
-	if e == nil {
+	if e == nil || e.latestRev == 0 {
 		return GetResult{Status: GetMiss}
 	}
 	latest := e.latestRev
 	if rev == 0 {
-		if len(e.versions) == 0 || e.versions[len(e.versions)-1].Rev != latest {
+		if len(e.versions) == 0 {
 			return GetResult{Status: GetMiss, LatestRev: latest}
 		}
-		rev = latest
+		head := e.versions[len(e.versions)-1]
+		if head.Timestamp == nil && head.Rev != latest || head.Timestamp != nil && *head.Timestamp != *e.maxVersion {
+			return GetResult{Status: GetMiss, LatestRev: latest}
+		}
+		rev = head.Rev
 	}
 	for _, v := range e.versions {
 		if v.Rev == rev {
@@ -250,7 +289,7 @@ func (s *Store) lookup(key string, rev uint64, touch, borrow bool) GetResult {
 			} else {
 				data = clone(data)
 			}
-			return GetResult{Status: GetHit, Version: Version{Rev: v.Rev, Data: data}, LatestRev: latest}
+			return GetResult{Status: GetHit, Version: Version{Rev: v.Rev, Data: data, Timestamp: copyTimestamp(v.Timestamp)}, LatestRev: latest}
 		}
 	}
 	return GetResult{Status: GetVersionNotFound, LatestRev: latest}
@@ -281,6 +320,7 @@ func (s *Store) PutWithExpiration(key string, data []byte, expectedRev *uint64, 
 // OnImport lists additional evictions if the staged bucket is activated later.
 // PutBatchPlanned reports them once for the final LRU, separately from each plan.
 type PutPlan struct {
+	Timestamp *int64
 	Rev       uint64
 	ExpiresAt int64
 	Trimmed   []uint64
@@ -293,33 +333,68 @@ type PutPlan struct {
 // or LRU. The callback must treat the plan as read-only and not reenter Store.
 // A zero deadline requests no extension. The plan reports the effective deadline.
 func (s *Store) PutPlanned(key string, data []byte, expectedRev *uint64, deadline int64, admit func(PutPlan) error) (PutResult, error) {
+	return s.putPlanned(key, data, expectedRev, nil, false, deadline, admit)
+}
+
+func (s *Store) PutVersioned(key string, data []byte, expectedRev *uint64, timestamp *int64) (PutResult, error) {
+	return s.PutVersionedPlanned(key, data, expectedRev, timestamp, 0, nil)
+}
+
+func (s *Store) PutVersionedPlanned(key string, data []byte, expectedRev *uint64, timestamp *int64, deadline int64, admit func(PutPlan) error) (PutResult, error) {
+	return s.putPlanned(key, data, expectedRev, timestamp, true, deadline, admit)
+}
+
+func (s *Store) putPlanned(key string, data []byte, expectedRev *uint64, timestamp *int64, versioned bool, deadline int64, admit func(PutPlan) error) (PutResult, error) {
 	if deadline < 0 {
 		return PutResult{}, fmt.Errorf("store: invalid expiration deadline")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.putLocked(key, data, expectedRev, deadline, admit, nil)
+	return s.putLocked(key, data, expectedRev, timestamp, versioned, deadline, admit, nil)
 }
 
-func (s *Store) putLocked(key string, data []byte, expectedRev *uint64, expiresAt int64, admit func(PutPlan) error, saveForBatch func(*entry)) (PutResult, error) {
+func (s *Store) putLocked(key string, data []byte, expectedRev *uint64, timestamp *int64, versioned bool, expiresAt int64, admit func(PutPlan) error, saveForBatch func(*entry)) (PutResult, error) {
 	// Even a single version must fit. A long key must not bypass MaxBytes.
-	if len(data) > s.cfg.MaxValueBytes || int64(len(key))+int64(len(data))+recordHeader > maxRecord || SingleVersionBytes(key, data) > s.cfg.MaxBytes {
+	if len(data) > s.cfg.MaxValueBytes || int64(len(key))+int64(len(data))+recordHeader > maxRecord || unversionedBytes(key, data) > s.cfg.MaxBytes {
 		return PutResult{Status: PutTooLarge}, nil
 	}
 
 	e := s.entries[key]
 	var latest uint64
+	var watermark *int64
 	if e != nil {
 		latest = e.latestRev
+		watermark = e.maxVersion
 	}
 	if expectedRev != nil && *expectedRev != latest {
 		return PutResult{Status: PutConflict, Rev: latest}, nil
 	}
+	// Assign at apply from replicated state, never from a leader's wall clock.
+	// Only the unversioned Store API may start a key without metadata.
+	if s.cfg.StaleVersionPolicy == IgnoreStale || timestamp == nil && (versioned || watermark != nil) {
+		assigned := int64(1)
+		if watermark != nil {
+			if *watermark == math.MaxInt64 {
+				return PutResult{PutConflict, latest}, nil
+			}
+			assigned = *watermark + 1
+		}
+		timestamp = &assigned
+	} else if timestamp != nil {
+		if result, done := s.checkVersion(e, data, *timestamp); done {
+			return result, nil
+		}
+		timestamp = copyTimestamp(timestamp)
+	}
+	watermark = maxTimestamp(watermark, timestamp)
 	if s.seq == math.MaxUint64 {
 		return PutResult{}, ErrRevisionsExhausted
 	}
 	rev := s.seq + 1
-	size := int64(versionOverhead + len(data))
+	size := versionSize(len(data), timestamp)
+	if watermark != nil && (e == nil || e.maxVersion == nil) {
+		size += timestampBytes
+	}
 	used := s.used
 	var old []stored
 	if e == nil {
@@ -328,11 +403,13 @@ func (s *Store) putLocked(key string, data []byte, expectedRev *uint64, expiresA
 		expiresAt = max(expiresAt, e.expiresAt)
 		old = e.versions
 		size += e.size
-		used -= e.size
+		if e.latestRev != 0 {
+			used -= e.size
+		}
 	}
 	first := 0
 	dropOldest := func() {
-		size -= int64(versionOverhead + old[first].dataLen())
+		size -= old[first].size()
 		first++
 	}
 	if len(old) == s.cfg.MaxVersions {
@@ -343,7 +420,7 @@ func (s *Store) putLocked(key string, data []byte, expectedRev *uint64, expiresA
 	if used+size > s.cfg.MaxBytes {
 		s.order.Ascend(func(it recency) bool {
 			victim := s.entries[it.key]
-			if victim != e {
+			if victim != e && victim.latestRev != 0 {
 				victims = append(victims, it.key)
 				used -= victim.size
 			}
@@ -354,9 +431,19 @@ func (s *Store) putLocked(key string, data []byte, expectedRev *uint64, expiresA
 	for used+size > s.cfg.MaxBytes && first < len(old) {
 		dropOldest()
 	}
+	if size > s.cfg.MaxBytes {
+		return PutResult{Status: PutTooLarge}, nil
+	}
+	pos := len(old)
+	for timestamp != nil && pos > 0 && old[pos-1].Timestamp != nil && *old[pos-1].Timestamp > *timestamp {
+		pos--
+	}
+	if pos < first {
+		return PutResult{PutIgnored, latest}, nil
+	}
 	retained := len(old) - first + 1
 	if admit != nil {
-		plan := PutPlan{Rev: rev, ExpiresAt: expiresAt, Retained: retained, Evicted: victims}
+		plan := PutPlan{Timestamp: copyTimestamp(timestamp), Rev: rev, ExpiresAt: expiresAt, Retained: retained, Evicted: victims}
 		if saveForBatch == nil {
 			plan.OnImport = s.importVictims(used+size, after, lruChange{old: e, newest: key})
 		}
@@ -371,27 +458,31 @@ func (s *Store) putLocked(key string, data []byte, expectedRev *uint64, expiresA
 		if saveForBatch != nil {
 			saveForBatch(s.entries[key])
 		}
-		s.remove(s.entries[key])
+		s.evict(s.entries[key])
 	}
 	if saveForBatch != nil && e != nil {
 		saveForBatch(e)
 	}
 	if e == nil {
-		e = &entry{key: key, expiresAt: expiresAt, latestRev: rev}
-		s.insert(e)
+		e = &entry{key: key}
 	} else {
 		s.unlink(e)
-		e.latestRev = rev
-		e.expiresAt = max(e.expiresAt, expiresAt)
-		s.linkNewest(e)
 	}
 	s.dropVersions(old[:first])
 	e.versions = make([]stored, retained)
-	copy(e.versions, old[first:])
-	e.versions[retained-1] = stored{Rev: rev, ref: s.arena.add(key, rev, data)}
+	copy(e.versions, old[first:pos])
+	copy(e.versions[pos-first+1:], old[pos:])
+	e.versions[pos-first] = stored{Rev: rev, ref: s.arena.add(key, rev, data), Timestamp: timestamp}
+	e.latestRev, e.expiresAt, e.maxVersion = rev, expiresAt, watermark
+	if e.rec == 0 {
+		s.insert(e)
+	} else {
+		s.linkNewest(e)
+	}
 	s.used = used + size
 	e.size = size
 	s.seq = rev
+	s.trimTombstones(saveForBatch)
 	s.reclaim()
 	return PutResult{Status: PutOK, Rev: rev}, nil
 }
@@ -414,7 +505,7 @@ func (s *Store) DeletePlanned(key string, rev uint64, admit func(onImport []stri
 	defer s.mu.Unlock()
 
 	e := s.entries[key]
-	if e == nil {
+	if e == nil || e.latestRev == 0 {
 		return false, nil
 	}
 	var remaining int64
@@ -424,7 +515,7 @@ func (s *Store) DeletePlanned(key string, rev uint64, admit func(onImport []stri
 		if i < 0 {
 			return false, nil
 		}
-		remaining = e.size - int64(versionOverhead+e.versions[i].dataLen())
+		remaining = e.size - e.versions[i].size()
 	}
 	if admit != nil {
 		onImport := s.importVictims(s.used-e.size+remaining, recency{}, lruChange{old: e, remaining: remaining})
@@ -434,10 +525,14 @@ func (s *Store) DeletePlanned(key string, rev uint64, admit func(onImport []stri
 	}
 	if remaining == 0 {
 		s.remove(e)
+		s.remember(e.key, e.maxVersion)
 	} else {
 		s.arena.drop(e.versions[i].ref)
 		e.versions = slices.Concat(e.versions[:i], e.versions[i+1:])
 		s.resize(e)
+		if e.maxVersion != nil {
+			s.indexOrder(e)
+		}
 	}
 	s.reclaim()
 	return true, nil
@@ -446,7 +541,7 @@ func (s *Store) DeletePlanned(key string, rev uint64, admit func(onImport []stri
 func (s *Store) Stats() Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Stats{Keys: len(s.entries), Bytes: s.used}
+	return Stats{Keys: len(s.entries) - s.tombstones.Len(), Bytes: s.used + s.tombstoneBytes}
 }
 
 func (s *Store) resize(e *entry) {
@@ -455,9 +550,28 @@ func (s *Store) resize(e *entry) {
 	e.size = size
 }
 
+func (s *Store) evict(e *entry) {
+	// A tombstone rejects versions through its bound. Unlike Delete, TTL
+	// and LRU allow refilling the same live value, but never an older one.
+	bound := e.maxVersion
+	if bound != nil && s.cfg.StaleVersionPolicy != IgnoreStale && len(e.versions) != 0 {
+		head := e.versions[len(e.versions)-1].Timestamp
+		if head != nil && *head == *bound {
+			bound = nil
+			if *head != math.MinInt64 {
+				bound = new(*head - 1)
+			}
+		}
+	}
+	s.remove(e)
+	s.remember(e.key, bound)
+}
+
 func (s *Store) remove(e *entry) {
 	s.dropVersions(e.versions)
-	s.used -= e.size
+	if e.latestRev != 0 {
+		s.used -= e.size
+	}
 	s.unlink(e)
 	delete(s.entries, e.key)
 	s.orderBytes -= 4 + int64(len(e.key))

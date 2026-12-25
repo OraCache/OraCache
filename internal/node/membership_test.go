@@ -291,7 +291,8 @@ func TestRaftStoreRejectsOversizedKey(t *testing.T) {
 	if err != nil || got.GetStatus() != pb.PutStatus_PUT_STATUS_TOO_LARGE || backend.Stats().Keys != 0 {
 		t.Fatalf("oversized key: %v %v", got, err)
 	}
-	got, err = fsm.Put(t.Context(), &pb.PutRequest{Key: strings.Repeat("\x00", (16<<10)-100), Data: []byte("ok")})
+	maxKey := (16 << 10) - store.SingleVersionBytes("", []byte("ok"))
+	got, err = fsm.Put(t.Context(), &pb.PutRequest{Key: strings.Repeat("\x00", int(maxKey)), Data: []byte("ok")})
 	if err != nil || got.GetStatus() != pb.PutStatus_PUT_STATUS_OK {
 		t.Fatalf("bounded key: %v %v", got, err)
 	}

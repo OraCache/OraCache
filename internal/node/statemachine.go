@@ -69,6 +69,11 @@ func newStateMachine(s *store.Store, replication *replication.State, reads *ttl.
 		reads: reads, observeIdempotency: func(string) {}}
 }
 
+func (m *StateMachine) RaftConfig() string {
+	c := m.s.Config()
+	return fmt.Sprintf("fixed/v1 %q %d %d %d", c.StaleVersionPolicy, c.MaxBytes, c.MaxVersions, c.MaxValueBytes)
+}
+
 func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOption) (*pb.GetResponse, error) {
 	return m.get(r, m.s.Peek)
 }
@@ -88,7 +93,7 @@ func (m *StateMachine) get(r *pb.GetRequest, peek func(string, uint64) store.Get
 	switch res.Status {
 	case store.GetHit:
 		m.reads.Record(r.Key, res.Version.Rev)
-		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_HIT, Rev: res.Version.Rev, Data: res.Version.Data, LatestRev: res.LatestRev}, nil
+		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_HIT, Rev: res.Version.Rev, Data: res.Version.Data, LatestRev: res.LatestRev, Version: res.Version.Timestamp}, nil
 	case store.GetVersionNotFound:
 		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_VERSION_NOT_FOUND, LatestRev: res.LatestRev}, nil
 	default:
@@ -111,13 +116,15 @@ func (m *StateMachine) put(r *pb.PutRequest, expiresAt int64) (*pb.PutResponse, 
 	if err := m.replication.CanWrite(); err != nil {
 		return nil, err
 	}
+	// Admission and the store mutation run in the same Raft apply. Reserve the
+	// entire change, including LRU victims, before any values or revs change.
 	var admit func(store.PutPlan) error
 	if len(m.outboxPending) != 0 {
 		admit = func(p store.PutPlan) error {
-			return m.replication.EnqueuePut(r.Key, p.Rev, r.Data, p.Evicted, p.Trimmed)
+			return m.replication.EnqueuePut(r.Key, p.Rev, r.Data, p.Timestamp, p.Evicted, p.Trimmed)
 		}
 	}
-	res, err := m.s.PutPlanned(r.Key, r.Data, r.ExpectedRev, expiresAt, admit)
+	res, err := m.s.PutVersionedPlanned(r.Key, r.Data, r.ExpectedRev, r.Version, expiresAt, admit)
 	if err != nil {
 		if errors.Is(err, store.ErrRevisionsExhausted) {
 			return nil, status.Error(codes.ResourceExhausted, err.Error())
@@ -130,6 +137,10 @@ func (m *StateMachine) put(r *pb.PutRequest, expiresAt int64) (*pb.PutResponse, 
 		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_OK, Rev: res.Rev}, nil
 	case store.PutConflict:
 		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_CONFLICT, Rev: res.Rev}, nil
+	case store.PutIgnored:
+		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_IGNORED, Rev: res.Rev}, nil
+	case store.PutUnchanged:
+		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_OK, Rev: res.Rev}, nil
 	default:
 		return &pb.PutResponse{Status: pb.PutStatus_PUT_STATUS_TOO_LARGE}, nil
 	}

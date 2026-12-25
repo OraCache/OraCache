@@ -64,6 +64,9 @@ func (s *Store) importVictims(used int64, oldest recency, change lruChange) []st
 	need := used - (s.cfg.MaxBytes - s.reserved)
 	s.order.AscendGreaterOrEqual(oldest, func(it recency) bool {
 		e := s.entries[it.key]
+		if e.latestRev == 0 {
+			return true
+		}
 		size := e.size
 		if e == change.old {
 			size = change.remaining
@@ -90,7 +93,7 @@ func (s *Store) ActivateImport(b *Store) {
 	adopted := make(map[*segment]*segment, len(b.arena.sealed))
 	b.order.Ascend(func(it recency) bool {
 		src := b.entries[it.key]
-		e := &entry{key: it.key, size: src.size, latestRev: src.latestRev, expiresAt: it.expiresAt, versions: slices.Clone(src.versions)}
+		e := &entry{key: it.key, size: src.size, maxVersion: src.maxVersion, latestRev: src.latestRev, expiresAt: it.expiresAt, versions: slices.Clone(src.versions)}
 		for i, v := range e.versions {
 			if old := v.ref.seg; old != b.arena.active {
 				seg := adopted[old]
@@ -113,5 +116,6 @@ func (s *Store) ActivateImport(b *Store) {
 	s.reclaim()
 	s.seq = max(s.seq, b.seq)
 	s.used += b.used
+	s.trimTombstones(nil)
 	s.reserved = 0
 }

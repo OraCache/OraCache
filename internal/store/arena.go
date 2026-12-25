@@ -58,8 +58,9 @@ func (r ref) data() []byte {
 // stored is a retained version in an entry. Rev stays exported-style for the
 // invariant checks that already read it.
 type stored struct {
-	Rev uint64
-	ref ref
+	Timestamp *int64
+	Rev       uint64
+	ref       ref
 }
 
 func (v stored) dataLen() int { return int(v.ref.n) - recordHeader - len(v.ref.key()) }

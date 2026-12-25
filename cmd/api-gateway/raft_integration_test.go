@@ -123,6 +123,11 @@ func testGatewayRaftFailover(t *testing.T, mode shardraft.ReadMode, bidi bool) {
 	if err != nil || seed.GetStatus() != gatewayv1.PutStatus_PUT_STATUS_OK {
 		t.Fatalf("initial PUT: %v, %v", seed, err)
 	}
+	zero := int64(0)
+	stale, err := client.Put(ctx, &gatewayv1.PutRequest{Key: key, ExpectedRev: &seed.Rev, Version: &zero})
+	if err != nil || stale.GetStatus() != gatewayv1.PutStatus_PUT_STATUS_CONFLICT || stale.GetRev() != seed.GetRev() {
+		t.Fatalf("explicit zero version through Gateway: %v, %v", stale, err)
+	}
 
 	cpUnavailable.Store(true)
 	oldStatus := members[oldLeader].Status()
@@ -148,7 +153,7 @@ func testGatewayRaftFailover(t *testing.T, mode shardraft.ReadMode, bidi bool) {
 		t.Fatalf("an ambiguous transport error must not redirect a write: %v", err)
 	}
 	read, err := client.Get(ctx, &gatewayv1.GetRequest{Key: key})
-	if err != nil || string(read.GetData()) != "before" || read.GetServedBy().GetInstance() != newLeader {
+	if err != nil || string(read.GetData()) != "before" || read.GetVersion() <= 0 || read.GetServedBy().GetInstance() != newLeader {
 		t.Fatalf("read after failover: %v, %v; want %s", read, err, newLeader)
 	}
 	next, err := client.Put(ctx, &gatewayv1.PutRequest{Key: key, Data: []byte("after"), ExpectedRev: &seed.Rev})

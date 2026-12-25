@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log"
@@ -13,12 +14,30 @@ import (
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	"github.com/OraCache/oracache/internal/cache"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func newServer() *grpc.Server {
-	server := grpc.NewServer(grpc.MaxRecvMsgSize(16 << 20))
+	server := grpc.NewServer(grpc.MaxRecvMsgSize(16<<20), grpc.UnaryInterceptor(requireUnversioned))
 	pb.RegisterCacheGatewayServer(server, cache.New())
 	return server
+}
+
+func requireUnversioned(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	var puts []*pb.PutRequest
+	switch request := req.(type) {
+	case *pb.PutRequest:
+		puts = []*pb.PutRequest{request}
+	case *pb.BatchPutRequest:
+		puts = request.Items
+	}
+	for _, put := range puts {
+		if put != nil && put.Version != nil {
+			return nil, status.Error(codes.Unimplemented, "versioned PUT requires a Raft storage node")
+		}
+	}
+	return handler(ctx, req)
 }
 
 func main() {

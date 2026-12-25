@@ -448,39 +448,27 @@ func TestIdempotentGroupGatesMixedVersionsAndMembership(t *testing.T) {
 	}
 
 	// An old learner advertises its legacy wire behavior on the Raft listener.
-	oldProbes := make(chan struct{}, 8)
-	oldLearner := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet {
-			select {
-			case oldProbes <- struct{}{}:
-			default:
-			}
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		w.WriteHeader(http.StatusServiceUnavailable)
-	}))
-	t.Cleanup(oldLearner.Close)
-	old := shardraft.Peer{ID: 4, NodeID: "legacy-learner", Address: "127.0.0.1:1", RaftAddress: oldLearner.URL + "/raft"}
-	if _, err := member.AddLearner(cluster.ctx, "old-learner", old); err != nil {
+	// The join probe must still verify the same Store configuration over HEAD.
+	old := startIdempotencyLearner(t, cluster, member, leader, 4, false)
+	if _, err := member.AddLearner(cluster.ctx, "old-learner", old.peer); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := member.RemoveNode(cluster.ctx, "remove-old-voter", 3); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
-		waitValue(t, cluster.ctx, oldProbes)
+		waitValue(t, cluster.ctx, old.probes)
 	}
 	if _, err := gateway.Put(cluster.ctx, req); status.Code(err) != codes.Unimplemented {
 		t.Fatalf("mixed learner accepted protected write: %v", err)
 	}
-	if _, err := member.RemoveNode(cluster.ctx, "remove-old-learner", old.ID); err != nil {
+	if _, err := member.RemoveNode(cluster.ctx, "remove-old-learner", old.peer.ID); err != nil {
 		t.Fatal(err)
 	}
 	leader = cluster.waitLeader(t, 0, true)
 	member = cluster.members[leader]
-	old.ID = 5
-	if _, err := member.AddLearner(cluster.ctx, "block-old-learner", old); status.Code(err) != codes.FailedPrecondition {
+	old = startIdempotencyLearner(t, cluster, member, leader, 5, false)
+	if _, err := member.AddLearner(cluster.ctx, "block-old-learner", old.peer); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("enabled group accepted incompatible learner: %v", err)
 	}
 
@@ -498,7 +486,10 @@ func TestIdempotentGroupGatesMixedVersionsAndMembership(t *testing.T) {
 	waitRaftScenario(t, cluster.ctx, "protected write in snapshot", func() bool {
 		return member.Status().SnapshotIndex >= applied
 	})
-	learner := startIdempotencyLearner(t, cluster, member, leader)
+	learner := startIdempotencyLearner(t, cluster, member, leader, 6, true)
+	if _, err := member.AddLearner(cluster.ctx, "compatible-learner", learner.peer); err != nil {
+		t.Fatal(err)
+	}
 	waitRaftScenario(t, cluster.ctx, "compatible learner restores enabled snapshot", func() bool {
 		s := learner.node.Status()
 		return s.IsLearner && s.IdempotencyEnabled && s.SnapshotIndex >= applied
@@ -516,16 +507,23 @@ type learnerFixture struct {
 	node       *node.Node
 	peer       shardraft.Peer
 	compatible atomic.Bool
+	probes     chan struct{}
 }
 
-func startIdempotencyLearner(t *testing.T, cluster *idempotencyFixture, leader *node.Node, leaderIndex int) *learnerFixture {
+func startIdempotencyLearner(t *testing.T, cluster *idempotencyFixture, leader *node.Node, leaderIndex int, id uint64, enabled bool) *learnerFixture {
 	t.Helper()
 	client, raft := raftTestListener(t), raftTestListener(t)
-	f := &learnerFixture{}
-	f.compatible.Store(true)
+	f := &learnerFixture{probes: make(chan struct{}, 8)}
+	f.compatible.Store(enabled)
 	f.peer = shardraft.Peer{
-		ID: 6, NodeID: "new-learner", Address: client.Addr().String(),
-		RaftAddress: capabilityProxy(t, "http://"+raft.Addr().String(), f.compatible.Load) + "/raft",
+		ID: id, NodeID: fmt.Sprintf("learner-%d", id), Address: client.Addr().String(),
+		RaftAddress: capabilityProxy(t, "http://"+raft.Addr().String(), func() bool {
+			select {
+			case f.probes <- struct{}{}:
+			default:
+			}
+			return f.compatible.Load()
+		}) + "/raft",
 	}
 	leaderPeer := node.Peer{
 		ID: leader.Status().PeerID, NodeID: fmt.Sprintf("node-%d", leaderIndex+1),
@@ -538,7 +536,7 @@ func startIdempotencyLearner(t *testing.T, cluster *idempotencyFixture, leader *
 		Join: true, Peers: []node.Peer{local, leaderPeer}, GRPCListener: client, RaftListener: raft,
 		CPAddr: cluster.cpAddr, SnapshotEntries: 4, TickInterval: 20 * time.Millisecond,
 		Store: store.Config{MaxBytes: 16 << 20}, Replication: replication.Config{TargetRegions: []string{"region-b"}, OutboxLimit: 4},
-		Idempotency: node.IdempotencyConfig{Enabled: true}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Idempotency: node.IdempotencyConfig{Enabled: enabled}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -553,9 +551,6 @@ func startIdempotencyLearner(t *testing.T, cluster *idempotencyFixture, leader *
 		}
 	})
 	waitRaftScenario(t, cluster.ctx, "learner process started", func() bool { return f.node.Status().Running })
-	if _, err := leader.AddLearner(cluster.ctx, "compatible-learner", f.peer); err != nil {
-		t.Fatal(err)
-	}
 	return f
 }
 

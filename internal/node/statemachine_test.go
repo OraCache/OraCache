@@ -165,27 +165,40 @@ func newMemCluster(t *testing.T) *memCluster {
 
 func newMemClusterWithTTL(t *testing.T, ttl time.Duration) *memCluster {
 	t.Helper()
-	return newMemClusterWithOptions(t, ttl, func(_ int, sm *node.StateMachine) shardraft.StateMachine { return sm })
+	return newMemClusterWithOptions(t, smallStoreConfig(), ttl, nil)
+}
+
+func newMemClusterWithStoreConfig(t *testing.T, cfg store.Config) *memCluster {
+	t.Helper()
+	return newMemClusterWithOptions(t, cfg, 0, nil)
 }
 
 func newMemClusterWith(t *testing.T, wrap func(int, *node.StateMachine) shardraft.StateMachine) *memCluster {
 	t.Helper()
-	return newMemClusterWithOptions(t, 0, wrap)
+	return newMemClusterWithOptions(t, smallStoreConfig(), 0, wrap)
 }
 
-func newMemClusterWithOptions(t *testing.T, ttl time.Duration, wrap func(int, *node.StateMachine) shardraft.StateMachine) *memCluster {
+func newMemClusterWithOptions(t *testing.T, cfg store.Config, ttl time.Duration, wrap func(int, *node.StateMachine) shardraft.StateMachine) *memCluster {
 	t.Helper()
 	c := &memCluster{network: shardraft.NewMemoryNetwork()}
 	peers := []shardraft.Peer{{ID: 1}, {ID: 2}, {ID: 3}}
 	for i := range peers {
-		sm, s := newSM(t)
+		s, err := store.New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sm := node.NewStateMachine(s, &replication.State{})
+		var machine shardraft.StateMachine = sm
+		if wrap != nil {
+			machine = wrap(i, sm)
+		}
 		inst, err := shardraft.NewInstance(shardraft.Config{
 			RegionID: "r", ShardID: 1, GroupID: "r/s1/test", PeerID: peers[i].ID, Peers: peers,
 			TickInterval: 10 * time.Millisecond, ElectionTicks: 15, HeartbeatTicks: 1,
 			RequestTimeout: 3 * time.Second, SendTimeout: 100 * time.Millisecond, SnapshotEntries: 8, RetainEntries: new(uint64),
 			Logger: &raft.DefaultLogger{Logger: log.New(io.Discard, "", 0)},
 			TTL:    ttl,
-		}, wrap(i, sm), c.network)
+		}, machine, c.network)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -249,6 +262,191 @@ func TestReplicatedStoresStayIdentical(t *testing.T) {
 	eventually(t, "all stores identical", func() bool { return c.converged(want) })
 	if !strings.Contains(string(want), `"seq":15`) {
 		t.Fatalf("unexpected checkpoint: %s", want)
+	}
+}
+
+func TestFixedRaftRejectsDifferentStoreSettings(t *testing.T) {
+	config := func(cfg store.Config) string {
+		s, err := store.New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		machine, ok := any(node.NewStateMachine(s, &replication.State{})).(shardraft.ConfiguredStateMachine)
+		if !ok {
+			t.Fatal("fixed routing has no Raft settings check")
+		}
+		return machine.RaftConfig()
+	}
+	base := config(store.Config{})
+	if base != config(store.Config{StaleVersionPolicy: store.RejectStale}) ||
+		base == config(store.Config{StaleVersionPolicy: store.IgnoreStale}) ||
+		base == config(store.Config{MaxVersions: 1}) {
+		t.Fatal("Raft peers must agree on effective version policy and limits")
+	}
+}
+
+func TestRaftAutoVersionFollowsStoredVersion(t *testing.T) {
+	leader := newMemClusterWithStoreConfig(t, smallStoreConfig()).leader(t)
+	future := time.Now().Add(time.Hour).UnixNano()
+	first, err := leader.Put(t.Context(), &pb.PutRequest{Key: "clock", Data: []byte("a"), Version: &future})
+	if err != nil || first.GetStatus() != pb.PutStatus_PUT_STATUS_OK {
+		t.Fatal(first, err)
+	}
+	p, err := leader.Put(t.Context(), &pb.PutRequest{Key: "clock", Data: []byte("b"), ExpectedRev: &first.Rev})
+	if err != nil || p.GetStatus() != pb.PutStatus_PUT_STATUS_OK {
+		t.Fatal(p, err)
+	}
+	got, err := leader.Get(t.Context(), &pb.GetRequest{Key: "clock"})
+	if err != nil || got.GetVersion() <= future || got.GetRev() != p.Rev {
+		t.Fatal(got, err)
+	}
+}
+
+func TestRaftAssignsAndReplicatesPutVersions(t *testing.T) {
+	for _, policy := range []store.StaleVersionPolicy{store.RejectStale, store.KeepHistory} {
+		t.Run(string(policy), func(t *testing.T) { testRaftTimestampVersions(t, policy) })
+	}
+}
+
+func testRaftTimestampVersions(t *testing.T, policy store.StaleVersionPolicy) {
+	t.Helper()
+	ctx := t.Context()
+	cfg := smallStoreConfig()
+	cfg.StaleVersionPolicy = policy
+	cluster := newMemClusterWithStoreConfig(t, cfg)
+	leader := cluster.leader(t)
+	seed, err := leader.Put(ctx, &pb.PutRequest{Key: "clock", Data: []byte("auto")})
+	if err != nil || seed.GetStatus() != pb.PutStatus_PUT_STATUS_OK {
+		t.Fatal(seed, err)
+	}
+	source := cluster.stores[leader.Status().PeerID-1]
+	stamped := source.Peek("clock", seed.GetRev()).Version.Timestamp
+	if stamped == nil || *stamped != 1 {
+		t.Fatalf("bad initial version: %v", stamped)
+	}
+	zero := int64(0)
+	batch, err := leader.BatchPut(ctx, &pb.BatchPutRequest{Items: []*pb.PutRequest{
+		{Key: "explicit", Version: &zero, Data: []byte("explicit zero")},
+		{Key: "clock", Data: []byte("next"), ExpectedRev: &seed.Rev},
+		{Key: "clock", Data: []byte("again")},
+	}})
+	if err != nil || len(batch.GetItems()) != 3 {
+		t.Fatal(batch, err)
+	}
+	for _, item := range batch.Items {
+		if item.GetStatus() != pb.PutStatus_PUT_STATUS_OK {
+			t.Fatal(batch)
+		}
+	}
+	explicit := source.Peek("explicit", 0).Version.Timestamp
+	clock := source.Versions("clock")
+	if explicit == nil || *explicit != 0 || len(clock) != 2 || clock[0].Timestamp == nil || clock[1].Timestamp == nil || *clock[1].Timestamp <= *clock[0].Timestamp || *clock[0].Timestamp <= *stamped {
+		t.Fatalf("wrong timestamps, explicit=%v clock=%+v", explicit, clock)
+	}
+	checkpoint, err := source.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "replicas converge including assigned and explicit timestamps", func() bool { return cluster.converged(checkpoint) })
+}
+
+func TestRaftIgnoreStaleAssignsIdenticalVersions(t *testing.T) {
+	ctx := t.Context()
+	cluster := newMemClusterWithStoreConfig(t, store.Config{StaleVersionPolicy: store.IgnoreStale})
+	leader := cluster.leader(t)
+	var expected uint64
+	for range 30 {
+		result, err := leader.Put(ctx, &pb.PutRequest{Key: "key", Data: []byte("seed"), ExpectedRev: &expected})
+		if err != nil || result.GetStatus() != pb.PutStatus_PUT_STATUS_OK || result.GetRev() != expected+1 {
+			t.Fatal(result, err)
+		}
+		expected = result.GetRev()
+	}
+	below, above := int64(20), int64(50)
+	result, err := leader.Put(ctx, &pb.PutRequest{Key: "key", Data: []byte("below"), ExpectedRev: &expected, Version: &below})
+	if err != nil || result.GetStatus() != pb.PutStatus_PUT_STATUS_OK || result.GetRev() != 31 {
+		t.Fatal(result, err)
+	}
+	conflict, err := leader.Put(ctx, &pb.PutRequest{Key: "key", Data: []byte("wrong CAS"), ExpectedRev: &expected})
+	if err != nil || conflict.GetStatus() != pb.PutStatus_PUT_STATUS_CONFLICT || conflict.GetRev() != 31 {
+		t.Fatal(conflict, err)
+	}
+	batch, err := leader.BatchPut(ctx, &pb.BatchPutRequest{Items: []*pb.PutRequest{
+		{Key: "key", Data: []byte("above"), Version: &above},
+		{Key: "key", Data: []byte("omitted")},
+	}})
+	if err != nil || len(batch.GetItems()) != 2 {
+		t.Fatal(batch, err)
+	}
+	for index, item := range batch.Items {
+		if item.GetStatus() != pb.PutStatus_PUT_STATUS_OK || item.GetRev() != uint64(32+index) {
+			t.Fatal(batch)
+		}
+	}
+	source := cluster.stores[leader.Status().PeerID-1]
+	versions := source.Versions("key")
+	if len(versions) != 3 {
+		t.Fatal(versions)
+	}
+	for index, version := range versions {
+		if version.Timestamp == nil || *version.Timestamp != int64(31+index) || version.Rev != uint64(31+index) {
+			t.Fatal(versions)
+		}
+	}
+	checkpoint, err := source.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "replicas converge with logical versions", func() bool { return cluster.converged(checkpoint) })
+}
+
+func TestFrozenCheckpointKeepsVersionHistoryAndTombstone(t *testing.T) {
+	cfg := store.Config{StaleVersionPolicy: store.KeepHistory}
+	source, err := store.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(key string, version int64) {
+		t.Helper()
+		result, err := source.PutVersioned(key, []byte(fmt.Sprint(version)), nil, &version)
+		if err != nil || result.Status != store.PutOK {
+			t.Fatal(result, err)
+		}
+	}
+	put("history", 30)
+	put("history", 10)
+	put("history", 20)
+	put("deleted", 50)
+	source.Delete("deleted", 0)
+	machine := node.NewStateMachine(source, &replication.State{})
+	encode := machine.CaptureCheckpoint()
+	put("history", 40)
+	source.Delete("history", 3)
+	put("deleted", 60)
+
+	var checkpoint bytes.Buffer
+	if err := encode(t.Context(), &checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := store.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restored.Restore(checkpoint.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	versions, maximum := restored.VersionState("history")
+	if len(versions) != 3 || maximum == nil || *maximum != 30 {
+		t.Fatal(versions, maximum)
+	}
+	for index, expectedVersion := range []int64{10, 20, 30} {
+		version := versions[index]
+		if version.Timestamp == nil || *version.Timestamp != expectedVersion || string(version.Data) != fmt.Sprint(expectedVersion) {
+			t.Fatal(versions)
+		}
+	}
+	if versions, maximum := restored.VersionState("deleted"); len(versions) != 0 || maximum == nil || *maximum != 50 {
+		t.Fatal(versions, maximum)
 	}
 }
 

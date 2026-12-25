@@ -14,6 +14,7 @@ service ReplicationService {
 message Version {
   uint64 rev = 1;
   bytes data = 2;
+  optional int64 version = 3;
 }
 
 enum Mutation {
@@ -30,6 +31,7 @@ message Entry {
   repeated Version versions = 3;
   Mutation mutation = 4;
   uint64 delete_rev = 5; // Zero deletes the entire key.
+  optional int64 max_version = 6;
 }
 
 message ReplicateRequest {
