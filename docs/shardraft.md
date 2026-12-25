@@ -443,7 +443,7 @@ FailedPrecondition, OutOfRange, AlreadyExists и NotFound. Другие ошиб
 
 ## Чтения и ошибки маршрутизации
 
-По умолчанию `ReadMode = Linearizable`:
+По умолчанию `storage-node` использует `--read-mode=linearizable` (`ReadMode = Linearizable` в Go):
 
 ```text
 Get на лидере → ReadIndex с подтверждением кворума
@@ -471,12 +471,25 @@ sequenceDiagram
 Get не попадает в журнал. Проверки `role == leader` недостаточно: изолированный
 старый лидер может ещё не знать, что большинство выбрало другого.
 
+`--read-mode=leader-local` (`ReadMode = LeaderLocal` в Go) можно включить для
+групп с фиксированным распределением ключей, в том числе с Control Plane.
+`Get` и `BatchGet` читают применённое состояние на лидере без `ReadIndex`.
+**Эти чтения не линеаризуемы:** при сетевом разрыве или смене лидера клиент
+может получить старое значение или `MISS` даже после подтверждённой записи.
+Верхней границы отставания нет. Записи по-прежнему требуют кворума и локального apply.
+
+В группах с бакетами `leader-local` сохраняет `ReadIndex` для всех чтений,
+включая прямые `Get` без метаданных маршрута и `BatchGet`. Иначе старый лидер
+мог бы ответить за бакет, не применив запрет на чтение при его переносе.
+Служебные запросы бакетов (экспорт, очереди репликации) также сохраняют `ReadIndex`.
+
 При `ReadMode = Local` Get/BatchGet читают локальный applied state любой ready-ноды.
 После успешного Put такой Get может вернуть старые данные или MISS. Верхняя
 граница отставания не обещается. Этот режим подходит для случайного выбора
 реплики gateway только при явно принятой eventual-consistency семантике.
 
-Запись follower и строгий Get follower возвращают `*NotLeaderError` до proposal.
+При записи, а также при `Get` и `BatchGet` в режимах `linearizable` и `leader-local`,
+реплика, которая не считает себя лидером, возвращает `*NotLeaderError`.
 В Go его можно разобрать через `errors.As`. Через gRPC это FailedPrecondition
 с ErrorInfo: domain `oracache.shardraft`, reason `NOT_LEADER`, metadata
 `leader_id`, `address`, `term`. Подсказка может быть пустой или устаревшей.

@@ -134,8 +134,8 @@ func New(cfg Config) (*Node, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	if cfg.CPAddr != "" && cfg.ReadMode != shardraft.Linearizable {
-		return nil, errors.New("node: Control Plane integration requires linearizable reads")
+	if cfg.CPAddr != "" && cfg.ReadMode != shardraft.Linearizable && cfg.ReadMode != shardraft.LeaderLocal {
+		return nil, errors.New("node: Control Plane integration requires leader reads")
 	}
 	if len(cfg.Replication.TargetRegions) != 0 && cfg.CPAddr == "" {
 		return nil, errors.New("node: outgoing replication requires Control Plane discovery")

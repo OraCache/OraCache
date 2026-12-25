@@ -22,6 +22,9 @@ const (
 	Linearizable ReadMode = iota
 	// Local reads use this replica's state and may be arbitrarily stale.
 	Local
+	// LeaderLocal reads the leader's applied state without a quorum round trip.
+	// Bucket state machines keep linearizable reads to fence ownership changes.
+	LeaderLocal
 )
 
 type Peer struct {
@@ -99,7 +102,7 @@ func (c Config) normalized() (Config, error) {
 	if c.RegionID == "" || c.GroupID == "" || c.PeerID == 0 || len(c.Peers) == 0 {
 		return c, fmt.Errorf("region, group, nonzero peer ID and peers are required")
 	}
-	if c.ReadMode != Linearizable && c.ReadMode != Local {
+	if c.ReadMode > LeaderLocal {
 		return c, fmt.Errorf("unknown read mode %d", c.ReadMode)
 	}
 	seen := make(map[uint64]bool)

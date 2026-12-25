@@ -75,7 +75,7 @@ func main() {
 	flag.StringVar(&cfg.RaftAddr, "raft-listen", "127.0.0.1:28191", "Raft HTTP transport listen address")
 	flag.StringVar(&cfg.CPAddr, "cp-addr", "", "Control Plane gRPC address; empty disables heartbeats")
 	flag.DurationVar(&cfg.HeartbeatInterval, "heartbeat-interval", 0, "CP heartbeat interval (zero follows the Control Plane hint)")
-	flag.StringVar(&readMode, "read-mode", "linearizable", "linearizable (leader ReadIndex) or local (possibly stale)")
+	flag.StringVar(&readMode, "read-mode", "linearizable", "linearizable (leader ReadIndex), leader-local (possibly stale, fixed routing only), or local (any ready replica)")
 	flag.IntVar(&cfg.Store.MaxVersions, "max-versions", 0, "versions kept per key (0: store default)")
 	flag.Int64Var(&cfg.Store.MaxBytes, "max-bytes", 0, "store budget in bytes (0: 1280 MiB)")
 	flag.DurationVar(&cfg.TTL, "ttl", 0, "sliding key TTL in the master region (defaults to "+node.DefaultTTL.String()+")")
@@ -105,6 +105,8 @@ func main() {
 	switch readMode {
 	case "linearizable":
 		cfg.ReadMode = shardraft.Linearizable
+	case "leader-local":
+		cfg.ReadMode = shardraft.LeaderLocal
 	case "local":
 		cfg.ReadMode = shardraft.Local
 	default:

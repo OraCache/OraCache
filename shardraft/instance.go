@@ -123,6 +123,10 @@ func NewInstance(cfg Config, cache StateMachine, transport Transport) (*Instance
 	if cache == nil || transport == nil {
 		return nil, fmt.Errorf("cache and transport are required")
 	}
+	if _, bucketed := cache.(BucketStateMachine); bucketed && cfg.ReadMode == LeaderLocal {
+		// Even Get without route metadata and BatchGet depend on current bucket ownership.
+		cfg.ReadMode = Linearizable
+	}
 
 	if cfg.TTL > 0 {
 		if _, ok := cache.(TTLStateMachine); !ok {
@@ -426,7 +430,7 @@ func (n *Instance) accept(r request) {
 	}
 	localRead := r.op == opGet || r.op == opBatchGet
 	read := localRead || r.op == opReadOutbox || r.op == opProbeSnapshot || r.op == opBucketQuery
-	if localRead && n.cfg.ReadMode == Local {
+	if localRead && (n.cfg.ReadMode == Local || (n.cfg.ReadMode == LeaderLocal && s.RaftState == raft.StateLeader)) {
 		if s.Lead == 0 || n.applied < s.Commit {
 			r.reply <- result{err: unavailable("replica is not ready")}
 			return
