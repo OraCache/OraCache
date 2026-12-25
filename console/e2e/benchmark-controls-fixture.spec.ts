@@ -243,5 +243,10 @@ test('phase matrix isolates read and write samples and filters all charts by key
   await expect(charts).toBeVisible();
   expect(await page.locator('body').evaluate(el=>el.scrollWidth)).toBeLessThanOrEqual(390);
   expect(await matrix.evaluate(el=>el.scrollWidth)).toBeLessThanOrEqual(await matrix.evaluate(el=>el.clientWidth));
+  // The result also lives in the journal's narrow detail column. Responsive
+  // labels must fit that column even though the page itself stays wide.
+  await page.setViewportSize({width:1280,height:840});
+  await page.addStyleTag({content:'.pulse-board{width:440px;max-width:100%}'});
+  expect(await matrix.locator('th,td').evaluateAll(cells=>cells.filter(c=>c.scrollWidth>c.clientWidth+1).map(c=>c.textContent))).toEqual([]);
   expect(errors).toEqual([]);
 });

@@ -126,6 +126,9 @@
  .pulse-map .pulse-dial strong{font-size:11px}
 }
 
+/* The archived result is often a narrow column inside a wide dialog. Its
+   responsive controls and gauges must follow the board, not the page. */
+.pulse-board{container-type:inline-size}
 .phase-grid{width:100%;border-collapse:collapse;table-layout:fixed;font-size:12px}
 .phase-grid th,.phase-grid td{padding:5px 8px;text-align:left;background:none}
 .phase-grid th:first-child{width:23%;position:relative}
