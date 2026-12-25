@@ -73,7 +73,8 @@ func (m *machine) restoreStream(id uint32, b *bucket) error {
 	if m.target == "" && len(s.Pending) != 0 || uint64(len(s.Pending)) > s.Sequence {
 		return fmt.Errorf("invalid outbox length")
 	}
-	if b.pendingBytes+streamHeaderSize(s, s.Sequence) > m.bucketBytes {
+	// With no target, the sequence is checkpoint metadata, not outbox bytes.
+	if m.target != "" && b.pendingBytes+streamHeaderSize(s, s.Sequence) > m.bucketBytes {
 		return fmt.Errorf("bucket outbox exceeds limit")
 	}
 	through := s.Sequence - uint64(len(s.Pending))

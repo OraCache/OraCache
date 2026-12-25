@@ -366,10 +366,15 @@ func (m *machine) replay(b *bucket, id uint32, batch *spb.EventBatch) ([]*spb.Ev
 			return nil, status.Error(codes.FailedPrecondition, "unexpected stream or sequence gap")
 		}
 	}
-	if events[len(events)-1].Sequence <= b.stream.Sequence {
+	last := events[len(events)-1].Sequence
+	if last <= b.stream.Sequence {
 		return nil, nil
 	}
 	events = events[b.stream.Sequence-(first-1):]
+	// A transfer can replay into an outbound stream with a smaller budget.
+	if m.target != "" && b.pendingBytes+pendingSize(events...)+streamHeaderSize(b.stream, last) > m.bucketBytes {
+		return nil, status.Error(codes.ResourceExhausted, "bucket outbox exceeds limit")
+	}
 	changes := make([]store.ReplicaChange, len(events))
 	for i, e := range events {
 		changes[i] = store.ReplicaChange{

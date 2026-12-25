@@ -321,6 +321,22 @@ func TestPendingExcludesBusyBucketsWithoutDiscardingEvents(t *testing.T) {
 	}
 }
 
+func TestCheckpointWithoutOutboxAtOneByteLimit(t *testing.T) {
+	data, err := store.New(store.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewMachine(data, &spb.Group{GroupId: "a0", ShardId: "0", Region: "a", MasterRegion: "a"}, 0, 1, nil)
+	rev := putEvent(t, m, "k", []byte("value"))
+	m = roundTrip(t, m)
+	if got := m.data.Peek("k", 0); got.Status != store.GetHit || got.LatestRev != rev || string(got.Version.Data) != "value" {
+		t.Fatal("lost accepted write", got)
+	}
+	if s := m.slots[bucketID("k")].live.stream; s.Sequence != 1 || len(s.Pending) != 0 {
+		t.Fatal("lost sequence or created outbound events", s)
+	}
+}
+
 func TestBucketOutboxLimitAppliesToCheckpoint(t *testing.T) {
 	data := func() *store.Store {
 		t.Helper()
@@ -358,5 +374,10 @@ func TestBucketOutboxLimitAppliesToCheckpoint(t *testing.T) {
 	restored := NewMachine(data(), info, 100000, 1<<20, nil)
 	if err := restored.Restore(checkpoint); err != nil || restored.pendingCount.Load() != 1 {
 		t.Fatal("larger outbox did not survive checkpoint restore", err)
+	}
+	_, receiver := streamPair(t, data().Config(), 100000)
+	batch := &spb.EventBatch{Events: restored.slots[bucketID("k")].live.stream.Pending}
+	if _, err := receiver.ApplyBucket(&spb.Command{Route: receiver.local("k"), Request: &spb.Command_Replicate{Replicate: batch}}); status.Code(err) != codes.InvalidArgument {
+		t.Fatal("receiver accepted an oversized WAN batch", err)
 	}
 }
