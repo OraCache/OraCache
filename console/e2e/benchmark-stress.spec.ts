@@ -33,7 +33,7 @@ test('native concurrent GET and PUT on actual Gateway, rate bounds and exact exp
   await page.screenshot({path:join(capture,'stress-live.png')});
   await expect.poll(async()=>{const r:Run=await(await page.request.get('/api/v1/benchmark/runs/current')).json();return r.state;},{timeout:30_000}).toBe('done');
   const run:Run=await(await page.request.get('/api/v1/benchmark/runs/current')).json();expect(run.settings.scenario).toBe('stress');expect(run.topology_status).toBe('matched');expect(run.stress?.write_region).toBe('region-a');expect(run.stress?.read_regions).toHaveLength(regional?3:1);
-  const stats=run.stress!;conserve(stats.read,600);conserve(stats.write,60);expect(stats.read.success).toBeGreaterThan(0);expect(stats.write.success).toBeGreaterThan(0);expect(stats.read.errors).toBe(0);expect(stats.write.errors).toBe(0);expect(stats.read.not_scheduled).toBe(0);expect(stats.write.not_scheduled).toBe(0);expect(stats.protocol).toBe('native-grpc-open-loop-v2');expect(run.results).toEqual([]);
+  const stats=run.stress!;conserve(stats.read,600);conserve(stats.write,60);expect(stats.read.success).toBeGreaterThan(0);expect(stats.write.success).toBeGreaterThan(0);expect(stats.read.errors).toBe(0);expect(stats.write.errors).toBe(0);expect(stats.read.not_scheduled).toBe(0);expect(stats.write.not_scheduled).toBe(0);expect(stats.protocol).toBe('native-grpc-bounded-v3');expect(run.results).toEqual([]);
   const cockpit=page.locator('.benchmark-cockpit');
   await expect(cockpit.locator('.cockpit-stages li[data-stage="finish"]')).toHaveAttribute('data-state','done');
   await expect(cockpit.locator('.cockpit-face[data-accent="teal"] .cockpit-dial-numbers strong')).toHaveAttribute('data-value',String(stats.read.success_rps));

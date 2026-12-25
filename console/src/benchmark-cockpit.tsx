@@ -1,7 +1,8 @@
 import {Check, Circle, CircleAlert, LoaderCircle, Square} from 'lucide-react';
 import type {Run, Scenario} from './benchmark';
 import {axisLimit, modes, phaseLabel, type Phase} from './benchmark-chart-utils';
-import {completeEvidence,completeReadPhase} from './benchmark-repeatability';
+import {completeEvidence,completeReadPhase,readComparisonConstraint} from './benchmark-repeatability';
+import {expectedOffers,isTimed,isMaximum} from './benchmark-duration';
 import {useI18n, type Translate} from './i18n';
 import './benchmark-cockpit.css';
 
@@ -29,21 +30,25 @@ function readData(run:Run|undefined,draft:Run,t:Translate):Pick<CockpitData,'fac
   const sample=live??final;
   const phase=sample?.mode;
   const note=phase?(live?t('Current phase average: ','Среднее текущего этапа: '):t('Recorded phase: ','Записанный этап: '))+phaseLabel(phase,t):t('Awaiting measured phase','Ожидает замера этапа');
+  const maximum=isMaximum(settings);
   const prepared=!!run&&(modes.includes(run.phase as Phase)||!!run.results?.length||run.state==='done');
-  const stages:Stage[]=[{id:'prepare',label:t('Prepare database','Подготовка БД'),state:prepared?'done':stopped(run,!!run&&run.phase==='warming_db'),detail:prepared?undefined:fraction(run?.completed,run?.workload_plan?.unique_profiles,t)}];
+  const stages:Stage[]=[{id:'prepare',label:t('Prepare database','Подготовка БД'),state:prepared?'done':stopped(run,!!run&&run.phase==='warming_db'),detail:prepared||maximum?undefined:fraction(run?.completed,run?.workload_plan?.unique_profiles,t)}];
   for(const mode of modes){
     const row=run?.results?.find(item=>item.mode===mode);
     const active=run?.phase===mode&&!row;
     const partial=run?.series?.find(series=>series.mode===mode&&series.partial)?.windows.reduce((sum,w)=>sum+w.completed,0);
-    const count=row?.requests??(active&&live?.mode===mode?live.completed:undefined)??partial;
-    stages.push({id:mode,label:phaseLabel(mode,t),state:row?completeReadPhase(row,settings.requests)?'done':'issue':stopped(run,active),detail:fraction(count,settings.requests,t)});
+    const sample=row?.pulse??(active&&live?.mode===mode?live.pulse:undefined);
+    const scheduled=sample?.read.scheduled!==undefined&&sample.write.scheduled!==undefined?sample.read.scheduled+sample.write.scheduled:undefined;
+    const count=(isTimed(settings)?scheduled:undefined)??row?.requests??(active&&live?.mode===mode?live.completed:undefined)??partial;
+    const expected=expectedOffers(settings);
+    stages.push({id:mode,label:phaseLabel(mode,t),state:row?(maximum?row.errors===0:expected!==undefined&&completeReadPhase(row,expected))?'done':'issue':stopped(run,active),detail:maximum?sample?.offered_ms!==undefined?`${(sample.offered_ms/1000).toLocaleString(t('en-US','ru-RU'),{maximumFractionDigits:1})} / ${settings.pulse?.duration_sec} ${t('s','с')}`:undefined:fraction(count,expected,t)});
   }
   stages.push(finishStage(run,t,run?.state==='running'&&modes.every(mode=>run.results?.some(row=>row.mode===mode))));
   const qps=final&&final.duration_ms>0?valid(final.pg_selects*1000/final.duration_ms):
     live&&live.elapsed_ms>0&&live.db_selects!==undefined?valid(live.db_selects*1000/live.elapsed_ms):undefined;
   return {stages,faces:[
-    {title:'HTTP RPS',unit:'RPS',target:settings.rate_mode==='unlimited'?undefined:valid(settings.rps),actual:valid(sample?.rps),note:settings.rate_mode==='unlimited'?t('Unlimited RPS','Без лимита RPS')+' · '+note:note,
-      facts:[{label:'p95',value:sample?.success?valid(sample.p95_ms):undefined,unit:t('ms','мс'),digits:2},{label:t('Successful','Успешно'),value:sample?.success},{label:t('Errors','Ошибки'),value:sample?.errors}]},
+    {title:'HTTP RPS',unit:'RPS',target:settings.rate_mode==='unlimited'||maximum?undefined:valid(settings.rps+(settings.pulse?.write_rps??0)),actual:valid(sample?.rps),note:maximum?t('Maximum load','Максимальная нагрузка')+' · '+note:settings.rate_mode==='unlimited'?t('Unlimited RPS','Без лимита RPS')+' · '+note:note,
+      facts:[{label:maximum?'≈p95':'p95',value:sample?.success?valid(sample.p95_ms):undefined,unit:t('ms','мс'),digits:2},{label:t('Successful','Успешно'),value:sample?.success},{label:t('Errors','Ошибки'),value:sample?.errors}]},
     {title:live?t('App SELECT/s','SELECT приложения/с'):'PG SELECT/s',unit:t('SELECT/s','SELECT/с'),actual:qps,
       note:live?t('Response headers, not database counters','Заголовки HTTP, не счётчики БД'):final?t('Database counters at phase boundaries','Счётчики БД на границах этапа'):t('No database reading yet','Нет замера БД'),
       facts:[{label:live?t('Header SELECTs','SELECT из заголовков'):'PG SELECT',value:live?.db_selects??final?.pg_selects},{label:t('Cache hits','Попадания'),value:sample?.mode!=='direct'?sample?.hits:undefined},{label:t('Cache misses','Промахи'),value:sample?.mode!=='direct'?sample?.misses:undefined}]},
@@ -54,6 +59,7 @@ function stressData(run:Run|undefined,draft:Run,t:Translate):Pick<CockpitData,'f
   const sample=run?.stress;
   const measured=!!sample&&sample.elapsed_ms>0;
   const offerDone=!!settings&&!!sample&&sample.offered_ms>=settings.duration_sec*1000;
+  const unlimited=!!(settings?.saturate_read||settings?.saturate_write);
   const total=settings?(settings.read_rps+settings.write_rps)*settings.duration_sec:undefined;
   const scheduled=sample?sample.read.scheduled+sample.write.scheduled:undefined;
   const inflight=sample?(sample.read.in_flight??0)+(sample.write.in_flight??0):undefined;
@@ -61,16 +67,17 @@ function stressData(run:Run|undefined,draft:Run,t:Translate):Pick<CockpitData,'f
   const settled=offerDone&&measured&&inflight===0&&terminal(run);
   const stages:Stage[]=[
     {id:'prepare',label:t('Prepare / warm keys','Подготовка / прогрев'),state:prepared?'done':stopped(run,!!run&&run.phase==='preparing_stress')},
-    {id:'offered',label:t('Offer load','Подача нагрузки'),state:offerDone?'done':stopped(run,prepared),detail:fraction(scheduled,total,t)},
+    {id:'offered',label:t('Offer load','Подача нагрузки'),state:offerDone?'done':stopped(run,prepared),detail:unlimited&&settings?`${((sample?.offered_ms??0)/1000).toLocaleString(t('en-US','ru-RU'),{maximumFractionDigits:1})} / ${settings.duration_sec} ${t('s','с')}`:fraction(scheduled,total,t)},
     {id:'drain',label:t('Finish in-flight RPCs','Завершение RPC'),state:settled?'done':offerDone?stopped(run,true):'pending',detail:offerDone&&inflight!==undefined?inflight.toLocaleString(t('en-US','ru-RU'))+' '+t('in flight','в полёте'):undefined},
     finishStage(run,t,run?.state==='running'&&offerDone&&inflight===0),
   ];
   const face=(op:'read'|'write'):Face=>{
     const target=op==='read'?settings?.read_rps:settings?.write_rps;
-    const stats=sample?.[op],disabled=target===0;
-    return {title:op==='read'?t('Read · GET','Чтение · GET'):t('Write · PUT','Запись · PUT'),unit:'RPS',target:valid(target),actual:measured&&!disabled?valid(stats?.success_rps):undefined,disabled,
-      note:disabled?t('Stream disabled','Поток отключён'):t('Successful cache responses/s','Успешных ответов кэша/с'),
-      facts:[{label:'p95',value:stats?.success?valid(stats.p95_ms):undefined,unit:t('ms','мс'),digits:2},{label:t('Successful','Успешно'),value:measured?stats?.success:undefined},{label:t('Errors','Ошибки'),value:measured?stats?.errors:undefined},{label:t('Dropped','Пропущено'),value:measured?stats?.dropped:undefined}]};
+    const saturated=!!(op==='read'?settings?.saturate_read:settings?.saturate_write);
+    const stats=sample?.[op],disabled=target===0&&!saturated;
+    return {title:op==='read'?t('Read · GET','Чтение · GET'):t('Write · PUT','Запись · PUT'),unit:'RPS',target:saturated?undefined:valid(target),actual:measured&&!disabled?valid(stats?.success_rps):undefined,disabled,
+      note:disabled?t('Stream disabled','Поток отключён'):saturated?t('Maximum · successful RPC/s','Максимум · успешных RPC/с'):t('Successful cache responses/s','Успешных ответов кэша/с'),
+      facts:[{label:saturated?'≈ p95':'p95',value:stats?.success?valid(stats.p95_ms):undefined,unit:t('ms','мс'),digits:2},{label:t('Successful','Успешно'),value:measured?stats?.success:undefined},{label:t('Errors','Ошибки'),value:measured?stats?.errors:undefined},{label:t('Dropped','Пропущено'),value:measured?stats?.dropped:undefined}]};
   };
   return {faces:[face('read'),face('write')],stages};
 }
@@ -105,7 +112,7 @@ export function cockpitData(scenario:Scenario,run:Run|undefined,draft:Run,starti
   const branch=scenario==='stress'?stressData(observed,draft,t):scenario==='replication'?replicationData(observed,draft,t):readData(observed,draft,t);
   if(starting&&branch.stages[0])branch.stages[0].state='active';
   const status=starting?t('Starting','Запуск'):observed?.state==='running'?observed.cancel_requested?t('Stopping','Остановка'):t('Live run','Текущий прогон'):
-    observed?.state==='done'?(scenario==='read'&&!completeEvidence(observed)?t('Result unverified','Результат не подтверждён'):scenario==='stress'?t('Stress test complete','Стресс-тест завершён'):t('Comparison complete','Сравнение завершено')):observed?.state==='cancelled'?t('Run stopped','Прогон остановлен'):observed?.state==='error'?t('Failed result','Ошибка прогона'):t('Draft · no measurements','Черновик · нет замеров');
+    observed?.state==='done'?(scenario==='read'&&readComparisonConstraint(observed)==='maximum'?t('Maximum measured · variable volume','Максимум измерен · разный объём'):scenario==='read'&&!completeEvidence(observed)?t('Result unverified','Результат не подтверждён'):scenario==='stress'?t('Stress test complete','Стресс-тест завершён'):t('Comparison complete','Сравнение завершено')):observed?.state==='cancelled'?t('Run stopped','Прогон остановлен'):observed?.state==='error'?t('Failed result','Ошибка прогона'):t('Draft · no measurements','Черновик · нет замеров');
   return {...branch,status,progress:ratio(observed?.completed,observed?.total)};
 }
 

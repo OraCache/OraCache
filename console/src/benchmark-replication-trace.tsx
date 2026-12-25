@@ -1,9 +1,10 @@
-import { useState, type ReactNode } from 'react';
+import { useState, useRef, useEffect, type ReactNode } from 'react';
 import { Link } from 'react-router';
 import { ArrowRight, Check, Clock3, GitBranch, Layers3, Monitor, RotateCcw, Server, X } from 'lucide-react';
 import type { Run } from './benchmark';
 import type { BenchmarkTopology } from './benchmark-topology';
 import { axisLimit } from './benchmark-chart-utils';
+import { replicationBounds } from './benchmark-validation';
 import { useI18n, type Translate } from './i18n';
 
 type DeliveryState='not_attempted'|'delivered'|'mismatch'|'timeout'|'cancelled';
@@ -88,6 +89,7 @@ function ShardCoverage({run,selected,onPick}:{run:Run;selected?:number;onPick:(n
 }
 const errorReason=(reason:string|undefined,t:Translate)=>({
   route:t('Unexpected serving region or node','Неожиданный регион или узел'),
+  evidence_limit:t('Serving node identifier exceeds evidence limit','Идентификатор обслужившего узла превышает предел журнала'),
   revision:t('Revision mismatch','Расхождение версии'),
   payload:t('Payload mismatch','Расхождение значения'),
   rpc:t('RPC error','Ошибка RPC'),
@@ -101,13 +103,24 @@ export function ReplicationTrace({run}:{run:Run}) {
   const {t,locale}=useI18n();
   const observations=run.write_observations??[];
   const [picked,setPicked]=useState<number>();
-  const requested=Math.max(1,Math.min(100,run.settings.requests));
+  const requested=Math.max(1,Math.min(replicationBounds.max,run.settings.requests));
   const live=run.state==='running';
-  const columns=Array.from({length:requested},(_,i)=>i+1);
+  const grid=useRef<HTMLDivElement>(null);
+  const focusWrite=useRef(false);
   const observed=new Map(observations.map(write=>[write.number,write]));
   const targets=run.topology?.regions.filter(region=>region.role==='slave').map(region=>region.id)??[...new Set(observations.flatMap(write=>write.deliveries.map(d=>d.region)))];
   const rows=[{id:'master-ack',region:undefined,label:t('Master ACK','ACK master')},...targets.map(region=>({id:region,region,label:region}))];
   const current=Math.max(1,Math.min(picked??observations.at(-1)?.number??1,requested));
+  const pageSize=100;
+  const first=Math.floor((current-1)/pageSize)*pageSize+1;
+  const last=Math.min(requested,first+pageSize-1);
+  const columns=Array.from({length:last-first+1},(_,i)=>first+i);
+  useEffect(()=>{
+    if(!focusWrite.current)return;
+    focusWrite.current=false;
+    const target=grid.current?.querySelector<HTMLElement>(`[data-write="${current}"]`);
+    target?.focus();target?.scrollIntoView?.({block:'nearest',inline:'nearest'});
+  },[current]);
   const ceiling=axisLimit(Math.max(0,...observations.flatMap(write=>[write.ack_ms??0,...write.deliveries.map(d=>d.observed_ms??0)])));
   const num=(n:number)=>n.toLocaleString(locale,{maximumFractionDigits:2,minimumFractionDigits:2});
   const reading=(cell:Cell)=>cell.ms===undefined?stateName(cell.state,t):`${num(cell.ms)} ${t('ms','мс')}`;
@@ -115,13 +128,18 @@ export function ReplicationTrace({run}:{run:Run}) {
     <header className="trace-header"><div><h3><GitBranch size={17} aria-hidden="true"/>{t('Individual write trace','Ход отдельных записей')}</h3><p>{t('Master confirmation and observed local delivery for each write.','Подтверждение master и наблюдаемая локальная доставка каждой записи.')}</p></div><strong>{observations.length} / {requested}</strong></header>
     <ShardCoverage run={run} selected={observed.get(current)?.partition_id} onPick={setPicked}/>
     <div className="trace-legend"><span><Check size={12}/>{t('Confirmed','Подтверждено')}</span><span><X size={12}/>{t('Mismatch / ACK error','Расхождение / ошибка ACK')}</span><span><Clock3 size={12}/>{t('Timeout','Таймаут')}</span><span>○ / — {t('Pending / unverified','Ожидание / не проверено')}</span><span>■ {t('Cancelled','Прервано')}</span></div>
-    <div className="trace-scroll" tabIndex={0} role="region" aria-label={t('Scrollable write grid','Прокручиваемая сетка записей')}>
-      <div className="trace-matrix" style={{minWidth:`${125+requested*27}px`}}>
-        <div className="trace-row"><span className="trace-label">{t('Write','Запись')}</span><div className="trace-cells" style={{gridTemplateColumns:`repeat(${requested},minmax(24px,1fr))`}}>
-          {columns.map(n=><button type="button" className="trace-index" key={n} aria-label={`${t('Inspect write','Просмотреть запись')} ${n}`} aria-pressed={n===current} tabIndex={n===current?0:-1}
-            onClick={()=>setPicked(n)} onKeyDown={event=>{if(['ArrowRight','ArrowLeft','Home','End'].includes(event.key)){event.preventDefault();const next=event.key==='Home'?1:event.key==='End'?requested:Math.max(1,Math.min(requested,n+(event.key==='ArrowRight'?1:-1)));setPicked(next);const target=event.currentTarget.parentElement?.children[next-1] as HTMLElement|undefined;target?.focus();target?.scrollIntoView({block:'nearest',inline:'nearest'});}}}>{requested<=20||n===1||n%10===0||n===current?n:'·'}</button>)}
+    {requested>pageSize&&<div className="trace-controls" aria-label={t('Write pages','Страницы записей')}>
+      <button type="button" className="bare" disabled={first===1} onClick={()=>setPicked(first-pageSize)}>{t('Previous','Назад')}</button>
+      <strong>{first}–{last} / {requested}</strong>
+      <button type="button" className="bare" disabled={last===requested} onClick={()=>setPicked(last+1)}>{t('Next','Далее')}</button>
+    </div>}
+    <div ref={grid} className="trace-scroll" tabIndex={0} role="region" aria-label={t('Scrollable write grid','Прокручиваемая сетка записей')}>
+      <div className="trace-matrix" style={{minWidth:`${125+columns.length*27}px`}}>
+        <div className="trace-row"><span className="trace-label">{t('Write','Запись')}</span><div className="trace-cells" style={{gridTemplateColumns:`repeat(${columns.length},minmax(24px,1fr))`}}>
+          {columns.map(n=><button type="button" className="trace-index" data-write={n} key={n} aria-label={`${t('Inspect write','Просмотреть запись')} ${n}`} aria-pressed={n===current} tabIndex={n===current?0:-1}
+            onClick={()=>setPicked(n)} onKeyDown={event=>{if(['ArrowRight','ArrowLeft','Home','End'].includes(event.key)){event.preventDefault();const next=event.key==='Home'?1:event.key==='End'?requested:Math.max(1,Math.min(requested,n+(event.key==='ArrowRight'?1:-1)));if(next!==n){focusWrite.current=true;setPicked(next);}}}}>{requested<=20||n===1||n%10===0||n===current?n:'·'}</button>)}
         </div></div>
-        {rows.map(row=><div key={row.id} className="trace-row"><span className="trace-label">{row.label}</span><div className="trace-cells" style={{gridTemplateColumns:`repeat(${requested},minmax(24px,1fr))`}}>
+        {rows.map(row=><div key={row.id} className="trace-row"><span className="trace-label">{row.label}</span><div className="trace-cells" style={{gridTemplateColumns:`repeat(${columns.length},minmax(24px,1fr))`}}>
           {columns.map(n=>{
             let cell=traceCell(observed.get(n),row.region);
             if(!live&&!observed.has(n))cell={state:'not_attempted'};

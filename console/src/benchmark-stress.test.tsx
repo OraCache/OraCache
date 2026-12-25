@@ -16,8 +16,12 @@ describe('native stress scenario',()=>{
     expect(validStressSettings(stressPreset('read','region-a'),['region-a'])).toBe(true);
     expect(validStressSettings({...base,read_regions:[]},regions)).toBe(false);
     expect(validStressSettings({...base,read_regions:['unknown']},regions)).toBe(false);
-    expect(validStressSettings({...base,read_rps:20_000,duration_sec:30},regions)).toBe(false);
-    expect(validStressSettings({...base,write_rps:2001},regions)).toBe(false);
+    expect(validStressSettings({...base,read_rps:20_000,duration_sec:30},regions)).toBe(true);
+    expect(validStressSettings({...base,write_rps:10_001},regions)).toBe(false);
+    expect(validStressSettings({...base,write_rps:10_000},regions)).toBe(true);
+    expect(validStressSettings({...base,read_rps:0,write_rps:0,saturate_read:true,saturate_write:true},regions)).toBe(true);
+    expect(validStressSettings({...base,saturate_read:true},regions)).toBe(false);
+    expect(validStressSettings({...base,read_rps:0,saturate_read:true,read_regions:[]},regions)).toBe(false);
     expect(validStressSettings({...base,read_concurrency:257},regions)).toBe(false);
   });
   it('renders independent native controls without profile workload or direct/warm phases',()=>{

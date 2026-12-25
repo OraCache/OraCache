@@ -3,6 +3,7 @@ package loadbenchmark
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,7 +16,7 @@ func TestStressSettingsBounds(t *testing.T) {
 	if _, err := (Settings{Scenario: "stress", Stress: &valid}).defaults(); err != nil {
 		t.Fatal(err)
 	}
-	for _, mutate := range []func(*StressSettings){func(v *StressSettings) { v.ReadRPS = 20001 }, func(v *StressSettings) { v.WriteRPS = 2001 }, func(v *StressSettings) { v.DurationSec = 31 }, func(v *StressSettings) { v.DurationSec = 30; v.ReadRPS = 20000 }, func(v *StressSettings) { v.ReadRegions = []string{"a", "a"} }, func(v *StressSettings) { v.ReadRegions = nil }, func(v *StressSettings) { v.ReadConcurrency = 0 }, func(v *StressSettings) { v.PayloadBytes = 4097 }} {
+	for _, mutate := range []func(*StressSettings){func(v *StressSettings) { v.ReadRPS = 20001 }, func(v *StressSettings) { v.WriteRPS = 10001 }, func(v *StressSettings) { v.DurationSec = 31 }, func(v *StressSettings) { v.DurationSec = 0 }, func(v *StressSettings) { v.ReadRegions = []string{"a", "a"} }, func(v *StressSettings) { v.ReadRegions = nil }, func(v *StressSettings) { v.ReadConcurrency = 0 }, func(v *StressSettings) { v.PayloadBytes = 4097 }} {
 		v := valid
 		mutate(&v)
 		if _, err := (Settings{Scenario: "stress", Stress: &v}).defaults(); err == nil {
@@ -181,11 +182,185 @@ func TestStressLegacyDropRecords(t *testing.T) {
 	s.Write.NotScheduled = 0
 	s.Write.Dropped = 1
 	run := Run{Settings: Settings{Scenario: "stress", Stress: &v}, Stress: s}
+	s.Protocol = stressProtocolV2
 	if err := validateStressRecord(run); err == nil {
 		t.Fatal("v2 accepted missing drop breakdown")
 	}
 	s.Protocol = stressProtocolV1
 	if err := validateStressRecord(run); err != nil {
 		t.Fatalf("v1 rejected: %v", err)
+	}
+}
+
+func TestStressMaximumSettings(t *testing.T) {
+	base := StressSettings{SaturateRead: true, SaturateWrite: true, AutoConcurrency: true, ReadRegions: []string{"region-a"}, DurationSec: 30, PayloadBytes: 128}
+	normal, err := (Settings{Scenario: "stress", Stress: &base}).defaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := normal.Stress; v.ReadConcurrency != stressReadConcurrency || v.WriteConcurrency != stressWriteConcurrency || v.planned() != 30000 || v.fixedPlanned() != 0 || v.progressUnit() != "milliseconds" {
+		t.Fatalf("%+v", v)
+	}
+	fixed := StressSettings{ReadRPS: 20000, WriteRPS: 10000, DurationSec: 30, AutoConcurrency: true, ReadRegions: []string{"region-a"}, PayloadBytes: 64}
+	if out, err := (Settings{Scenario: "stress", Stress: &fixed}).defaults(); err != nil || out.Stress.planned() != 900000 || out.Stress.progressUnit() != "requests" {
+		t.Fatalf("fixed bound: %+v %v", out, err)
+	}
+	for _, mutate := range []func(*StressSettings){
+		func(v *StressSettings) { v.ReadRPS = 1 }, func(v *StressSettings) { v.WriteRPS = 1 }, func(v *StressSettings) { v.ReadRegions = nil },
+		func(v *StressSettings) { v.SaturateRead = false; v.SaturateWrite = false }, func(v *StressSettings) { v.ReadConcurrency = 0; v.AutoConcurrency = false },
+	} {
+		v := base
+		mutate(&v)
+		if _, err := (Settings{Scenario: "stress", Stress: &v}).defaults(); err == nil {
+			t.Fatalf("accepted invalid maximum settings %+v", v)
+		}
+	}
+	writeOnly := StressSettings{SaturateWrite: true, DurationSec: 1, WriteConcurrency: 2, PayloadBytes: 64}
+	if out, err := (Settings{Scenario: "stress", Stress: &writeOnly}).defaults(); err != nil || out.Stress.readEnabled() || !out.Stress.writeEnabled() {
+		t.Fatalf("write-only: %+v %v", out, err)
+	}
+	mixed := StressSettings{SaturateRead: true, ReadRegions: []string{"a"}, WriteRPS: 10000, DurationSec: 1, AutoConcurrency: true, PayloadBytes: 64}
+	if out, err := (Settings{Scenario: "stress", Stress: &mixed}).defaults(); err != nil || out.Stress.fixedPlanned() != 10000 || out.Stress.planned() != 1000 {
+		t.Fatalf("mixed: %+v %v", out, err)
+	}
+}
+
+func TestStressMaximumNoBacklogAndCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		settings    StressSettings
+		cancelEarly bool
+	}{
+		{"both_max", StressSettings{SaturateRead: true, SaturateWrite: true, DurationSec: 1, ReadConcurrency: 3, WriteConcurrency: 2, ReadRegions: []string{"a"}, PayloadBytes: 64}, false},
+		{"read_max_write_fixed", StressSettings{SaturateRead: true, WriteRPS: 20, DurationSec: 1, ReadConcurrency: 3, WriteConcurrency: 2, ReadRegions: []string{"a"}, PayloadBytes: 64}, false},
+		{"cancel_max", StressSettings{SaturateRead: true, SaturateWrite: true, DurationSec: 1, ReadConcurrency: 3, WriteConcurrency: 2, ReadRegions: []string{"a"}, PayloadBytes: 64}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.cancelEarly {
+				timer := time.AfterFunc(100*time.Millisecond, cancel)
+				defer timer.Stop()
+			}
+			var readCalls, writeCalls, readInFlight, writeInFlight, peakRead, peakWrite atomic.Int64
+			call := func(calls, inFlight, peak *atomic.Int64) stressRPC {
+				return func(ctx context.Context, n int) stressOutcome {
+					calls.Add(1)
+					live := inFlight.Add(1)
+					defer inFlight.Add(-1)
+					for current := peak.Load(); live > current && !peak.CompareAndSwap(current, live); current = peak.Load() {
+					}
+					select {
+					case <-ctx.Done():
+						return stressOutcome{cancelled: true}
+					case <-time.After(6 * time.Millisecond):
+						return stressOutcome{latency: 6.25}
+					}
+				}
+			}
+			var result *StressSummary
+			if err := runStress(ctx, tc.settings, *emptyStress(tc.settings), call(&readCalls, &readInFlight, &peakRead), call(&writeCalls, &writeInFlight, &peakWrite), func(s *StressSummary) { result = s }); errors.Is(err, context.Canceled) != tc.cancelEarly {
+				t.Fatalf("unexpected cancellation: %v", err)
+			}
+			if result == nil || result.ProgressUnit != "milliseconds" || result.Protocol != stressProtocol {
+				t.Fatalf("summary: %+v", result)
+			}
+			if result.Read.Started != int(readCalls.Load()) || result.Write.Started != int(writeCalls.Load()) || peakRead.Load() > 3 || peakWrite.Load() > 2 || result.Read.Started == 0 || result.Write.Started == 0 {
+				t.Fatalf("actual calls/capacity mismatch: %+v peaks %d %d", result, peakRead.Load(), peakWrite.Load())
+			}
+			if result.Read.Mode != "saturation" || result.Read.LatencyMethod != stressHistogramLatency || result.Read.Scheduled != result.Read.Started || result.Read.Dropped != 0 || result.Read.NotScheduled != 0 || result.Read.TargetRPS != 0 {
+				t.Fatalf("read maximum mismatch: %+v", result.Read)
+			}
+			if tc.settings.SaturateWrite {
+				if result.Write.Mode != "saturation" || result.Write.Scheduled != result.Write.Started || result.Write.Dropped != 0 || result.Write.NotScheduled != 0 {
+					t.Fatalf("write maximum mismatch: %+v", result.Write)
+				}
+			} else if result.Write.Mode != "fixed" || result.Write.LatencyMethod != stressExactLatency || result.Write.Scheduled != 20 {
+				t.Fatalf("fixed stream mismatch: %+v", result.Write)
+			}
+			if result.ElapsedMS < result.OfferedMS || !tc.cancelEarly && result.OfferedMS != 1000 || tc.cancelEarly && (result.OfferedMS <= 0 || result.OfferedMS >= 1000) {
+				t.Fatalf("timing: %+v", result)
+			}
+			if err := validateStressRecord(Run{Settings: Settings{Scenario: "stress", Stress: &tc.settings}, Stress: result}); err != nil {
+				t.Fatal(err)
+			}
+			for _, pair := range []struct {
+				stats StressOpStats
+				read  bool
+			}{{result.Read, true}, {result.Write, false}} {
+				var aggregate StressWindowOp
+				for _, window := range result.Windows {
+					op := window.Write
+					if pair.read {
+						op = window.Read
+					}
+					aggregate.Started += op.Started
+					aggregate.Success += op.Success
+					aggregate.Errors += op.Errors
+					aggregate.Cancelled += op.Cancelled
+					aggregate.Dropped += op.Dropped
+				}
+				if aggregate.Started != pair.stats.Started || aggregate.Success != pair.stats.Success || aggregate.Errors != pair.stats.Errors || aggregate.Cancelled != pair.stats.Cancelled || aggregate.Dropped != pair.stats.Dropped {
+					t.Fatalf("window conservation: %+v stats %+v", aggregate, pair.stats)
+				}
+			}
+		})
+	}
+}
+
+func TestStressMaximumHistogramBounded(t *testing.T) {
+	c := &stressCollector{start: time.Now()}
+	series := stressSeries{saturated: true}
+	for i := 1; i <= 100000; i++ {
+		c.complete(&series, stressOutcome{latency: float64(i%100+1) / 10})
+	}
+	if len(series.values) != 0 || len(series.windowValues[0]) != 0 || series.histogram.total != 100000 || series.stats.Success != 100000 {
+		t.Fatal("maximum stream retained raw latency samples or lost observations")
+	}
+	p50, p95, p99 := series.histogram.quantiles()
+	if p50 < 5 || p50 > 5.5 || p95 < 9.5 || p95 > 10 || p99 < 9.9 || p99 > 10 {
+		t.Fatalf("histogram upper bound: %v %v %v", p50, p95, p99)
+	}
+	if series.histogram.maximum != 10 {
+		t.Fatal("maximum not observed")
+	}
+}
+
+func TestStressV2RecordsRemainCompatible(t *testing.T) {
+	v := StressSettings{WriteRPS: 1, DurationSec: 1, WriteConcurrency: 1, PayloadBytes: 64}
+	s := &StressSummary{Protocol: stressProtocolV2, Write: StressOpStats{TargetRPS: 1, Scheduled: 1, Started: 1, Success: 1}, Windows: []StressWindow{}}
+	if err := validateStressRecord(Run{Settings: Settings{Scenario: "stress", Stress: &v}, Stress: s}); err != nil {
+		t.Fatalf("legacy v2: %v", err)
+	}
+	v.SaturateWrite = true
+	v.WriteRPS = 0
+	if err := validateStressRecord(Run{Settings: Settings{Scenario: "stress", Stress: &v}, Stress: s}); err == nil {
+		t.Fatal("legacy v2 accepted saturation")
+	}
+}
+
+func TestStressMaximumNativeGateway(t *testing.T) {
+	store := &fakeRegionalStore{data: map[string][]byte{}}
+	address := fakeGatewayAddress(t, &fakeRegionalGW{region: "a", store: store, partitions: 1})
+	s, err := New("http://localhost:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.gateways = map[string][]regionalGateway{"a": {{Address: address}}}
+	s.run.Topology = &Topology{Ready: true, RoutingMode: routingFixed, PartitionCount: 1, Regions: []RegionStatus{{ID: "a", Role: "master", Partitions: []PartitionStatus{{ID: 0, Replicas: []ReplicaStatus{{ID: "a-s0-n1"}}}}}}}
+	v := StressSettings{SaturateRead: true, SaturateWrite: true, DurationSec: 1, ReadConcurrency: 1, WriteConcurrency: 1, ReadRegions: []string{"a"}, PayloadBytes: 64}
+	s.run.Total = v.planned()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.stress(ctx, v, "test-max-native"); err != nil {
+		t.Fatal(err)
+	}
+	run := s.current()
+	summary := run.Stress
+	if run.Completed != 1000 || run.Total != 1000 || summary.Read.Success == 0 || summary.Write.Success == 0 || summary.Read.Errors != 0 || summary.Write.Errors != 0 {
+		t.Fatalf("progress=%d/%d summary=%+v", run.Completed, run.Total, summary)
+	}
+	if err := validateStressRecord(Run{Settings: Settings{Scenario: "stress", Stress: &v}, Stress: summary}); err != nil {
+		t.Fatal(err)
 	}
 }

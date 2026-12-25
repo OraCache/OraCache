@@ -5,25 +5,26 @@ import type {Run,PhaseWindow,NetworkSettings} from './benchmark';
 import {axisLimit,modes,phaseLabel} from './benchmark-chart-utils';
 import {useI18n} from './i18n';
 import {PhaseEvidence} from './benchmark-phase-evidence';
+import {isMaximum,isTimed} from './benchmark-duration';
 import './benchmark-pulse.css';
 import {StandManager,DatabaseFacts,type HTTPBenchmarkRequest} from './benchmark-stand';
 
-export interface PulseOp{sent:number;success:number;errors:number;late:number;capacity:number;p50_ms?:number;p95_ms?:number;p99_ms?:number}
+export interface PulseOp{sent:number;success:number;errors:number;late:number;capacity:number;planned?:number;scheduled?:number;completed?:number;p50_ms?:number;p95_ms?:number;p99_ms?:number}
 export interface PulseCounts{select:number;update:number;get:number;fill:number;invalidate:number}
 export interface PulseWindow{read:PulseOp;write:PulseOp;ops:PulseCounts;missing:number}
-export interface PulseResult extends PulseWindow{peak_in_flight:number;limit:number;verified_writes:number;pg_updates?:number}
+export interface PulseResult extends PulseWindow{peak_in_flight:number;limit:number;verified_writes:number;pg_updates?:number;offered_ms?:number;duration_ms?:number;latency_method?:string}
 type Phase='direct'|'cold'|'warm';type Filter=Phase|'all';type Quant='p50_ms'|'p95_ms'|'p99_ms';type Source='sql'|'gen'|'cache';
 const seconds=(w:PhaseWindow)=>(w.end_ms-w.start_ms)/1000;
 const rate=(n:number|undefined,s:number)=>n!==undefined&&s>0?n/s:undefined;
-function Dial({label,n,unit,limit,target,write=false}:{label:string;n?:number;unit:string;limit:number;target?:number;write?:boolean}){
+function Dial({label,n,unit,limit,target,maximum=false,write=false}:{label:string;n?:number;unit:string;limit:number;target?:number;maximum?:boolean;write?:boolean}){
  const {locale,t}=useI18n();const id=useId();const ceiling=limit.toLocaleString(locale,{notation:limit>=10000?'compact':'standard',maximumFractionDigits:1});const value=n===undefined?'—':n.toLocaleString(locale,{maximumFractionDigits:n>=100?0:1});const fill=n===undefined?0:Math.min(1,n/Math.max(1,limit));
  // The printed target is a pacing goal, not the end of the instrument.
  const angle=(150.4+239.2*(target??0)/Math.max(1,limit))*Math.PI/180;
  const goalTick=target!==undefined&&target>0&&target<=limit?<line className="goal-tick" x1={62+39*Math.cos(angle)} y1={59.3+39*Math.sin(angle)} x2={62+53*Math.cos(angle)} y2={59.3+53*Math.sin(angle)}/>:null;
- return <div className={'pulse-dial'+(write?' write':'')} role="img" aria-label={label+': '+value+' '+unit+', '+t('scale','шкала')+' 0–'+limit+(target===undefined?'':', '+t('target','цель')+' '+target)} title={t('Scale','Шкала')+': 0–'+limit.toLocaleString(locale)+' '+unit} data-limit={limit} data-value={n} data-op={write?'write':'read'}>
+ return <div className={'pulse-dial'+(write?' write':'')} role="img" aria-label={label+': '+value+' '+unit+', '+t('scale','шкала')+' 0–'+limit+(maximum?', '+t('maximum','максимум'):target===undefined?'':', '+t('target','цель')+' '+target)} title={t('Scale','Шкала')+': 0–'+limit.toLocaleString(locale)+' '+unit} data-limit={limit} data-value={n} data-op={write?'write':'read'}>
  <svg viewBox="0 0 124 98" aria-hidden="true"><defs><linearGradient id={id} x1="0" x2="1" y1="0" y2="1"><stop stopColor="var(--dial-ink)"/><stop offset="1" stopColor="var(--dial-edge)"/></linearGradient></defs>
  <path className="track" d="M22 82 A46 46 0 1 1 102 82"/><path className="arc" d="M22 82 A46 46 0 1 1 102 82" pathLength="100" stroke={'url(#'+id+')'} strokeDasharray={fill*100+' 101'} opacity={fill>0?1:0}/>{goalTick}<text x="20" y="95" textAnchor="middle">0</text><text x="105" y="95" textAnchor="middle">{ceiling}</text></svg>
- <div className="pulse-reading"><b>{value}</b><small>{unit}</small></div><strong>{label}</strong>{target!==undefined&&<span className="pulse-target">{t('target','цель')} {target.toLocaleString(locale)}</span>}</div>
+ <div className="pulse-reading"><b>{value}</b><small>{unit}</small></div><strong>{label}</strong>{maximum?<span className="pulse-target">{t('Maximum','Максимум')}</span>:target!==undefined&&<span className="pulse-target">{t('target','цель')} {target.toLocaleString(locale)}</span>}</div>
 }
 function Node({kind,title,icon,children,action}:{kind:string;title:string;icon:ReactNode;children:ReactNode;action?:ReactNode}){return <article className={'pulse-node '+kind}><h3>{icon}{title}{action}</h3><div className="pulse-pair">{children}</div></article>}
 function dataset(w:PhaseWindow,key:'read'|'write',q:Quant,source?:Source):number|undefined{
@@ -53,7 +54,7 @@ function Chart({run,filter,op,q,source,title,unit}:{run?:Run;filter:Filter;op:'r
  const time=(ms:number)=>formats.time.format(ms/1000);
  const exact=(n:number)=>formats.value.format(n);
  const id=(mode:Phase,key:'read'|'write',p:IntervalSample)=>`${mode}-${key}-${p.start}`;
- const describe=(mode:Phase,key:'read'|'write',p:IntervalSample)=>phaseLabel(mode,t)+' · '+(key==='read'?t('Read','Чтение'):t('Write','Запись'))+' · '+time(p.start)+'–'+time(p.end)+' '+t('s','с')+' · '+title+' '+exact(p.value!)+' '+unit+(p.short?' · '+t('short interval','короткий интервал'):'');
+ const describe=(mode:Phase,key:'read'|'write',p:IntervalSample)=>phaseLabel(mode,t)+' · '+(key==='read'?t('Read','Чтение'):t('Write','Запись'))+' · '+time(p.start)+'–'+time(p.end)+' '+t('s','с')+' · '+title+' '+(run&&isMaximum(run.settings)&&!source?'≈':'')+exact(p.value!)+' '+unit+(p.short?' · '+t('short interval','короткий интервал'):'');
  const samples=lines.flatMap(l=>l.points.flatMap(p=>p.value===undefined?[]:[{...p,mode:l.mode,key:l.key,id:id(l.mode,l.key,p)}])).sort((a,b)=>a.start-b.start||a.end-b.end||modes.indexOf(a.mode)-modes.indexOf(b.mode)||(a.key===b.key?0:a.key==='read'?-1:1));
  const has=samples.length>0,selectedSample=samples.find(p=>p.id===selected);
  const x=(ms:number)=>2+ms/mx*316,y=(value:number)=>94-value/my*92;
@@ -75,7 +76,7 @@ export function PulseDashboard({run,draft,settingsLink,standLocked=false,benchma
  // Prefer the last sealed interval over a 1 ms polling sliver.
  const last=series?.windows.at(live&&series.windows.length>1?-2:-1);
  const agg=live?last?.pulse:result?.pulse;const sec=live&&last?seconds(last):(result?.duration_ms??0)/1000;
- const settings=(run??draft)?.settings;const net=settings?.network;const readTarget=settings?.rate_mode==='unlimited'?undefined:settings?.rps;const writeTarget=settings?.rate_mode==='unlimited'?undefined:settings?.pulse?.write_rps??0;
+ const settings=(run??draft)?.settings;const net=settings?.network;const maximum=!!settings&&isMaximum(settings);const readTarget=settings?.rate_mode==='unlimited'||maximum?undefined:settings?.rps;const writeTarget=settings?.rate_mode==='unlimited'||maximum?undefined:settings?.pulse?.write_rps??0;
  const editLink=(key:'client_rtt_ms'|'cache_rtt_ms'|'db_rtt_ms', label:string)=>{
  const value=networkLocked?net?.[key]:network?.[key]??net?.[key];
  return network&&changeNetwork?<label className="pulse-rtt" title={label}>{label}<input aria-label={label} aria-invalid={!networkLocked&&(value===undefined||!Number.isInteger(value)||value<0||value>200)} type="number" min={0} max={200} step={1} value={value===undefined||Number.isNaN(value)?'':value} disabled={networkLocked} onChange={e=>changeNetwork({...network,[key]:e.target.valueAsNumber})}/><span>{t('ms','мс')}</span></label>:<>+{value??'—'} {t('ms','мс')}</>;
@@ -92,14 +93,14 @@ export function PulseDashboard({run,draft,settingsLink,standLocked=false,benchma
    const history=(run?.series??[]).flatMap(s=>s.windows.map(w=>dataset(w,op,'p95_ms',source)??0));
    return axisLimit(Math.max(1,op==='read'?readTarget??0:writeTarget??0,current??0,...history));
  };
- const readEnabled=settings?.rate_mode==='unlimited'||(settings?.rps??1)>0;
- const writeEnabled=settings?.rate_mode!=='unlimited'&&(settings?.pulse?.write_rps??0)>0;
+ const readEnabled=maximum?!!settings?.pulse?.saturate_read:settings?.rate_mode==='unlimited'||(settings?.rps??1)>0;
+ const writeEnabled=maximum?!!settings?.pulse?.saturate_write:settings?.rate_mode!=='unlimited'&&(settings?.pulse?.write_rps??0)>0;
 
- const stat=result?.pulse??(run?.live?.mode===shown?run?.live?.pulse:undefined);const observed=live?t('Last measured interval','Последний интервал'):shown&&result?t('Recorded phase average','Среднее за этап'):t('Awaiting measurements','Ожидает замера');
- return <section className="pulse-board" aria-label="Pulse Flow"><header className="pulse-bar"><span className="pulse-mark"><Network size={20}/>{t('Topology & load','Топология и нагрузка')}</span><span className="pulse-caption">{observed}{shown?' · '+phaseLabel(shown,t):''}</span>{settingsLink&&<button type="button" className="button" onClick={settingsLink}><SlidersHorizontal size={14}/>{t('Network details','Подробности сети')}</button>}</header>
+ const stat=result?.pulse??(run?.live?.mode===shown?run?.live?.pulse:undefined);const preparing=run?.state==='running'&&run.phase==='warming_db';const finishing=run?.state==='running'&&run.results?.length===3;const observed=preparing?t('Preparing / warming outside timing','Подготовка / прогрев вне замера'):finishing?t('Final verification','Завершающая проверка'):live?t('Last measured interval','Последний интервал'):shown&&result?t('Recorded phase average','Среднее за этап'):t('Awaiting measurements','Ожидает замера');
+ return <section className="pulse-board" aria-label="Pulse Flow"><header className="pulse-bar"><span className="pulse-mark"><Network size={20}/>{t('Topology & load','Топология и нагрузка')}</span><span className="pulse-caption">{observed}{shown&&!preparing&&!finishing?' · '+phaseLabel(shown,t):''}{settings&&isTimed(settings)?` · ${settings.pulse!.duration_sec} ${t('s offered/stage','с подачи/этап')}`:''}</span>{settingsLink&&<button type="button" className="button" onClick={settingsLink}><SlidersHorizontal size={14}/>{t('Network details','Подробности сети')}</button>}</header>
 
  <div className="pulse-map" data-live={live&&moving}><svg className="pulse-wires" viewBox="0 0 1000 300" preserveAspectRatio="none" aria-hidden="true"><path data-traffic={!!agg&&agg.read.sent+agg.write.sent>0} d="M264 150H405"/><path data-traffic={!!complete&&!!m&&m.select+m.update>0} d="M547 150C601 150 596 77 675 77"/><path data-traffic={!!complete&&!!m&&m.get+m.fill+m.invalidate>0} d="M547 150C601 150 596 222 675 222"/></svg>
- <Node kind="generator" title={t('Generator · sent','Генератор · отправлено')} icon={<Zap/>}><Dial label={t('Read','Чтение')} n={getRate} target={readTarget} unit="RPS" limit={scale('gen','read',getRate)}/><Dial label={t('Write','Запись')} n={putRate} target={writeTarget} unit="RPS" limit={scale('gen','write',putRate)} write/></Node>
+ <Node kind="generator" title={t('Generator · sent','Генератор · отправлено')} icon={<Zap/>}><Dial label={t('Read','Чтение')} n={getRate} target={readTarget} maximum={maximum&&readEnabled} unit="RPS" limit={scale('gen','read',getRate)}/><Dial label={t('Write','Запись')} n={putRate} target={writeTarget} maximum={maximum&&writeEnabled} unit="RPS" limit={scale('gen','write',putRate)} write/></Node>
  <div className="pulse-link client">{editLink('client_rtt_ms',t('Client delay','Задержка клиента'))} <ArrowRight/></div><div className="pulse-service"><Database/><b>{t('Profile service','Сервис профилей')}</b></div>
  <div className="pulse-link db">{editLink('db_rtt_ms',t('Database delay','Задержка БД'))} <ArrowRight/></div><div className="pulse-link cache">{editLink('cache_rtt_ms',t('Cache delay','Задержка кэша'))} <ArrowRight/></div>
  <Node kind="pg" title="PostgreSQL" icon={<Database/>} action={configure('db')}><Dial label={t("Read","Чтение")} n={dbRead} unit={t('QPS','SQL/с')} limit={scale('sql','read',dbRead)}/><Dial label={t("Write","Запись")} n={dbWrite} unit={t('QPS','SQL/с')} limit={scale('sql','write',dbWrite)} write/></Node>
@@ -110,6 +111,6 @@ export function PulseDashboard({run,draft,settingsLink,standLocked=false,benchma
  <PhaseEvidence run={run} showRead={readEnabled} showWrite={writeEnabled} filter={filter} setFilter={setFilter}/>
 
  <div className="pulse-chart-tools"><label>{t('Latency','Задержка')} <select value={q} onChange={e=>setQ(e.target.value as Quant)}>{(['p50_ms','p95_ms','p99_ms'] as const).map(k=><option key={k} value={k}>{k.slice(0,3)}</option>)}</select></label><label>{t('Throughput','Нагрузка')} <select value={source} onChange={e=>setSource(e.target.value as Source)}><option value="sql">PostgreSQL · {t('QPS','SQL/с')}</option><option value="gen">{t('Generator','Генератор')} · RPS</option><option value="cache">OraCache · {t('RPC/s','RPC/с')}</option></select></label><small>{writeEnabled&&readEnabled?t('Solid: read · dashed: write','Сплошная: чтение · пунктир: запись'):null}</small></div>
- <div className="pulse-charts" data-dual={readEnabled&&writeEnabled}>{readEnabled&&<Chart run={run} filter={filter} op="read" q={q} title={t('Read latency','Задержка чтения')+' · '+q.slice(0,3)} unit={t('ms','мс')}/>} {writeEnabled&&<Chart run={run} filter={filter} op="write" q={q} title={t('Write latency','Задержка записи')+' · '+q.slice(0,3)} unit={t('ms','мс')}/>}<Chart run={run} filter={filter} op="read" q={q} source={source} title={source==='sql'?t('Database load','Нагрузка на БД'):source==='gen'?t('Requests sent','Отправлено генератором'):t('Cache operations','Операции кэша')} unit={source==='sql'?t('QPS','SQL/с'):source==='gen'?'RPS':t('RPC/s','RPC/с')}/></div>
+ <div className="pulse-charts" data-dual={readEnabled&&writeEnabled}>{readEnabled&&<Chart run={run} filter={filter} op="read" q={q} title={t('Read latency','Задержка чтения')+' · '+(maximum?'≈':'')+q.slice(0,3)} unit={t('ms','мс')}/>} {writeEnabled&&<Chart run={run} filter={filter} op="write" q={q} title={t('Write latency','Задержка записи')+' · '+(maximum?'≈':'')+q.slice(0,3)} unit={t('ms','мс')}/>}<Chart run={run} filter={filter} op="read" q={q} source={source} title={source==='sql'?t('Database load','Нагрузка на БД'):source==='gen'?t('Requests sent','Отправлено генератором'):t('Cache operations','Операции кэша')} unit={source==='sql'?t('QPS','SQL/с'):source==='gen'?'RPS':t('RPC/s','RPC/с')}/></div>
  {stat&&<details className="pulse-notes"><summary>{t('Counter details','Как читать счётчики')}</summary><p>{t('Generator: sent HTTP attempts. SQL and cache operations: confirmed operations attributed to the HTTP response interval. SQL phase totals are checked against pg_stat_statements. Cache writes include fills and invalidations, not user PUTs.','Генератор: отправленные HTTP-запросы. Операции SQL и кэша отнесены к интервалу получения HTTP-ответа; итоги SQL сверены с pg_stat_statements. Запись кэша включает заполнения и инвалидации, а не только пользовательские PUT.')} PUT {stat.ops.fill.toLocaleString(locale)} · DELETE {stat.ops.invalidate.toLocaleString(locale)}.</p></details>}</section></section>
 }

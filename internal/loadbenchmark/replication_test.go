@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,16 +21,20 @@ type fakeRegionalStore struct {
 }
 type fakeRegionalGW struct {
 	pb.UnimplementedCacheGatewayServer
-	region     string
-	store      *fakeRegionalStore
-	wrong      bool
-	wrongRoute bool
-	partitions uint32
-	blockGet   chan struct{}
-	blockOnce  sync.Once
+	region            string
+	store             *fakeRegionalStore
+	wrong             bool
+	wrongRoute        bool
+	oversizedInstance bool
+	partitions        uint32
+	blockGet          chan struct{}
+	blockOnce         sync.Once
 }
 
 func (g *fakeRegionalGW) instance(key string) string {
+	if g.oversizedInstance {
+		return strings.Repeat("x", maxEvidenceIDJSONBytes+1)
+	}
 	if g.partitions == 0 {
 		return ""
 	}
@@ -238,5 +243,104 @@ func TestReplicationStopDuringLastProbe(t *testing.T) {
 	run := svc.current()
 	if run.WriteAck.Success != 1 || run.ReplicationResults[0].Cancelled != 1 || run.ReplicationResults[0].Timeouts != 0 || run.WriteObservations[0].Deliveries[0].State != deliveryCancelled {
 		t.Fatalf("cancellation mislabeled: %+v", run)
+	}
+}
+
+func TestReplicationThousandSequentialWrites(t *testing.T) {
+	store := &fakeRegionalStore{data: map[string][]byte{}}
+	svc, err := New("http://localhost:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.gateways = make(map[string][]regionalGateway)
+	topology := &Topology{Ready: true}
+	for _, region := range []string{"a", "b", "c", "d"} {
+		role := "slave"
+		if region == "a" {
+			role = "master"
+		}
+		topology.Regions = append(topology.Regions, RegionStatus{ID: region, Role: role})
+		svc.gateways[region] = []regionalGateway{{Address: fakeGatewayAddress(t, &fakeRegionalGW{region: region, store: store})}}
+	}
+	svc.run.Topology = topology
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	if err := svc.replicate(ctx, Settings{Requests: maxReplicationRequests + 1}, "too-many"); err == nil {
+		t.Fatal("out-of-bound request accepted")
+	}
+	if err := svc.replicate(ctx, Settings{Requests: maxReplicationRequests}, "thousand"); err != nil {
+		t.Fatal(err)
+	}
+	run := svc.current()
+	if run.Completed != 1000 || run.WriteAck.Success != 1000 || len(run.WriteObservations) != 1000 || len(store.data) != 1000 {
+		t.Fatal("incomplete observation set")
+	}
+	for i, w := range run.WriteObservations {
+		if w.Number != i+1 || !w.AckOK || len(w.Deliveries) != 3 {
+			t.Fatalf("invalid write %d", i+1)
+		}
+		for _, d := range w.Deliveries {
+			if d.State != deliveryConfirmed {
+				t.Fatalf("invalid delivery: %+v", d)
+			}
+		}
+	}
+}
+
+func TestReplicationGlobalDeadlinePreservesPartialThousandWriteTrace(t *testing.T) {
+	store := &fakeRegionalStore{data: map[string][]byte{}}
+	blocked := make(chan struct{})
+	a := fakeGatewayAddress(t, &fakeRegionalGW{region: "region-a", store: store, partitions: 1})
+	b := fakeGatewayAddress(t, &fakeRegionalGW{region: "region-b", store: store, partitions: 1, blockGet: blocked})
+	svc, err := New("http://localhost:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.gateways = map[string][]regionalGateway{"region-a": {{Address: a}}, "region-b": {{Address: b}}}
+	svc.run.Topology = fixedTestTopology(1)
+	// Same parent deadline mechanism as the eighteen-minute run, shortened for this fixture.
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	started := time.Now()
+	err = svc.replicate(ctx, Settings{Requests: maxReplicationRequests}, "deadline")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("global deadline not honored: %v", err)
+	}
+	if time.Since(started) > 2*time.Second {
+		t.Fatal("deadline did not interrupt probe")
+	}
+	select {
+	case <-blocked:
+	default:
+		t.Fatal("fixture never reached delivery probe")
+	}
+	run := svc.current()
+	if run.Completed != 1 || len(run.WriteObservations) != 1 || run.WriteAck.Success != 1 ||
+		run.ReplicationResults[0].Cancelled != 1 || run.WriteObservations[0].Deliveries[0].State != deliveryCancelled {
+		t.Fatalf("partial deadline trace lost or mislabeled: %+v", run)
+	}
+}
+
+func TestReplicationOversizeEvidenceNotRetainedOrConfirmed(t *testing.T) {
+	if boundedEvidenceID(strings.Repeat("x", 159)) || boundedEvidenceID(strings.Repeat("<", 27)) || !boundedEvidenceID(strings.Repeat("x", 158)) {
+		t.Fatal("JSON-size bound ignores quoting/escaping")
+	}
+	store := &fakeRegionalStore{data: map[string][]byte{}}
+	a := fakeGatewayAddress(t, &fakeRegionalGW{region: "a", store: store})
+	b := fakeGatewayAddress(t, &fakeRegionalGW{region: "b", store: store, oversizedInstance: true})
+	svc, err := New("http://localhost:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.gateways = map[string][]regionalGateway{"a": {{Address: a}}, "b": {{Address: b}}}
+	svc.run.Topology = &Topology{Ready: true, Regions: []RegionStatus{{ID: "a", Role: "master"}, {ID: "b", Role: "slave"}}}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := svc.replicate(ctx, Settings{Requests: 1}, "oversize"); err == nil {
+		t.Fatal("oversized evidence reported as verified")
+	}
+	d := svc.current().WriteObservations[0].Deliveries[0]
+	if d.State != deliveryMismatch || d.Reason != "evidence_limit" || d.Instance != "" {
+		t.Fatalf("invalid evidence retained: %+v", d)
 	}
 }

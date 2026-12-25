@@ -55,7 +55,7 @@ func validateJournal(doc journalDocument) error {
 		if errStart != nil || errFinish != nil {
 			return errors.New("benchmark journal contains invalid run timestamps")
 		}
-		if run.Completed < 0 || run.Total < run.Completed || len(run.Results) > 3 || len(run.Series) > 3 || len(run.WriteObservations) > 100 || len(run.NetworkChecks) > 8 {
+		if run.Completed < 0 || run.Total < run.Completed || len(run.Results) > 3 || len(run.Series) > 3 || len(run.WriteObservations) > maxReplicationRequests || len(run.NetworkChecks) > 8 {
 			return errors.New("benchmark journal contains out-of-bounds observations")
 		}
 		for _, series := range run.Series {

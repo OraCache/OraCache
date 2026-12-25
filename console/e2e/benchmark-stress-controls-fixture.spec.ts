@@ -45,6 +45,12 @@ test('native stress exposes a compact keyboard-accessible workload and recoverab
   await expect(form.locator('.stress-planned')).not.toBeVisible();
   await expect(form.getByRole('button',{name:'10 000 / 500',exact:true})).toHaveAttribute('aria-pressed','true');
   if(process.env.STRESS_CONTROLS_SCREENSHOTS)await form.screenshot({path:process.env.STRESS_CONTROLS_SCREENSHOTS+'/stress-compact-ru.png'});
+  await form.getByRole('button',{name:'Максимум GET'}).click();
+  await expect(form.locator('input[name="stress_read_rps"]')).toBeDisabled();
+  await expect(form.getByRole('button',{name:'Максимум GET'})).toHaveAttribute('aria-pressed','true');
+  await form.getByRole('button',{name:'Максимум PUT'}).click();
+  await expect(form.locator('input[name="stress_write_rps"]')).toBeDisabled();
+  await expect(launch).toBeEnabled();
   await form.getByRole('button',{name:'Короткая проверка'}).click();
   await expect(form.getByRole('button',{name:'Короткая проверка'})).toHaveAttribute('aria-pressed','true');
   await expect(form.locator('input[name="stress_read_rps"]')).toHaveValue('200');

@@ -144,3 +144,5 @@
 .stress-advanced-body{display:grid;gap:12px;min-width:0;border-top:1px solid var(--line);padding:10px;}
 .stress-advanced-body .stress-planned{padding:10px 0;border-top:1px solid var(--line);}
 .stress-advanced-body .stress-region-picker[aria-invalid=true]{border:1px solid var(--amber);border-radius:6px;padding:5px;}
+
+.stress-rate-choice{display:grid;min-width:0;gap:4px}.stress-rate-choice .stress-max-toggle{min-height:32px;font-size:12px;padding:4px 8px;white-space:normal}.stress-rate-choice .stress-max-toggle[aria-pressed=true]{border-color:var(--accent);background:var(--accent-wash);font-weight:650}.stress-rate-choice:has(button[aria-pressed=true]) input:disabled{opacity:.55}

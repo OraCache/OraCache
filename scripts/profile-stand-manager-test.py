@@ -96,6 +96,27 @@ class ControllerTest(unittest.TestCase):
             m.validate_benchmark({"scenario":"stress"},m.DEFAULT)
         with self.assertRaises(ValueError):
             m.validate_benchmark({"rps":100000000},m.DEFAULT)
+    def test_timed_benchmark_validation(self):
+        settings={"scenario":"read","requests":300,"rps":10000,"pulse":{"write_rps":2000,"auto_concurrency":True,"duration_sec":60}}
+        self.assertEqual(m.validate_benchmark(settings,m.DEFAULT),settings)
+        self.assertEqual(m.validate_benchmark({**settings,"requests":720000},m.DEFAULT)["requests"],720000)
+        self.assertEqual(m.validate_benchmark({"rps":1,"pulse":{"duration_sec":1}},m.DEFAULT)["rps"],1)
+        self.assertEqual(m.validate_benchmark({"rps":0,"pulse":{"write_rps":1,"duration_sec":1}},m.DEFAULT)["rps"],0)
+        for change in ({"access_pattern":"distinct"},{"rate_mode":"unlimited","rps":0},
+                       {"pulse":{"duration_sec":61}}, {"pulse":{"duration_sec":-1}},
+                       {"pulse":{"duration_sec":True}}, {"pulse":{"duration_sec":1.5}},
+                       {"pulse":{"duration_sec":15},"rps":0}, {"requests":720001}):
+            with self.subTest(change=change),self.assertRaises(ValueError):
+                m.validate_benchmark({**settings,**change},m.DEFAULT)
+        maximum={"rps":0,"pulse":{"duration_sec":15,"saturate_read":True,"saturate_write":True,"auto_concurrency":True}}
+        self.assertEqual(m.validate_benchmark(maximum,m.DEFAULT),maximum)
+        for change in ({"rate_mode":"unlimited"},{"access_pattern":"distinct"},{"rps":1},{"pulse":{"saturate_write":True}},{"pulse":{"duration_sec":1,"saturate_read":True,"write_rps":1}},{"pulse":{"duration_sec":1,"saturate_read":True,"saturate_write":True},"concurrency":1}):
+            with self.subTest(change=change),self.assertRaises(ValueError):
+                m.validate_benchmark({**maximum,**change},m.DEFAULT)
+        # Old API budget validation still applies without the duration.
+        with self.assertRaises(ValueError):
+            m.validate_benchmark({"rps":1000,"requests":5001,"pulse":{"write_rps":0}},m.DEFAULT)
+        self.assertEqual(m.validate_benchmark({"rps":100,"requests":5000,"pulse":{"write_rps":0}},m.DEFAULT)["requests"],5000)
     def test_private_token(self):
         state=Path(self.temp.name)
         token=m.control_token(state)

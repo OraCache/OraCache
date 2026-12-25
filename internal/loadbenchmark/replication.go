@@ -3,6 +3,7 @@ package loadbenchmark
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strconv"
@@ -17,6 +18,8 @@ import (
 )
 
 const (
+	maxReplicationRequests  = 1000
+	maxEvidenceIDJSONBytes  = 160
 	replicationProtocol     = "route-observation-v2"
 	probeInterval           = 20 * time.Millisecond
 	probeDeadline           = 5 * time.Second
@@ -163,10 +166,29 @@ func waitConnected(ctx context.Context, conn *grpc.ClientConn) error {
 	}
 }
 
+// Limit repeated trace evidence, not actual production identifiers or routes.
+// Check length before encoding to avoid allocating for oversized RPC metadata.
+// Never truncate a name and risk falsely identifying a serving node.
+func boundedEvidenceID(id string) bool {
+	if len(id) > maxEvidenceIDJSONBytes {
+		return false
+	}
+	encoded, err := json.Marshal(id)
+	return err == nil && len(encoded) <= maxEvidenceIDJSONBytes
+}
+
 func (s *Service) replicate(ctx context.Context, settings Settings, namespace string) error {
+	if settings.Requests < 1 || settings.Requests > maxReplicationRequests {
+		return fmt.Errorf("replication requests must be 1–%d", maxReplicationRequests)
+	}
 	t := s.current().Topology
 	if t == nil || !t.Ready || len(t.Regions) < 2 {
 		return fmt.Errorf("replication requires at least two ready regions")
+	}
+	for _, r := range t.Regions {
+		if !boundedEvidenceID(r.ID) {
+			return fmt.Errorf("replication region identifier exceeds demo evidence limit")
+		}
 	}
 	plan := ReplicationPlan{Protocol: replicationProtocol, ShardStrategy: "unconstrained", PollIntervalMS: probeInterval.Milliseconds(), SlaveDeadlineMS: probeDeadline.Milliseconds()}
 	if t.RoutingMode == routingFixed {
@@ -225,11 +247,12 @@ func (s *Service) replicate(ctx context.Context, settings Settings, namespace st
 	s.mu.Unlock()
 
 	ack := AckStats{}
-	ackValues := []float64{}
+	ackValues := make([]float64, 0, settings.Requests)
 	results := make([]ReplicationStats, len(slaves))
 	lags := make([][]float64, len(slaves))
 	for i, r := range slaves {
 		results[i].Region = r
+		lags[i] = make([]float64, 0, settings.Requests)
 	}
 	for n := 0; n < settings.Requests; n++ {
 		if ctx.Err() != nil {
@@ -251,7 +274,9 @@ func (s *Service) replicate(ctx context.Context, settings Settings, namespace st
 		cancel()
 		at := time.Now()
 		if e == nil {
-			observation.AckInstance = put.GetServedBy().GetInstance()
+			if boundedEvidenceID(put.GetServedBy().GetInstance()) {
+				observation.AckInstance = put.GetServedBy().GetInstance()
+			}
 			observation.AckRevision = strconv.FormatUint(put.GetRev(), 10)
 		}
 		switch {
@@ -261,6 +286,8 @@ func (s *Service) replicate(ctx context.Context, settings Settings, namespace st
 			observation.AckError = "rpc"
 		case put.GetStatus() != pb.PutStatus_PUT_STATUS_OK:
 			observation.AckError = "status"
+		case !boundedEvidenceID(put.GetServedBy().GetInstance()):
+			observation.AckError = "evidence_limit"
 		case !servedByExpected(t, put.GetServedBy(), master, planned):
 			observation.AckError = "route"
 		}
@@ -288,9 +315,13 @@ func (s *Service) replicate(ctx context.Context, settings Settings, namespace st
 						got, err := clients[region].Get(call, &pb.GetRequest{Key: key, Hints: &pb.RoutingHints{LocalOnly: true, PreferRegion: region}})
 						stop()
 						if err == nil && got.GetStatus() == pb.GetStatus_GET_STATUS_HIT {
-							delivery.Instance = got.GetServedBy().GetInstance()
+							if boundedEvidenceID(got.GetServedBy().GetInstance()) {
+								delivery.Instance = got.GetServedBy().GetInstance()
+							}
 							delivery.Revision = strconv.FormatUint(got.GetRev(), 10)
 							switch {
+							case !boundedEvidenceID(got.GetServedBy().GetInstance()):
+								delivery.Reason = "evidence_limit"
 							case !servedByExpected(t, got.GetServedBy(), region, planned):
 								delivery.Reason = "route"
 							case got.GetRev() != put.GetRev():

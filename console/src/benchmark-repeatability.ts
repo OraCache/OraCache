@@ -1,4 +1,5 @@
 import type { Run,Result } from './benchmark';
+import {durationBounds,expectedOffers,isTimed,isMaximum} from './benchmark-duration';
 import {networkEvidence} from './benchmark-network-evidence';
 import type { BenchmarkTopology } from './benchmark-topology';
 import { modes, phaseLabel, type Phase } from './benchmark-chart-utils';
@@ -13,7 +14,7 @@ const same=(a:unknown,b:unknown)=>JSON.stringify(a)===JSON.stringify(b);
 
 function readPlanProven(run:Run):boolean {
   const p=run.workload_plan;
-  return !!p&&!!p.trace_version&&/^[a-f0-9]{64}$/.test(p.trace_sha256)&&p.requests===run.settings.requests&&
+  return !!p&&!!p.trace_version&&/^[a-f0-9]{64}$/.test(p.trace_sha256)&&p.requests===expectedOffers(run.settings)&&
     p.access_pattern===(run.settings.access_pattern??'hot')&&validCount(p.unique_profiles)&&validCount(p.repeat_requests)&&
     p.unique_profiles+p.repeat_requests===p.requests&&validCount(p.hot_requests)&&p.hot_requests<=p.requests;
 }
@@ -22,8 +23,9 @@ function readPlanProven(run:Run):boolean {
  * Legacy runs with no observed fingerprint/probe protocol remain absolute-only.
  */
 export function sameRequestPlan(a:Run,b:Run):boolean {
-  if(experimentScenario(a)==='stress'||experimentScenario(b)==='stress'||experimentScenario(a)!==experimentScenario(b)||a.settings.requests!==b.settings.requests)return false;
+  if(experimentScenario(a)==='stress'||experimentScenario(b)==='stress'||experimentScenario(a)!==experimentScenario(b))return false;
   if(experimentScenario(a)==='replication'){
+    if(a.settings.requests!==b.settings.requests)return false;
     const p=a.replication_plan,q=b.replication_plan;
     return !!p&&!!q&&!!p.protocol&&!!p.shard_strategy&&p.protocol===q.protocol&&p.shard_strategy===q.shard_strategy&&
       p.poll_interval_ms>0&&p.slave_deadline_ms>0&&p.poll_interval_ms===q.poll_interval_ms&&p.slave_deadline_ms===q.slave_deadline_ms&&
@@ -31,6 +33,8 @@ export function sameRequestPlan(a:Run,b:Run):boolean {
       (p.shard_strategy!=='fixed_round_robin'||(a.topology!==undefined&&b.topology!==undefined&&a.topology.partition_count===b.topology.partition_count));
   }
   const x=a.settings,y=b.settings;
+  if(isMaximum(x)||isMaximum(y)||expectedOffers(x)!==expectedOffers(y)||x.pulse?.duration_sec!==y.pulse?.duration_sec)return false;
+  if(isTimed(x)&&(!/^[a-f0-9]{64}$/.test(a.workload_plan?.operation_plan_sha256??'')||a.workload_plan?.operation_plan_sha256!==b.workload_plan?.operation_plan_sha256))return false;
   return readPlanProven(a)&&readPlanProven(b)&&a.workload_plan!.trace_version===b.workload_plan!.trace_version&&a.workload_plan!.trace_sha256===b.workload_plan!.trace_sha256&&
     (x.profile_count??10000)===(y.profile_count??10000) && !!x.pulse===!!y.pulse && x.pulse?.write_rps===y.pulse?.write_rps && x.pulse?.auto_concurrency===y.pulse?.auto_concurrency && x.view===y.view&&(x.access_pattern??'hot')===(y.access_pattern??'hot')&&x.seed===y.seed&&x.concurrency===y.concurrency&&
     (x.rate_mode??'fixed')===(y.rate_mode??'fixed')&&x.rps===y.rps;
@@ -44,9 +48,13 @@ export function completeReadPhase(r:Result|undefined,n:number):boolean {
 }
 /** Shared gate for the HTTP comparison matrix, detailed charts, history
  * and standalone report. Raw observations remain available when it fails. */
-export type ReadComparisonConstraint='incomplete'|'topology'|'network'|'errors'|'skips'|'counters'|'workload';
+export type ReadComparisonConstraint='maximum'|'incomplete'|'topology'|'network'|'errors'|'skips'|'counters'|'workload';
 export function readComparisonConstraint(run?:Run):ReadComparisonConstraint|undefined {
-  if(!run||experimentScenario(run)!=='read'||run.state!=='done'||run.completed!==run.total||!validCount(run.settings.requests)||run.settings.requests===0)return 'incomplete';
+  if(!run||experimentScenario(run)!=='read'||run.state!=='done'||run.completed!==run.total)return 'incomplete';
+  const maximum=isMaximum(run.settings);
+  const n=expectedOffers(run.settings);if(!maximum&&(n===undefined||!validCount(n)||n===0))return 'incomplete';
+  const timed=isTimed(run.settings),duration=run.settings.pulse?.duration_sec;
+  if(timed&&(run.settings.rate_mode!=='fixed'||!Number.isInteger(duration)||duration!<durationBounds.min||duration!>durationBounds.max))return 'incomplete';
   if(run.topology_status!=='matched')return 'topology';
   const network=networkEvidence(run),rtt=run.settings.network;
   if(network==='failed'||network==='partial'||(network==='legacy'&&rtt&&[rtt.client_rtt_ms,rtt.db_rtt_ms,rtt.cache_rtt_ms].some(x=>x>0)))return 'network';
@@ -59,8 +67,11 @@ export function readComparisonConstraint(run?:Run):ReadComparisonConstraint|unde
     return !validCount(r.db_selects)||r.db_selects!==r.pg_selects||['reset_or_eviction','counter_decreased','counter_inconsistent'].includes(r.pg_work_issue??'')||
       p&&(p.missing!==0||p.ops.select!==r.pg_selects||(p.write.success>0||p.pg_updates!==undefined)&&p.ops.update!==p.pg_updates);
   }))return 'counters';
+  if(maximum)return rows.some(r=>!r.pulse||r.requests===0||r.success===0)?'incomplete':'maximum';
+  if(n===undefined)return 'incomplete';
   const first=rows[0]!;
-  if(rows.some(r=>!completeReadPhase(r,run.settings.requests)||!!r.pulse!==!!run.settings.pulse||
+  if(timed&&rows.some(r=>!r.pulse||(['read','write'] as const).some(op=>{const planned=duration!*(op==='read'?run.settings.rps:run.settings.pulse!.write_rps);const observed=r.pulse![op];return observed.planned!==planned||observed.scheduled!==planned||observed.completed!==planned;})))return 'workload';
+  if(rows.some(r=>!completeReadPhase(r,n)||!!r.pulse!==!!run.settings.pulse||
     (r.pulse?.read.success??r.success)!==(first.pulse?.read.success??first.success)||(r.pulse?.write.success??0)!==(first.pulse?.write.success??0)||
     r.pulse&&(r.pulse.read.success+r.pulse.write.success!==r.success||r.pulse.read.sent!==r.pulse.read.success||r.pulse.write.sent!==r.pulse.write.success||
       [r.pulse.read,r.pulse.write].some(op=>!validCount(op.success)||op.success>0&&(op.p95_ms===undefined||!validMS(op.p95_ms))))))return 'workload';

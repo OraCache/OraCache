@@ -1,4 +1,5 @@
-import {completeEvidence,completeReadPhase} from './benchmark-repeatability';
+import {expectedOffers,isTimed,isMaximum} from './benchmark-duration';
+import {completeEvidence,completeReadPhase,readComparisonConstraint} from './benchmark-repeatability';
 import {networkEvidence} from './benchmark-network-evidence';
 import {NetworkObservationBadge} from './benchmark-network-observations';
 import { TopologyObservationBadge } from './benchmark-topology-observation';
@@ -76,13 +77,13 @@ function RpsGauge({run,starting}:{run?:Run;starting:boolean}) {
         const active=!starting&&run?.state==='running'&&run.phase===mode&&!row.final;
         const final=!starting?row.final:undefined;
         const live=active?row.live:undefined;
-        const broken=final&&!completeReadPhase(final,run?.settings.requests??final.requests);
+        const broken=final&&!completeReadPhase(final,run?(expectedOffers(run.settings)??final.requests):final.requests);
         const partial=run?.state==='cancelled'?run.series?.find(s=>s.mode===mode&&s.partial):undefined;
         const stopped=run?.state==='cancelled' && run.phase===mode && !final;
         const state=broken?'error':final?'measured':active?'active':stopped?'stopped':'waiting';
         const label=broken?t('Errors','Ошибки'):final?t('Measured','Измерено'):active?t('Measuring','Измерение'):stopped?t('Stopped','Остановлен'):t('Pending','Ожидает');
         const count=final?final.requests:live?.completed??partial?.windows.reduce((sum,w)=>sum+w.completed,0);
-        const total=final?.requests??run?.settings.requests;
+        const total=run?expectedOffers(run.settings):final?.requests;
         return <li key={mode} data-state={state}>
           <span className="rps-step-marker" aria-hidden="true">{broken?'!':final?'✓':active?'●':stopped?'■':'○'}</span>
           <strong>{phaseLabel(mode,t)}</strong>
@@ -104,9 +105,9 @@ export function PhasePlot({run,starting=false,network,detailsOnly=false}:{run?:R
   // A failed/cancelled or otherwise invalid terminal run can expose its
   // absolute readings but must not present them as a relative performance win.
   const comparable=!!run&&!!comparing&&(run.state==='done'?completeEvidence(run):
-    run.state==='running'&&!starting&&!run.cancel_requested&&run.topology_status!=='changed'&&run.topology_status!=='unavailable'&&networkEvidence(run)!=='failed'&&
-    completeReadPhase(baseline.final,run.settings.requests)&&run.results?.every(r=>completeReadPhase(r,run.settings.requests))===true&&
-    (comparing.final?completeReadPhase(comparing.final,run.settings.requests):!!comparing.live&&comparing.live.errors===0&&comparing.live.success===comparing.live.completed));
+    run.state==='running'&&!isTimed(run.settings)&&!starting&&!run.cancel_requested&&run.topology_status!=='changed'&&run.topology_status!=='unavailable'&&networkEvidence(run)!=='failed'&&
+    completeReadPhase(baseline.final,expectedOffers(run.settings)??0)&&run.results?.every(r=>completeReadPhase(r,expectedOffers(run.settings)??0))===true&&
+    (comparing.final?completeReadPhase(comparing.final,expectedOffers(run.settings)??0):!!comparing.live&&comparing.live.errors===0&&comparing.live.success===comparing.live.completed));
   const change = (m:Metric) => {
     if (!comparable || !comparing) return undefined;
     const a=plottedValue(m, baseline), b=plottedValue(m, comparing);
@@ -120,7 +121,7 @@ export function PhasePlot({run,starting=false,network,detailsOnly=false}:{run?:R
   const ceiling = metric === 'hits' ? 100 : axisLimit(Math.max(0,...values.map(v=>v??0),...rows.map(r=>metric==='latency' && r.final?.success ? r.final.p99_ms : 0)));
   const phaseProgress = run?.total ? Math.min(100,100*run.completed/run.total) : undefined;
   const hasData = rows.some(r=>r.final || r.live);
-  const status = starting ? t('Starting…','Запуск…') : run?.state==='running'&&run.cancel_requested?t('Stopping…','Остановка…'):run?.state==='cancelled'?t('Run stopped','Прогон остановлен'):run?.phase === 'warming_db' && run.state==='running' ? t('Preparing database','Подготовка базы данных') : run?.state==='done' ? (completeEvidence(run)?t('Comparison complete','Сравнение завершено'):t('Result unverified','Результат не подтверждён')) : run?.state==='error' ? t('Comparison failed','Ошибка сравнения') : run?.state==='running' ? t('Measuring','Идёт измерение') : t('Ready','Готово');
+  const status = starting ? t('Starting…','Запуск…') : run?.state==='running'&&run.cancel_requested?t('Stopping…','Остановка…'):run?.state==='cancelled'?t('Run stopped','Прогон остановлен'):run?.phase === 'warming_db' && run.state==='running' ? t('Preparing database','Подготовка базы данных') : run?.state==='done' ? (readComparisonConstraint(run)==='maximum'?t('Maximum measured · variable volume','Максимум измерен · разный объём'):completeEvidence(run)?t('Comparison complete','Сравнение завершено'):t('Result unverified','Результат не подтверждён')) : run?.state==='error' ? t('Comparison failed','Ошибка сравнения') : run?.state==='running' ? t('Measuring','Идёт измерение') : t('Ready','Готово');
   const single = current?.final ?? current?.live;
   const count = current?.final?.requests ?? current?.live?.completed;
   const unit = metricUnit(metric,t);
@@ -158,7 +159,7 @@ export function PhasePlot({run,starting=false,network,detailsOnly=false}:{run?:R
     {!starting&&hasPG&&<PGWorkPanel results={run?.results??[]}/>}
     {!starting&&<LatencyDistributionPanel results={run?.results??[]}/>}
     {!starting && !!run?.series?.length && <PhaseTimeline series={run.series} metric={metric}/>}
-    {run && run.state!=='idle' && <div className="instrument-config">{run.settings.view==='basic'?t('Basic profile','Базовый профиль'):t('Profile overview','Расширенный профиль')} · {number(locale,run.settings.requests)} {t('requests per phase','запросов за этап')} · {patternName(run.settings.access_pattern,t)} · {run.settings.rate_mode==='unlimited'?t('Unlimited RPS','Без ограничения RPS'):`${t('Target','Цель')} ${number(locale,run.settings.rps)} RPS`} · {number(locale,run.settings.concurrency)} {t('in flight max.','макс. параллельно')} · seed {run.settings.seed} · RTT {Object.values({client:run.settings.network?.client_rtt_ms??0,cache:run.settings.network?.cache_rtt_ms??0,db:run.settings.network?.db_rtt_ms??0}).join(' / ')} {t('ms','мс')}{Object.keys(run.settings.network?.replication_rtt_ms??{}).length>0&&` · ${t('repl RTT','RTT репл.')} ${Object.entries(run.settings.network?.replication_rtt_ms??{}).map(([id,ms])=>id+' '+ms).join(' / ')} ${t('ms','мс')}`}{run.topology&& ` · ${run.topology.regions.length} ${t('regions','регионов')} · ${run.topology.partition_count} ${t('shards per region','шардов/регион')}`} {run.topology&&<TopologyObservationBadge run={run}/>} <NetworkObservationBadge run={run}/></div>}
+    {run && run.state!=='idle' && <div className="instrument-config">{run.settings.view==='basic'?t('Basic profile','Базовый профиль'):t('Profile overview','Расширенный профиль')} · {isTimed(run.settings)?`${run.settings.pulse!.duration_sec} ${t('s offered/stage','с подачи/этап')}${isMaximum(run.settings)?' · '+t('Maximum','Максимум'):' · '+number(locale,expectedOffers(run.settings)??0)+' '+t('planned offers','запросов по плану')}`:`${number(locale,run.settings.requests)} ${t('requests per phase','запросов за этап')}`} · {patternName(run.settings.access_pattern,t)} · {isMaximum(run.settings)?[run.settings.pulse?.saturate_read?'GET':null,run.settings.pulse?.saturate_write?'PUT':null].filter(Boolean).join(' / '):run.settings.rate_mode==='unlimited'?t('Unlimited RPS','Без ограничения RPS'):`${t('Target','Цель')} ${number(locale,run.settings.rps)} RPS`} · {number(locale,run.settings.concurrency)} {t('in flight max.','макс. параллельно')} · seed {run.settings.seed} · RTT {Object.values({client:run.settings.network?.client_rtt_ms??0,cache:run.settings.network?.cache_rtt_ms??0,db:run.settings.network?.db_rtt_ms??0}).join(' / ')} {t('ms','мс')}{Object.keys(run.settings.network?.replication_rtt_ms??{}).length>0&&` · ${t('repl RTT','RTT репл.')} ${Object.entries(run.settings.network?.replication_rtt_ms??{}).map(([id,ms])=>id+' '+ms).join(' / ')} ${t('ms','мс')}`}{run.topology&& ` · ${run.topology.regions.length} ${t('regions','регионов')} · ${run.topology.partition_count} ${t('shards per region','шардов/регион')}`} {run.topology&&<TopologyObservationBadge run={run}/>} <NetworkObservationBadge run={run}/></div>}
     <footer className="instrument-readout"><b>{current?phaseLabel(current.mode,t):t('Phase','Этап')}</b><span>{t('Requests','Запросы')} <strong>{count==null?'—':number(locale,count)}</strong></span><span>HTTP p95 <strong>{single?.success?`${number(locale,single.p95_ms,2)} ${t('ms','мс')}`:'—'}</strong></span><span>RPS <strong>{single?number(locale,single.rps,1):'—'}</strong></span><span>{t('Errors','Ошибки')} <strong>{single?number(locale,single.errors):'—'}</strong></span>{!hasData && <small>{t('No latency measured yet','Задержка ещё не измеряется')}</small>}</footer>
   </section>;
 }

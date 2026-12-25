@@ -3,6 +3,7 @@ import {fileURLToPath} from 'node:url';
 import type {Run,Result,PhaseSeries} from '../src/benchmark';
 import type {BenchmarkTopology} from '../src/benchmark-topology';
 import {demoPresetSettings} from '../src/benchmark-demo-presets';
+import {maximumDraft} from '../src/benchmark-duration';
 import {openAdvanced,selectBenchmarkMode} from './benchmark-controls';
 import type {PulseResult} from '../src/benchmark-pulse';
 
@@ -63,10 +64,15 @@ test('one compact mode selector, honest presets, locking and topology access',as
   await expect(page.locator('.pulse-more')).not.toHaveAttribute('open','');
   await expect(page.locator('.cockpit-details-drawer')).not.toHaveAttribute('open','');
   await expect(preset).toHaveValue('local_overview');
+  const durationField=page.locator('input[name="duration_sec"]');
+  await expect(durationField).toHaveValue('15');
   await preset.selectOption('intense');
-  await expect(page.locator('.demo-short-window')).toBeVisible();
+  await expect(durationField).toHaveValue('15');
+  await page.getByRole('button',{name:'60 секунд',exact:true}).click();
+  await expect(durationField).toHaveValue('60');
+  await expect(preset).toHaveValue('');
   await preset.selectOption('database_wan');
-  await expect(page.locator('.demo-short-window')).toHaveCount(0);
+  await expect(durationField).toHaveValue('15');
   await expect(preset).toHaveValue('database_wan');
   await expect(page.getByRole('spinbutton',{name:'Задержка БД'})).toHaveValue('60');
   await read.fill('101');
@@ -77,7 +83,7 @@ test('one compact mode selector, honest presets, locking and topology access',as
   await expect(page.getByRole('spinbutton',{name:'Задержка БД'})).toHaveValue('0');
   expect(posts).toHaveLength(0);
   await openAdvanced(page);
-  await expect(page.getByLabel('Запросов на каждый этап')).toHaveValue('1000');
+  await expect(page.locator('input[name="requests"]')).toHaveCount(0);
   const feedback=page.locator('#benchmark-launch-feedback');
   await expect(feedback).toBeEmpty();
   await read.fill('0');
@@ -89,7 +95,11 @@ test('one compact mode selector, honest presets, locking and topology access',as
   await read.fill('10001');
   await expect(feedback).toContainText('предел нагрузчика, а не кэша');
   await read.fill('1');
-  await expect(feedback).toContainText('300 с');
+  await durationField.fill('61');
+  await expect(feedback).toContainText('длительность от 1 до 60');
+  await durationField.fill('1');
+  await expect(start).toBeEnabled();
+  await durationField.fill('15');
   await read.fill('200');
   await expect(start).toBeEnabled();
   const seed=page.getByLabel('Номер последовательности запросов');
@@ -119,8 +129,8 @@ test('one compact mode selector, honest presets, locking and topology access',as
   await expect(duration).toHaveAttribute('aria-invalid','true');
   await expect(feedback).toContainText('длительность от 1 до 30');
   await duration.fill('30');
-  await page.locator('input[name="stress_read_rps"]').fill('20000');
-  await expect(feedback).toContainText('Лимит нагрузчика');
+  await page.locator('input[name="stress_read_rps"]').fill('20001');
+  await expect(feedback).toContainText('предел нагрузчика');
   await expect(stressStart).toBeDisabled();
   await page.getByRole('button',{name:'Короткая проверка'}).click();
   await expect(stressStart).toBeEnabled();
@@ -134,9 +144,20 @@ test('one compact mode selector, honest presets, locking and topology access',as
   await expect(read).toBeDisabled();
   await expect(page.getByRole('button',{name:'Остановить прогон'})).toBeEnabled();
   expect(posts).toHaveLength(1);
-  expect(current.settings.pulse).toEqual({auto_concurrency:true,write_rps:0});
+  expect(current.settings.pulse).toEqual({auto_concurrency:true,write_rps:0,duration_sec:15});
+  expect(current.settings.requests).toBe(300);
   current={...current,state:'done',phase:'done'};
   await expect(start).toBeEnabled();
+  await page.getByRole('button',{name:'Максимум',exact:true}).click();
+  await expect(read).toHaveCount(0);await expect(page.locator('input[name="saturate_read"]')).toBeChecked();
+  await page.locator('input[name="saturate_read"]').uncheck();
+  await expect(start).toBeDisabled();await expect(feedback).toContainText('Включите чтение или запись');
+  await page.locator('input[name="saturate_write"]').check();
+  await page.getByRole('button',{name:'30 секунд',exact:true}).click();
+  await expect(durationField).toHaveValue('30');
+  await start.click();await expect(start).toHaveCount(0);
+  expect(posts).toHaveLength(2);expect(current.settings).toMatchObject({requests:0,rps:0,pulse:{duration_sec:30,write_rps:0,saturate_read:false,saturate_write:true}});
+  current={...current,state:'done',phase:'done'};await expect(start).toBeEnabled();
   await page.setViewportSize({width:390,height:844});
   expect(await page.locator('body').evaluate(body=>body.scrollWidth)).toBeLessThanOrEqual(390);
   expect(errors).toEqual([]);
@@ -159,7 +180,7 @@ function mixedPhaseFixture():Run {
     return {mode,requests:100,success:100,errors:0,duration_ms:1000,rps:100,p50_ms:1,p95_ms:999,p99_ms:1000,db_selects:selects,pg_selects:selects,hits:i?80-selects:0,misses:i?selects:0,hit_rate:i?(80-selects)/80:0,pulse};
   });
   const series:PhaseSeries[]=results.map(r=>({mode:r.mode,interval_ms:1000,partial:false,windows:[{start_ms:0,end_ms:1000,completed:100,success:100,errors:0,rps:100,p50_ms:1,p95_ms:r.p95_ms,p99_ms:r.p99_ms,hits:r.hits,misses:r.misses,response_selects:r.pg_selects,pulse:r.pulse}]}));
-  return {id:'phase-fixture-only',state:'done',phase:'done',completed:300,total:300,settings:{...demoPresetSettings('mixed',[]),requests:100},topology:topologyFixture,topology_status:'matched',results,series};
+  return {id:'phase-fixture-only',state:'done',phase:'done',completed:300,total:300,settings:{...demoPresetSettings('mixed',[]),requests:100,rps:80,pulse:{duration_sec:1,auto_concurrency:true,write_rps:20}},topology:topologyFixture,topology_status:'matched',results,series};
 }
 
 test('phase matrix isolates read and write samples and filters all charts by keyboard',async({page})=>{
@@ -318,4 +339,24 @@ test('archived phase matrix keeps full names and linked metrics at narrow actual
   for(const label of await matrix.locator('.phase-row td:nth-child(3) .phase-narrow-label').allTextContents())expect(label).toBe('Записей в БД');
   await expect(matrix.locator('.phase-row.phase-cold td b')).toHaveText(['202 мс','20']);
   expect(errors).toEqual([]);
+});
+
+
+test('maximum HTTP fixture compares observed normalized SQL, never a fixed budget or matched percentage',async({page})=>{
+  await page.addInitScript(()=>localStorage.setItem('oracache-language','ru'));await staticBundle(page);
+  const base=mixedPhaseFixture();const settings=maximumDraft(base.settings,true,true);
+  const results=base.results!.map((r,i)=>{const p=r.pulse!;return {...r,requests:100+i*20,success:100+i*20,pulse:{...p,missing:0,pg_updates:20,ops:{...p.ops,update:20},offered_ms:1000,duration_ms:1120,latency_method:'histogram-upper-bound-v1',read:{...p.read,sent:80+i*20,success:80+i*20},write:{...p.write}}};});
+  const current:Run={...base,settings:{...settings,requests:0},completed:3000,total:3000,results};
+  await page.route('**/api/v1/**',async route=>{expect(route.request().method()).toBe('GET');switch(new URL(route.request().url()).pathname){
+    case '/api/v1/config':return route.fulfill({json:configFixture});case '/api/v1/snapshot':return route.fulfill({json:snapshotFixture()});case '/api/v1/benchmark/runs/current':return route.fulfill({json:current});case '/api/v1/benchmark/runs/history':return route.fulfill({json:[]});case '/api/v1/benchmark/topology':return route.fulfill({json:topologyFixture});default:return route.fulfill({status:404,json:{error:'No fixture data'}});
+  }});
+  await page.goto(fixtureOrigin+'/benchmark');const matrix=page.locator('.phase-evidence');
+  await expect(matrix.getByRole('columnheader',{name:/Чтений БД \/ 100 успешных/})).toBeVisible();
+  await expect(matrix.locator('.phase-row.phase-direct td b')).toHaveText(['11 мс','100']);
+  await expect(matrix.locator('.phase-row.phase-cold td b')).toHaveText(['22 мс','22']);
+  await expect(matrix.locator('.phase-row.phase-warm td b')).toHaveText(['33 мс','0']);
+  await expect(matrix.locator('.phase-change')).toHaveCount(0);
+  await expect(matrix.locator('.phase-basis')).toContainText('оценка верхней границы');
+  await expect(page.locator('.pulse-node.generator .pulse-target')).toHaveText(['Максимум','Максимум']);
+  await page.setViewportSize({width:390,height:844});expect(await page.locator('body').evaluate(el=>el.scrollWidth)).toBeLessThanOrEqual(390);
 });

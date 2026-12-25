@@ -62,20 +62,22 @@ func TestPulseRecorderSeparatesOfferAndCompletionWindows(t *testing.T) {
 	start := time.Unix(100, 0)
 	p := pulseRecorder{
 		mode: "cold", start: start, end: start.Add(2500 * time.Millisecond), peak: 2, limit: 32,
-		events: []pulseEvent{
-			{when: 500 * time.Millisecond, kind: 's'},
-			{when: 600 * time.Millisecond, kind: 's', write: true},
-			{when: 700 * time.Millisecond, kind: 'l', write: true},
-			{when: 800 * time.Millisecond, kind: 'b'},
-			{when: 1100 * time.Millisecond, kind: 'c', latency: 600, source: "miss", observed: true, ops: PulseCounts{Select: 1, Get: 1, Fill: 1}},
-			{when: 1500 * time.Millisecond, kind: 'c', write: true, latency: 900, observed: true, ops: PulseCounts{Update: 1, Invalidate: 1}},
-			{when: 1600 * time.Millisecond, kind: 's'},
-			{when: 2000 * time.Millisecond, kind: 'e'},
-			{when: 2200 * time.Millisecond, kind: 's', write: true},
-			{when: 2400 * time.Millisecond, kind: 'e', write: true, observed: true, ops: PulseCounts{Invalidate: 1}},
-		},
 	}
-	live, series, got, _ := p.snapshot()
+	for _, event := range []pulseEvent{
+		{when: 500 * time.Millisecond, kind: 's'},
+		{when: 600 * time.Millisecond, kind: 's', write: true},
+		{when: 700 * time.Millisecond, kind: 'l', write: true},
+		{when: 800 * time.Millisecond, kind: 'b'},
+		{when: 1100 * time.Millisecond, kind: 'c', latency: 600, source: "miss", observed: true, ops: PulseCounts{Select: 1, Get: 1, Fill: 1}},
+		{when: 1500 * time.Millisecond, kind: 'c', write: true, latency: 900, observed: true, ops: PulseCounts{Update: 1, Invalidate: 1}},
+		{when: 1600 * time.Millisecond, kind: 's'},
+		{when: 2000 * time.Millisecond, kind: 'e'},
+		{when: 2200 * time.Millisecond, kind: 's', write: true},
+		{when: 2400 * time.Millisecond, kind: 'e', write: true, observed: true, ops: PulseCounts{Invalidate: 1}},
+	} {
+		p.record(event)
+	}
+	live, series, got, _ := p.capture().snapshot(true)
 	if series.Partial || len(series.Windows) != 3 || got.Peak != 2 || got.Limit != 32 {
 		t.Fatalf("bad timeline or limits: %+v %+v", series, got)
 	}

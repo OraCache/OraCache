@@ -1,4 +1,5 @@
 import {completeEvidence} from './benchmark-repeatability';
+import {expectedOffers,isTimed} from './benchmark-duration';
 import { RawRunDownload } from './benchmark-export-controls';
 import type { Result, Run } from './benchmark';
 import { Empty, Problem, Table } from './ui';
@@ -47,10 +48,11 @@ export function BenchmarkResults({results,run}:{results:Result[];run?:Run}) {
       {!results.length ? <Empty>{t('No completed phases yet.', 'Пока нет завершённых этапов.')}</Empty> : <div className="benchmark-result-body">
         <Table heads={[t('Metric','Метрика'), ...phases.map(p => p.number + ' · ' + phaseLabel(p.mode, t))]}>
           {([
-            [t('Successful / total', 'Успешные / всего'), (r: Result) => `${fmt(r.success)} / ${fmt(r.requests)}`],
+            [t('Successful / total', 'Успешные / всего'), (r: Result) => `${fmt(r.success)} / ${fmt(run&&isTimed(run.settings)?expectedOffers(run.settings)??r.requests:r.requests)}`],
             [t('HTTP p50 (ms)', 'HTTP p50 (мс)'), (r: Result) => r.success ? fmt(r.p50_ms, 2) : '—'],
             [t('HTTP p95 (ms)', 'HTTP p95 (мс)'), (r: Result) => r.success ? fmt(r.p95_ms, 2) : '—'],
             [t('HTTP p99 (ms)', 'HTTP p99 (мс)'), (r: Result) => r.success ? fmt(r.p99_ms, 2) : '—'],
+            [t('Actual offered interval (ms)', 'Фактическое время подачи (мс)'), (r:Result)=>r.pulse?.offered_ms===undefined?'—':fmt(r.pulse.offered_ms,2)],
             [t('Phase duration (ms)', 'Длительность этапа (мс)'), (r: Result) => fmt(r.duration_ms, 2)],
             [t('Actual requests/s', 'Фактических запросов/с'), (r: Result) => fmt(r.rps, 1)],
             [t('PostgreSQL SELECTs', 'SELECT в PostgreSQL'), (r: Result) => fmt(r.pg_selects)],

@@ -175,3 +175,72 @@ func TestJournalConfigurationHasNoLateFileSideEffect(t *testing.T) {
 		t.Fatal("startup-only configuration wrote a file")
 	}
 }
+
+func TestJournalRetainsEightThousandWriteTraces(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "runs.json")
+	svc := journalService(t, path)
+	for n := 1; n <= maxRunHistory; n++ {
+		run := terminalJournalRun(n)
+		run.Settings.Scenario = "replication"
+		run.Settings.Requests = maxReplicationRequests
+		run.Completed, run.Total = maxReplicationRequests, maxReplicationRequests
+		run.Results, run.Series = nil, nil
+		// Maximum local demo node count: four regions, one shard, RF=3,
+		// two gateways per region. Retain both topology snapshots.
+		topology := &Topology{Ready: true, Revision: 1, PartitionCount: 1, RoutingMode: routingFixed}
+		for region := 0; region < 4; region++ {
+			regionID := fmt.Sprint(region) + strings.Repeat("r", maxEvidenceIDJSONBytes-3)
+			role := "slave"
+			if region == 0 {
+				role = "master"
+			}
+			entry := RegionStatus{ID: regionID, Role: role}
+			for gateway := 0; gateway < 2; gateway++ {
+				entry.Gateways = append(entry.Gateways, GatewayStatus{ID: fmt.Sprint(gateway) + strings.Repeat("g", 158), Address: "127.0.0.1:12345", Ready: true})
+			}
+			part := PartitionStatus{ID: 0, GroupID: strings.Repeat("p", 158)}
+			for replica := 0; replica < 3; replica++ {
+				id := fmt.Sprint(replica) + strings.Repeat("n", 157)
+				nodeRole := "follower"
+				if replica == 0 {
+					part.Leader = id
+					nodeRole = "leader"
+				}
+				part.Replicas = append(part.Replicas, ReplicaStatus{ID: id, Role: nodeRole, Ready: true, Address: "127.0.0.1:12345"})
+			}
+			entry.Partitions = append(entry.Partitions, part)
+			topology.Regions = append(topology.Regions, entry)
+		}
+		run.Topology, run.TopologyEnd = topology, topology
+		for i := 1; i <= maxReplicationRequests; i++ {
+			latency := 1.2345678901234567
+			partition := uint32(i % 4)
+			w := WriteObservation{Number: i, PartitionID: &partition, AckOK: true, AckMS: &latency, AckInstance: strings.Repeat("a", maxEvidenceIDJSONBytes-2), AckRevision: "18446744073709551615"}
+			for j := 1; j <= 3; j++ {
+				w.Deliveries = append(w.Deliveries, DeliveryObservation{Region: fmt.Sprintf("%d", j) + strings.Repeat("r", maxEvidenceIDJSONBytes-3), State: deliveryConfirmed, ObservedMS: &latency, Instance: strings.Repeat("b", maxEvidenceIDJSONBytes-2), Revision: "18446744073709551615", ProbeAttempts: 250})
+			}
+			run.WriteObservations = append(run.WriteObservations, w)
+		}
+		data, err := json.Marshal(run)
+		if err != nil || len(data) >= 2<<20 {
+			t.Fatalf("single demo record exceeds console limit: %d / %v", len(data), err)
+		}
+		svc.run = run
+		svc.rememberRunLocked()
+		if status := svc.journalStorageStatus(); status.Error != "" || status.SavedRuns != n {
+			t.Fatalf("journal status %+v", status)
+		}
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Size() >= maxJournalBytes {
+		t.Fatalf("journal exceeds bound: %v / %v", info, err)
+	}
+	restarted := journalService(t, path)
+	for n := 1; n <= maxRunHistory; n++ {
+		run, ok := restarted.archivedRun(terminalJournalRun(n).ID)
+		if !ok || len(run.WriteObservations) != maxReplicationRequests || run.WriteObservations[999].Number != 1000 {
+			t.Fatal("full trace lost on restart")
+		}
+	}
+	t.Logf("eight full replication traces consume %d bytes", info.Size())
+}

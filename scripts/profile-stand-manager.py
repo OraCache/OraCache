@@ -59,7 +59,6 @@ def validate_benchmark(data, cfg):
         if type(v) is not int or not lo<=v<=hi:
             raise ValueError(f"Invalid benchmark {key}")
         return v
-    n=integer(data,"requests",1000,100,5000)
     integer(data,"concurrency",8,1,32)
     integer(data,"seed",42,-(1<<63),(1<<63)-1)
     if "profile_count" in data and data["profile_count"]!=cfg["profile_count"]:
@@ -69,16 +68,32 @@ def validate_benchmark(data, cfg):
     if rate not in ("fixed","unlimited") or data.get("view","basic") not in ("basic","overview") or data.get("access_pattern","hot") not in ("hot","uniform","distinct"):
         raise ValueError("Invalid benchmark workload or rate mode")
     pulse=data.get("pulse")
+    duration=0
+    write=0
+    saturation=False
     if pulse is not None:
-        if not isinstance(pulse,dict) or set(pulse)-{"write_rps","auto_concurrency"} or type(pulse.get("auto_concurrency",False)) is not bool:
+        if not isinstance(pulse,dict) or set(pulse)-{"write_rps","auto_concurrency","duration_sec","saturate_read","saturate_write"} or any(type(pulse.get(key,False)) is not bool for key in ("auto_concurrency","saturate_read","saturate_write")):
             raise ValueError("Invalid benchmark pulse")
         write=integer(pulse,"write_rps",0,0,2000)
-        if rate=="fixed" and (rps+write==0 or n>300*(rps+write)):
-            raise ValueError("Invalid fixed GET/PUT rate or offer duration")
-        if rate=="unlimited" and (write or pulse.get("auto_concurrency")):
-            raise ValueError("Unlimited is read-only with explicit concurrency")
+        duration=integer(pulse,"duration_sec",0,0,60)
+        saturation=pulse.get("saturate_read",False) or pulse.get("saturate_write",False)
+        if saturation and (not duration or rate!="fixed" or rps or write or data.get("access_pattern","hot")=="distinct" or (pulse.get("saturate_read") and pulse.get("saturate_write") and not pulse.get("auto_concurrency") and data.get("concurrency",8)<2)):
+            raise ValueError("Maximum HTTP mode requires duration, selected streams, no target RPS, repeating workload and enough concurrency")
+        if rate=="unlimited" and (write or pulse.get("auto_concurrency") or duration):
+            raise ValueError("Unlimited is read-only with explicit concurrency and no timed duration")
     elif rate=="fixed" and 0<rps<20:
         raise ValueError("Legacy fixed-rate benchmarks require at least 20 RPS")
+    if duration:
+        # Timed comparisons derive their schedule on the generator side. An
+        # old archived requests count or a client's placeholder is not a cap.
+        integer(data,"requests",0,0,720000)
+        n=duration*(rps+write)
+    else:
+        n=integer(data,"requests",1000,100,5000)
+    if pulse is not None and rate=="fixed" and not saturation and (rps+write==0 or n>300*(rps+write)):
+        raise ValueError("Invalid fixed GET/PUT rate or offer duration")
+    if data.get("access_pattern","hot")=="distinct" and n>cfg["profile_count"]-1:
+        raise ValueError("Distinct profiles require a workload no larger than the dataset (excluding the manual profile)")
     if rate=="unlimited" and rps:
         raise ValueError("Unlimited requires zero RPS")
     network=data.get("network",{})

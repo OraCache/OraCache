@@ -1,3 +1,4 @@
+import {isTimed} from './benchmark-duration';
 import {ArrowRight,Database,GitBranch} from 'lucide-react';
 import {Link} from 'react-router';
 import {useQuery} from './api';
@@ -23,7 +24,7 @@ function EvidenceCard({run}:{run:Run}) {
   const ms=t('ms','мс');
   return <article className="overview-evidence-card" data-scenario={replica?'replication':'read'}>
     <header><span>{replica?<GitBranch size={16} aria-hidden="true"/>:<Database size={16} aria-hidden="true"/>}<strong>{replica?t('Last replication probe','Последняя проверка доставки'):t('Last HTTP comparison','Последний HTTP-замер')}</strong></span><Badge label={run.state} tone={complete?'good':run.state==='error'?'bad':'warn'}/></header>
-    <div className="overview-evidence-meta">{time} · #{run.id!.slice(0,8)}{!replica&&' · '+(run.settings.view==='basic'?t('Basic','Базовый'):t('Overview','Расширенный'))+' · '+run.settings.requests+' × 3'}{!replica&&net&&` · RTT ${net.client_rtt_ms}/${net.cache_rtt_ms}/${net.db_rtt_ms} ${ms}`}</div>
+    <div className="overview-evidence-meta">{time} · #{run.id!.slice(0,8)}{!replica&&' · '+(run.settings.view==='basic'?t('Basic','Базовый'):t('Overview','Расширенный'))+' · '+(isTimed(run.settings)?run.settings.pulse!.duration_sec+' '+t('s','с'):run.settings.requests)+' × 3'}{!replica&&net&&` · RTT ${net.client_rtt_ms}/${net.cache_rtt_ms}/${net.db_rtt_ms} ${ms}`}</div>
     {!replica?<div className="overview-evidence-metrics">
       <div><small>{t('HTTP p95 · direct / warm','HTTP p95 · БД / прогретый кэш')}</small><strong>{fmt(direct?.success?direct.p95_ms:undefined)} <i aria-hidden="true">{complete?'→':'/'}</i> {fmt(warm?.success?warm.p95_ms:undefined)} <small>{ms}</small></strong></div>
       <div><small>{t('SQL SELECT · direct / warm','SQL SELECT · БД / прогретый кэш')}</small><strong>{fmt(direct?.pg_selects,0)} <i aria-hidden="true">{complete?'→':'/'}</i> {fmt(warm?.pg_selects,0)}</strong></div>

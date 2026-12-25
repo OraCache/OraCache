@@ -60,7 +60,7 @@ func (s Settings) defaults() (Settings, error) {
 	if s.Scenario == "" {
 		s.Scenario = "read"
 	}
-	if s.Pulse != nil && (s.Scenario != "read" || s.Pulse.WriteRPS < 0 || s.Pulse.WriteRPS > 2000 || (s.RateMode == rateUnlimited && (s.Pulse.WriteRPS != 0 || s.Pulse.Auto))) {
+	if s.Pulse != nil && (s.Scenario != "read" || s.Pulse.WriteRPS < 0 || s.Pulse.WriteRPS > 2000 || (s.RateMode == rateUnlimited && (s.Pulse.WriteRPS != 0 || s.Pulse.Auto || s.Pulse.DurationSec != 0))) {
 		return Settings{}, errors.New("pulse requires HTTP mode and write RPS 0–2000; unlimited is read-only with explicit concurrency")
 	}
 	if s.Scenario == "stress" {
@@ -89,7 +89,7 @@ func (s Settings) defaults() (Settings, error) {
 	}
 	switch s.RateMode {
 	case rateFixed:
-		if s.Pulse != nil && s.RPS == 0 && s.Pulse.WriteRPS == 0 {
+		if s.Pulse != nil && !s.Pulse.saturated() && s.RPS == 0 && s.Pulse.WriteRPS == 0 {
 			return Settings{}, errors.New("set a positive read or write target for fixed-rate mode")
 		}
 		if s.RPS == 0 && s.Pulse == nil {
@@ -128,26 +128,56 @@ func (s Settings) defaults() (Settings, error) {
 	if s.Concurrency < 1 || s.Concurrency > 32 {
 		return Settings{}, errors.New("concurrency must be 1–32")
 	}
-	if s.Scenario == "replication" && (s.Requests < 1 || s.Requests > 100) {
-		return Settings{}, errors.New("replication requests must be 1–100")
+	if s.Scenario == "replication" && (s.Requests < 1 || s.Requests > maxReplicationRequests) {
+		return Settings{}, errors.New("replication requests must be 1–1000")
 	}
-	if s.Scenario == "read" && (s.Requests < 100 || s.Requests > 5000) {
+	if s.Pulse != nil && s.Pulse.saturated() {
+		if s.Pulse.DurationSec < 1 || s.Pulse.DurationSec > 60 || s.RateMode != rateFixed || s.RPS != 0 || s.Pulse.WriteRPS != 0 || s.AccessPattern == patternDistinct {
+			return Settings{}, errors.New("saturated HTTP requires duration_sec 1–60, zero targets, fixed mode and a repeatable access pattern")
+		}
+		if s.Pulse.SaturateRead && s.Pulse.SaturateWrite && !s.Pulse.Auto && s.Concurrency < 2 {
+			return Settings{}, errors.New("combined saturated HTTP requires at least two simultaneous requests")
+		}
+		s.Requests = 0 // there is no predetermined offer count in saturation
+	} else if s.Pulse != nil && s.Pulse.DurationSec != 0 {
+		if s.Pulse.DurationSec < 1 || s.Pulse.DurationSec > 60 || s.RateMode != rateFixed {
+			return Settings{}, errors.New("timed pulse requires fixed rate and duration_sec 1–60")
+		}
+		// Duration is the source of truth in this protocol. The old Requests
+		// field is retained as the exact number of scheduled offers per phase.
+		s.Requests = s.Pulse.DurationSec * (s.RPS + s.Pulse.WriteRPS)
+		if s.Requests < 1 || s.Requests > 720000 {
+			return Settings{}, errors.New("timed pulse plans at most 720000 offers per phase")
+		}
+	} else if s.Scenario == "read" && (s.Requests < 100 || s.Requests > 5000) {
 		return Settings{}, errors.New("read requests must be 100–5000")
 	}
-	if s.Pulse != nil && s.RateMode != rateUnlimited && s.Requests > 300*(s.RPS+s.Pulse.WriteRPS) {
+	if s.Pulse != nil && s.Pulse.DurationSec == 0 && s.RateMode != rateUnlimited && s.Requests > 300*(s.RPS+s.Pulse.WriteRPS) {
 		return Settings{}, errors.New("maximum pulse offer duration is 300 seconds per phase")
+	}
+	if s.Scenario == "read" && s.AccessPattern == patternDistinct {
+		population := s.ProfileCount - firstBenchmarkProfile + 1
+		if s.ProfileCount == 0 {
+			population = lastBenchmarkProfile - firstBenchmarkProfile + 1
+		}
+		if s.Requests > population {
+			return Settings{}, fmt.Errorf("distinct access requires at most %d planned offers for this dataset", max(0, population))
+		}
 	}
 	return s, nil
 }
 
 func trace(s Settings) []int {
 	r := mathrand.New(mathrand.NewPCG(uint64(s.Seed), 0x9e3779b97f4a7c15))
-	ids := make([]int, s.Requests)
 	last := s.ProfileCount
 	if last == 0 {
 		last = lastBenchmarkProfile
 	}
 	population := last - firstBenchmarkProfile + 1
+	if population <= 0 || s.Requests < 0 || (s.AccessPattern == patternDistinct && s.Requests > population) {
+		return nil
+	}
+	ids := make([]int, s.Requests)
 	switch s.AccessPattern {
 	case patternDistinct:
 		// Choose without replacement; the bounded 5k requests fit 9,999 IDs.
@@ -162,7 +192,9 @@ func trace(s Settings) []int {
 	default:
 		// Preserve the original hot-set trace exactly, including its PRNG calls.
 		for i := range ids {
-			if r.IntN(10) < 8 {
+			if population <= hotPopulation {
+				ids[i] = firstBenchmarkProfile + r.IntN(population)
+			} else if r.IntN(10) < 8 {
 				ids[i] = firstBenchmarkProfile + r.IntN(hotPopulation)
 			} else {
 				ids[i] = firstBenchmarkProfile + hotPopulation + r.IntN(population-hotPopulation)
@@ -176,6 +208,8 @@ func trace(s Settings) []int {
 // The ordered sequence digest excludes the random cache namespace so the
 // same seed and pattern can be compared without claiming identical shard placement.
 type WorkloadPlan struct {
+	// SaturationPool marks an ordered reusable ring, never a fixed offer count.
+	SaturationPool bool          `json:"saturation_pool,omitempty"`
 	PlanSHA256     string        `json:"operation_plan_sha256,omitempty"`
 	PlannedReads   int           `json:"planned_reads,omitempty"`
 	PlannedWrites  int           `json:"planned_writes,omitempty"`
@@ -390,19 +424,17 @@ func (s *Service) current() Run {
 	}
 	var capture *pulseRecorder
 	if p := s.pulse; p != nil {
-		c := *p
-		c.events = append([]pulseEvent(nil), p.events...)
-		if c.end.IsZero() {
-			c.end = time.Now()
-		}
-		capture = &c
+		capture = p.capture()
 	}
 	s.mu.Unlock()
 	if capture != nil {
-		live, series, _, _ := capture.snapshot()
+		live, series, _, _ := capture.snapshot(false)
 		series.Partial = true
 		out.Live = &live
 		out.Series = append(out.Series, series)
+		if capture.approximate && live.Pulse.OfferedMS != nil {
+			out.Completed = min(out.Total, out.Completed+int(*live.Pulse.OfferedMS))
+		}
 	}
 	// Sorting outside the mutex prevents UI reads from delaying measured requests.
 	if out.Live != nil && out.Live.Pulse == nil {
@@ -477,7 +509,11 @@ func (s *Service) finish(err error) {
 		s.run.Series = append(s.run.Series, phaseSeries(p.mode, p.observations, end.Sub(p.started), true))
 	}
 	if s.pulse != nil {
-		_, s.run.Series = s.pulse.live(s.run.Series)
+		live, series := s.pulse.live(s.run.Series)
+		s.run.Series = series
+		if s.pulse.approximate && live.Pulse.OfferedMS != nil {
+			s.run.Completed = min(s.run.Total, s.run.Completed+int(*live.Pulse.OfferedMS))
+		}
 		s.pulse = nil
 	}
 	s.run.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
@@ -497,13 +533,22 @@ func (s *Service) start(ctx context.Context, settings Settings) (Run, bool) {
 	var ids, warmIDs []int
 	var plan *WorkloadPlan
 	if settings.Scenario == "read" {
-		ids = trace(settings)
+		pool := settings
+		saturated := settings.Pulse != nil && settings.Pulse.saturated()
+		if saturated {
+			pool.Requests = 10000
+		}
+		ids = trace(pool)
 		warmIDs = unique(ids)
 		summary := workloadPlan(settings.AccessPattern, ids, warmIDs)
-		if settings.Pulse != nil {
+		if saturated {
+			summary.TraceVersion = "pcg-profile-id-ring-v1"
+			summary.SaturationPool = true
+		} else if settings.Pulse != nil {
 			h := sha256.New()
 			var raw [13]byte
-			for _, o := range pulsePlan(settings, ids) {
+			cursor := newPulseCursor(settings, ids)
+			for o, ok := cursor.next(); ok; o, ok = cursor.next() {
 				if o.write {
 					raw[0] = 1
 					summary.PlannedWrites++
@@ -536,6 +581,9 @@ func (s *Service) start(ctx context.Context, settings Settings) (Run, bool) {
 	}
 	if settings.Pulse != nil {
 		s.run.Total = 3 * settings.Requests
+		if settings.Pulse.saturated() {
+			s.run.Total = 3 * settings.Pulse.DurationSec * 1000
+		}
 	}
 	s.done = make(chan struct{})
 	runCtx, cancel := context.WithTimeout(ctx, 18*time.Minute)
@@ -898,6 +946,7 @@ func (s *Service) Handler(root context.Context) http.Handler {
 			reply(w, 400, map[string]string{"error": "invalid settings JSON"})
 			return
 		}
+		settings.ProfileCount = s.profileCount
 		settings, err := settings.defaults()
 		if err != nil {
 			reply(w, 400, map[string]string{"error": err.Error()})
