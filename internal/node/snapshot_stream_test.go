@@ -31,7 +31,7 @@ import (
 // the metadata-only message and the first bytes of the image through, then
 // stalls the body. It records what really went over HTTP.
 type streamGate struct {
-	observeRefusal   bool
+	truncate         atomic.Bool
 	stallFirst       bool          // a first attempt stalls until its context ends
 	release          chan struct{} // releases stalled bodies
 	stalled          chan struct{} // closed when the first body stalls
@@ -95,13 +95,13 @@ func (t gatingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 }
 
 type httpMember struct {
-	commitCap atomic.Uint64
-	refused   atomic.Bool
-	isolated  atomic.Bool
-	inst      *shardraft.Instance
-	store     *store.Store
-	srv       *httptest.Server
-	run       func()
+	commitCap   atomic.Uint64
+	interrupted atomic.Bool
+	isolated    atomic.Bool
+	inst        *shardraft.Instance
+	store       *store.Store
+	srv         *httptest.Server
+	run         func()
 }
 
 // A learner/follower that missed the log catches up over real localhost HTTP
@@ -313,11 +313,12 @@ func streamMembers(t *testing.T, g *streamGate, sendTimeout time.Duration, confi
 				}
 				r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(data)), int64(len(data))
 			}
-			if r.Header.Get("X-Oracache-Raft-Snapshot") != "" && g.observeRefusal {
+			if r.Header.Get("X-Oracache-Raft-Snapshot") != "" && g.truncate.Load() {
+				r.Body = io.NopCloser(io.LimitReader(r.Body, 4096))
 				rr := httptest.NewRecorder()
 				handler.ServeHTTP(rr, r)
-				if strings.Contains(rr.Body.String(), "waiting for another voter") {
-					m.refused.Store(true)
+				if strings.Contains(rr.Body.String(), "invalid snapshot image") {
+					m.interrupted.Store(true)
 				}
 				w.WriteHeader(rr.Code)
 				return
@@ -343,15 +344,19 @@ func streamMembers(t *testing.T, g *streamGate, sendTimeout time.Duration, confi
 }
 
 func TestStreamRecoveryRequestsImageFromNewLeaderWithFullLog(t *testing.T) {
-	runStreamFailover(t, false)
+	runStreamFailover(t, false, false)
 }
 
 func TestStreamRecoveryKeepsArenaWhenSuccessorOnlyHasLog(t *testing.T) {
-	runStreamFailover(t, true)
+	runStreamFailover(t, true, false)
 }
 
-func runStreamFailover(t *testing.T, lagCommit bool) {
-	g := &streamGate{release: make(chan struct{}), stalled: make(chan struct{}), observeRefusal: lagCommit}
+func TestStreamRecoveryRetriesWithoutSpareVoter(t *testing.T) {
+	runStreamFailover(t, true, true)
+}
+
+func runStreamFailover(t *testing.T, lagCommit, stopSuccessor bool) {
+	g := &streamGate{release: make(chan struct{}), stalled: make(chan struct{})}
 	members := streamMembers(t, g, 300*time.Millisecond, func(i int, c *shardraft.Config) {
 		c.StreamRecovery = true
 		c.ReadMode = shardraft.Local
@@ -408,13 +413,31 @@ func runStreamFailover(t *testing.T, lagCommit bool) {
 	if b.inst.Status().SnapshotIndex != 0 {
 		t.Fatal("successor lost full history")
 	}
+	if stopSuccessor {
+		b.inst.Close()
+	}
+	g.truncate.Store(lagCommit)
 	c.isolated.Store(false)
 	if lagCommit {
 		close(g.release)
 		released = true
-		waitFor(t, "refusal before release", c.refused.Load)
+		waitFor(t, "interrupted staged import", c.interrupted.Load)
+		runtime.GC()
 		if b.inst.Status().AppliedIndex > c.inst.Status().LastIndex || c.inst.Status().Recovering || oldArena.Value() == nil {
 			t.Fatal("expected the original arena and a successor with uncommitted entries")
+		}
+		if string(c.store.Peek("existing", seed).Version.Data) != "before" || len(c.store.Versions("15")) != 0 {
+			t.Fatal("partial import changed the live store")
+		}
+		if stopSuccessor {
+			g.truncate.Store(false)
+			waitFor(t, "snapshot without successor", func() bool {
+				return c.inst.Status().Ready && c.inst.Status().SnapshotIndex == a.inst.Status().SnapshotIndex &&
+					reflect.DeepEqual(c.store.Versions("15"), a.store.Versions("15"))
+			})
+			tail := put(a, "tail", "after")
+			waitFor(t, "tail after retry", func() bool { return string(c.store.Peek("tail", tail).Version.Data) == "after" })
+			return
 		}
 		a.inst.Close()
 		waitFor(t, "successor commits via intact voter", func() bool {

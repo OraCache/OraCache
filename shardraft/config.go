@@ -87,7 +87,8 @@ type Config struct {
 	// PartitionCount optionally validates the keys of protected proposals.
 	// Zero delegates validation to the caller, which can use dynamic routing.
 	PartitionCount uint32
-	// StreamRecovery releases the follower arena before decoding a newer snapshot.
+	// StreamRecovery allows early arena release. RF3 may retain both arenas
+	// until installation if another voter has not reported sufficient progress.
 	// Requires a streaming transport and a machine supporting ReleaseForRestore.
 	StreamRecovery bool
 	// SnapshotEntries triggers an in-memory checkpoint and log compaction.

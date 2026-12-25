@@ -85,7 +85,7 @@ func main() {
 	flag.DurationVar(&cfg.RequestTimeout, "raft-request-timeout", 0, "timeout for Raft requests including membership changes (0: default 5s)")
 	cfg.RetainEntries = flag.Uint64("retain-entries", shardraft.DefaultRetainEntries, "applied Raft entries to retain after compaction")
 	flag.Uint64Var(&cfg.CompactEntries, "compact-entries", 0, "checkpoint threshold including retained entries; replaces snapshot-entries")
-	storage := flag.String("snapshot-storage", "memory", "incoming Raft snapshots: memory or stream (release old arena before restore; bucket routing only)")
+	storage := flag.String("snapshot-storage", "memory", "incoming Raft snapshots: memory or stream (release old arena early when safe; bucket routing only)")
 	flag.Uint64Var(&cfg.SnapshotEntries, "snapshot-entries", 0, "applied entries between snapshots (0: default)")
 	flag.DurationVar(&cfg.SnapshotSendTimeout, "raft-snapshot-timeout", 0, "timeout for sending a Raft snapshot (0: use the normal Raft send timeout)")
 	flag.Func("replication-target-region", "enable outgoing replication to this region (repeat for every target)", func(region string) error {

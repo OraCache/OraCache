@@ -378,7 +378,7 @@ func (n *Instance) Run(ctx context.Context) (runErr error) {
 			// The placeholder was validated by ReceiveSnapshot. Raft decides whether
 			// it is accepted; only then does the next Ready carry it for restore.
 			n.staged = &s
-			if n.recovering && !n.validStream(s.msg) {
+			if n.cfg.StreamRecovery && !n.validStream(s.msg) {
 				continue
 			}
 			if !n.known.Load().(map[uint64]bool)[s.msg.From] {

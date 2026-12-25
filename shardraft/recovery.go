@@ -100,12 +100,11 @@ func (n *Instance) beginStream(m raftpb.Message) error {
 	if len(n.sendingImage) != 0 {
 		return unavailable("outgoing snapshot still pins the arena")
 	}
-	// In RF3 the other voter must already be able to supply a replacement.
-	// A replicated but unapplied log is not enough: after election its no-op
-	// would need our append ACK, which is fenced until the snapshot arrives.
+	// Without proof the other voter can supply an image, stage alongside
+	// the intact arena: its election no-op may still need our append ACK.
 	cs := m.Snapshot.Metadata.ConfState
 	if slices.Contains(cs.Voters, m.To) && len(cs.Voters) == 3 && m.Commit <= n.lastIndex {
-		return unavailable("waiting for another voter to apply past the local log")
+		return nil
 	}
 	n.recovering = true
 	n.publish(true, "")
