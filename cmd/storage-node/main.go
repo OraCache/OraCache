@@ -71,11 +71,12 @@ func main() {
 	flag.StringVar(&cfg.BootstrapManifest, "bootstrap-manifest", "", "local manifest for a partitioned snapshot bundle")
 	flag.StringVar(&cfg.BootstrapGeneration, "bootstrap-generation", "", "expected generation of the partitioned snapshot bundle")
 	flag.Var(&peers, "peer", "group member id,node-id,client-address,raft-url (repeat for every member, including this one)")
+	flag.BoolVar(&cfg.Bidi, "storage-bidi", false, "accept internal Gateway GET/PUT streams")
 	flag.StringVar(&cfg.GRPCAddr, "grpc-listen", "127.0.0.1:28091", "client gRPC listen address")
 	flag.StringVar(&cfg.RaftAddr, "raft-listen", "127.0.0.1:28191", "Raft HTTP transport listen address")
 	flag.StringVar(&cfg.CPAddr, "cp-addr", "", "Control Plane gRPC address; empty disables heartbeats")
 	flag.DurationVar(&cfg.HeartbeatInterval, "heartbeat-interval", 0, "CP heartbeat interval (zero follows the Control Plane hint)")
-	flag.StringVar(&readMode, "read-mode", "linearizable", "linearizable (leader ReadIndex) or local (possibly stale)")
+	flag.StringVar(&readMode, "read-mode", "linearizable", "linearizable (leader ReadIndex), leader-local (possibly stale, including routed bucket Get), or local (any ready replica)")
 	flag.IntVar(&cfg.Store.MaxVersions, "max-versions", 0, "versions kept per key (0: store default)")
 	flag.Int64Var(&cfg.Store.MaxBytes, "max-bytes", 0, "store budget in bytes (0: 1280 MiB)")
 	flag.IntVar(&cfg.TTLBufferCapacity, "ttl-buffer-capacity", 0, "maximum distinct keys in the TTL read observation buffer (0: default 4096)")
@@ -128,6 +129,8 @@ func main() {
 	switch readMode {
 	case "linearizable":
 		cfg.ReadMode = shardraft.Linearizable
+	case "leader-local":
+		cfg.ReadMode = shardraft.LeaderLocal
 	case "local":
 		cfg.ReadMode = shardraft.Local
 	default:
