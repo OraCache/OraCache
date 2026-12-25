@@ -66,6 +66,10 @@ func (p *pipeClient) receive() {
 	}
 }
 
+type pipeRouteKey struct{}
+
+var replyChannels = sync.Pool{New: func() any { return make(chan *bidi.Reply, 1) }}
+
 var errPipeClosed = status.Error(codes.Unavailable, "storage stream interrupted")
 
 func (p *pipeClient) send(ctx context.Context, x *bidi.Request) error {
@@ -106,19 +110,19 @@ func (p *pipeClient) send(ctx context.Context, x *bidi.Request) error {
 
 func (p *pipeClient) call(ctx context.Context, x *bidi.Request) (*bidi.Reply, error) {
 	md, _ := metadata.FromOutgoingContext(ctx)
-	switch v := md.Get("oracache-route-bin"); len(v) {
-	case 0:
-	case 1:
+	x.Route, _ = ctx.Value(pipeRouteKey{}).([]byte)
+	if v := md.Get("oracache-route-bin"); len(v) != 0 {
+		if len(v) != 1 || x.Route != nil {
+			return nil, status.Error(codes.InvalidArgument, "multiple routes")
+		}
 		x.Route = []byte(v[0])
-	default:
-		return nil, status.Error(codes.InvalidArgument, "multiple routes")
 	}
-	ch := make(chan *bidi.Reply, 1)
 	p.mu.Lock()
 	if len(p.pending) >= p.limit {
 		p.mu.Unlock()
 		return nil, status.Error(codes.ResourceExhausted, "storage stream full")
 	}
+	ch := replyChannels.Get().(chan *bidi.Reply)
 	p.seq++
 	x.Id = p.seq
 	p.pending[x.Id] = ch
@@ -139,6 +143,8 @@ func (p *pipeClient) call(ctx context.Context, x *bidi.Request) (*bidi.Reply, er
 		}
 		return nil, errPipeClosed
 	case y := <-ch:
+		// receive removed the ID before its only send. Cancellation alone cannot guarantee an empty channel.
+		replyChannels.Put(ch)
 		if y.Code != 0 {
 			return nil, status.FromProto(&spb.Status{Code: y.Code, Message: y.Message, Details: y.Details}).Err()
 		}

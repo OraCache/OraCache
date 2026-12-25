@@ -164,8 +164,12 @@ func (f *Forwarder) forward(ctx context.Context, partition uint32, mode routeMod
 	}
 
 	// Timeout is a hard cap: the earlier of the caller's deadline and Timeout wins.
-	ctx, cancelAll := context.WithTimeout(ctx, orDefault(f.Timeout, 10*time.Second))
-	defer cancelAll()
+	timeout := orDefault(f.Timeout, 10*time.Second)
+	if d, ok := ctx.Deadline(); !ok || time.Until(d) > timeout {
+		var cancelAll context.CancelFunc
+		ctx, cancelAll = context.WithTimeout(ctx, timeout)
+		defer cancelAll()
+	}
 	attempts, attemptTimeout, backoff := orDefault(f.MaxAttempts, 12), orDefault(f.AttemptTimeout, 3*time.Second), orDefault(f.Backoff, 150*time.Millisecond)
 
 	var (
@@ -277,7 +281,12 @@ func (f *Forwarder) forwardKey(parent context.Context, key string, write, localO
 			if err != nil {
 				return err
 			}
-			attempt = metadata.AppendToOutgoingContext(ctx, "oracache-route-bin", string(encoded))
+			if f.Bidi && f.Dial == nil && (op == "get" || op == "put") {
+				// The shared stream carries the route in each request, not in gRPC headers.
+				attempt = context.WithValue(ctx, pipeRouteKey{}, encoded)
+			} else {
+				attempt = metadata.AppendToOutgoingContext(ctx, "oracache-route-bin", string(encoded))
+			}
 		}
 		safeToReroute := true
 		err = f.forward(attempt, p, mode, localOnly, op, func(ctx context.Context, c pb.CacheGatewayClient, node Leader) error {
