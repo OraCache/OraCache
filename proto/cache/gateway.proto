@@ -101,6 +101,7 @@ message GetResponse {
   google.protobuf.Timestamp hard_expires_at = 6;
 
   ServedBy served_by = 7;
+  optional int64 version = 8;   // версия данных при HIT, если она известна; не токен CAS
 }
 
 // ============================================================
@@ -121,19 +122,24 @@ message PutRequest {
   // Use 1..128 UTF-8 bytes to identify one mutation in the master Partition's
   // Raft Group. Use the same key and mutation on retry. Omit for a plain write.
   optional string idempotency_key = 5;
+
+  // Версия данных из источника, например счётчик обновлений строки в БД.
+  // Ноль — явная версия. Для CAS отдельно передавайте expected_rev из Get.latest_rev.
+  optional int64 version = 6;
 }
 
 enum PutStatus {
   PUT_STATUS_UNSPECIFIED = 0;
   PUT_STATUS_OK = 1;            // записано, rev — назначенный номер
-  PUT_STATUS_CONFLICT = 2;      // expected_rev не совпал: кто-то записал раньше
+  PUT_STATUS_CONFLICT = 2;      // не совпал expected_rev или конфликт версий данных
   PUT_STATUS_TOO_LARGE = 3;     // data больше 10 КБ
+  PUT_STATUS_IGNORED = 4;
 }
 
 message PutResponse {
   PutStatus status = 1;
-  uint64 rev = 2;               // при OK — номер новой версии;
-                                // при CONFLICT — текущий latest_rev
+  uint64 rev = 2;               // при OK — ревизия принятого значения, включая повтор;
+                                // при CONFLICT или IGNORED — текущая внутренняя ревизия
   ServedBy served_by = 3;
 
   // УТОЧНИТЬ: ответ приходит после записи в локальный регион, а во второй

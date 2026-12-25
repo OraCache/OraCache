@@ -85,17 +85,21 @@ type machine struct {
 	nextPage, totalPages uint32
 }
 
-// StoreConfig reports effective limits, including defaults resolved by Store.
+// StoreConfig reports effective limits and version policy, including defaults resolved by Store.
 func StoreConfig(c store.Config) *spb.StoreConfig {
-	return &spb.StoreConfig{MaxBytes: c.MaxBytes, MaxVersions: int64(c.MaxVersions), MaxValueBytes: int64(c.MaxValueBytes)}
+	return &spb.StoreConfig{
+		MaxBytes: c.MaxBytes, MaxVersions: int64(c.MaxVersions), MaxValueBytes: int64(c.MaxValueBytes),
+		StaleVersionPolicy: string(c.StaleVersionPolicy),
+	}
 }
 
-// Peers must apply the same limits and accept the same replication source
+// Peers must agree on limits, version policy and replication source
 // after an election, including while a bucket transfer waits for evictions.
 func (m *machine) RaftConfig() string {
 	c := m.data.Config()
-	config := fmt.Sprintf("sharding/v6 %q %q %q %q %q %d %d %d %d %d %d %d",
-		m.shard, m.region, m.master, m.target, m.sourceGroupID, c.MaxBytes, c.MaxVersions, c.MaxValueBytes, m.limit, m.ttlMillis, m.receiptLimit, m.initial)
+	config := fmt.Sprintf("sharding/v7 %q %q %q %q %q %q %d %d %d %d %d %d %d",
+		m.shard, m.region, m.master, m.target, m.sourceGroupID, c.StaleVersionPolicy,
+		c.MaxBytes, c.MaxVersions, c.MaxValueBytes, m.limit, m.ttlMillis, m.receiptLimit, m.initial)
 	if m.bucketBytes != DefaultBucketOutboxBytes {
 		config += fmt.Sprintf(" bucket-outbox-bytes=%d", m.bucketBytes)
 	}
@@ -202,6 +206,7 @@ func (m *machine) get(route *spb.Route, r *pb.GetRequest, borrow bool) (*pb.GetR
 	res := &pb.GetResponse{Rev: v.Version.Rev, Data: v.Version.Data, LatestRev: v.LatestRev, Status: pb.GetStatus_GET_STATUS_MISS}
 	switch v.Status {
 	case store.GetHit:
+		res.Version = v.Version.Timestamp
 		m.reads.Record(r.Key, v.Version.Rev)
 		res.Status = pb.GetStatus_GET_STATUS_HIT
 	case store.GetVersionNotFound:
@@ -301,7 +306,7 @@ func (m *machine) ApplyBucket(c *spb.Command) (*spb.Result, error) {
 	var events []*spb.Event
 	out := &spb.Result{}
 	if put := c.GetPut(); put != nil {
-		res, err := b.data.PutPlanned(key, put.Data, put.ExpectedRev, c.ExpiresAtUnixMs, func(p store.PutPlan) error {
+		res, err := b.data.PutVersionedPlanned(key, put.Data, put.ExpectedRev, put.Version, c.ExpiresAtUnixMs, func(p store.PutPlan) error {
 			events = appendWrite(nil, put, p)
 			return m.admit(appendEvictions(events, p.OnImport))
 		})
@@ -334,13 +339,15 @@ func (m *machine) ApplyBucket(c *spb.Command) (*spb.Result, error) {
 
 func appendWrite(events []*spb.Event, put *pb.PutRequest, p store.PutPlan) []*spb.Event {
 	return append(appendEvictions(events, p.Evicted), &spb.Event{
-		Key: put.Key, Data: put.Data, Rev: p.Rev, Retained: uint32(p.Retained), ExpiresAtUnixMs: p.ExpiresAt,
+		Key: put.Key, Data: put.Data, Rev: p.Rev, Version: p.Timestamp, Retained: uint32(p.Retained), ExpiresAtUnixMs: p.ExpiresAt,
 	})
 }
 
 func putResponse(res store.PutResult) *pb.PutResponse {
 	out := &pb.PutResponse{Rev: res.Rev, Status: pb.PutStatus_PUT_STATUS_OK}
 	switch res.Status {
+	case store.PutIgnored:
+		out.Status = pb.PutStatus_PUT_STATUS_IGNORED
 	case store.PutConflict:
 		out.Status = pb.PutStatus_PUT_STATUS_CONFLICT
 	case store.PutTooLarge:
@@ -405,7 +412,8 @@ func (m *machine) replay(b *bucket, id uint32, batch *spb.EventBatch) ([]*spb.Ev
 	changes := make([]store.ReplicaChange, len(events))
 	for i, e := range events {
 		changes[i] = store.ReplicaChange{
-			Key: e.Key, Version: store.Version{Rev: e.Rev, Data: e.Data}, Retained: e.Retained, Delete: e.Delete, ExpiresAt: e.ExpiresAtUnixMs,
+			Key: e.Key, Version: store.Version{Rev: e.Rev, Data: e.Data, Timestamp: e.Version},
+			Retained: e.Retained, Delete: e.Delete, ExpiresAt: e.ExpiresAtUnixMs,
 		}
 	}
 	if err := b.data.ApplyReplicaBatch(changes); err != nil {

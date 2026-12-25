@@ -379,7 +379,7 @@ func TestPutAdmissionPreservesStateOnRejection(t *testing.T) {
 }
 
 func TestBatchProjectsImportOnlyForFinalLRU(t *testing.T) {
-	cfg := Config{MaxBytes: 400, MaxValueBytes: 180, MaxVersions: 1}
+	cfg := Config{MaxBytes: 400 + 2*timestampBytes, MaxValueBytes: 180, MaxVersions: 1}
 	s, incoming := newStore(t, cfg), newStore(t, cfg)
 	put(t, s, "a", "1", nil)
 	put(t, s, "b", "2", nil)

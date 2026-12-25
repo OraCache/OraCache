@@ -371,7 +371,8 @@ func TestCrossRegionReplicationEvictsKeysWithLargerDestination(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	a, b := newRegionGroup(t, ctx), newRegionGroup(t, ctx)
-	a.storeConfig = store.Config{MaxVersions: 1, MaxBytes: 420, MaxValueBytes: 256}
+	// Three small versioned entries fit; a large one leaves room for just one small entry.
+	a.storeConfig = store.Config{MaxVersions: 1, MaxBytes: 500, MaxValueBytes: 256}
 	cpListener := storageListen(t)
 	cpStore := statestore.NewMemory()
 	config := &cpconfig.Config{Revision: 1, PartitionCount: 1, Regions: []cpconfig.Region{{ID: "a", Role: cpconfig.RegionRoleMaster}, {ID: "b", Role: cpconfig.RegionRoleSlave}}}
@@ -454,7 +455,7 @@ func TestCrossRegionReadsRefreshTTLAndLRUAcrossLeaderChange(t *testing.T) {
 	a.storeConfig = store.Config{
 		MaxVersions:   2,
 		MaxValueBytes: 16,
-		MaxBytes:      300,
+		MaxBytes:      384, // Three versions and two watermarks fit, but not a third key.
 	}
 	b.storeConfig = a.storeConfig
 	cpListener := storageListen(t)

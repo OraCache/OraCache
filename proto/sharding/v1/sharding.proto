@@ -125,6 +125,7 @@ message Event {
   // Number of versions retained by the source after a Put.
   uint32 retained = 7;
   int64 expires_at_unix_ms = 8;
+  optional int64 version = 9;
 }
 
 message Ack {
@@ -254,4 +255,5 @@ message StoreConfig {
   int64 max_bytes = 1;
   int64 max_versions = 2;
   int64 max_value_bytes = 3;
+  string stale_version_policy = 4;
 }

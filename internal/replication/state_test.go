@@ -80,7 +80,11 @@ func TestStateQueueOwnsEventsAndChecksSequence(t *testing.T) {
 		t.Fatal(err)
 	}
 	payload := []byte("first")
-	s.Enqueue("k", pb.Mutation_MUTATION_PUT, 1, payload)
+	version := int64(0)
+	if err := s.EnqueuePut("k", 1, payload, &version, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	version = 1
 	payload[0] = 'X'
 	entry, err := s.Peek("b")
 	if err != nil {
@@ -88,6 +92,10 @@ func TestStateQueueOwnsEventsAndChecksSequence(t *testing.T) {
 	}
 	entry.Id, entry.Key = 99, "changed"
 	entry.Versions[0].Data[0] = 'Y'
+	if v := entry.Versions[0].Version; v == nil || *v != 0 {
+		t.Fatal("lost explicit version zero", entry)
+	}
+	*entry.Versions[0].Version = 2
 	if err := s.Acknowledge("b", 2, 0); status.Code(err) != codes.FailedPrecondition {
 		t.Fatal(err)
 	}
@@ -102,6 +110,10 @@ func TestStateQueueOwnsEventsAndChecksSequence(t *testing.T) {
 	restored, err := s.Restored(data)
 	if err != nil {
 		t.Fatal(err)
+	}
+	entry, err = restored.Peek("b")
+	if err != nil || entry.Versions[0].Version == nil || *entry.Versions[0].Version != 0 {
+		t.Fatal("checkpoint did not preserve the original source version", entry, err)
 	}
 	if err := restored.Acknowledge("b", 1, 0); err != nil {
 		t.Fatal(err)
@@ -421,7 +433,7 @@ func TestEnqueuePutIsAtomicOnAdmissionFailure(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := s.EnqueuePut("new", 1, nil, tt.evicted, nil); status.Code(err) != tt.code {
+			if err := s.EnqueuePut("new", 1, nil, nil, tt.evicted, nil); status.Code(err) != tt.code {
 				t.Fatalf("EnqueuePut returned %v, want %v", err, tt.code)
 			}
 			after, err := s.Checkpoint()

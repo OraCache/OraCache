@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strconv"
 
 	"github.com/OraCache/oracache/internal/partition"
 )
@@ -24,7 +25,8 @@ const bucketCheckpointFormat = 5
 // Each base64 string adds at most 4*n/3 + 8/3 bytes inside its quotes.
 // Key metadata costs up to 94 bytes including TTL and CAS, a version's at most 39 (20-digit
 // revision, quotes and comma), or 41 with null. These fit in 3/2 of the
-// 64 and 32 bytes already charged to Store. The header fits in 256 bytes.
+// 64 and 32 bytes already charged to Store. Each optional timestamp or
+// watermark costs at most 35 bytes (charged 24). The header fits in 256 bytes.
 func (s *Store) MaxBucketCheckpointBytes() int64 {
 	const header = 256
 	n := s.cfg.MaxBytes
@@ -44,15 +46,17 @@ type checkpoint struct {
 }
 
 type checkpointKey struct {
-	Key       string              `json:"key"`
-	Versions  []checkpointVersion `json:"versions"`
-	LatestRev uint64              `json:"latest_rev"`
-	ExpiresAt int64               `json:"expires_at"`
+	MaxVersion *int64              `json:"max_version,omitempty"`
+	Key        string              `json:"key"`
+	Versions   []checkpointVersion `json:"versions"`
+	LatestRev  uint64              `json:"latest_rev"`
+	ExpiresAt  int64               `json:"expires_at"`
 }
 
 type checkpointVersion struct {
-	Rev  uint64 `json:"rev"`
-	Data []byte `json:"data"`
+	Timestamp *int64 `json:"version,omitempty"`
+	Rev       uint64 `json:"rev"`
+	Data      []byte `json:"data"`
 }
 
 // Each size includes a trailing comma. The last version's comma replaces
@@ -61,6 +65,9 @@ func versionBytes(v stored) int64 {
 	n := len(`{"rev":0,"data":},`)
 	for rev := v.Rev; rev >= 10; rev /= 10 {
 		n++
+	}
+	if v.Timestamp != nil {
+		n += len(`,"version":`) + len(strconv.FormatInt(*v.Timestamp, 10))
 	}
 	size := v.dataLen()
 	if size == 0 {
@@ -71,6 +78,9 @@ func versionBytes(v stored) int64 {
 
 func (e *entry) checkpointSize() int64 {
 	n := int64(len(`{"key":"","versions":[],"latest_rev":0,"expires_at":0}`) + base64.StdEncoding.EncodedLen(len(e.key)))
+	if e.maxVersion != nil {
+		n += int64(len(`,"max_version":`) + len(strconv.FormatInt(*e.maxVersion, 10)))
+	}
 	if len(e.versions) == 0 {
 		n++
 	} // No version comma to reuse.
@@ -130,10 +140,11 @@ func (s *Store) captureSubset(keep func(string) bool, limit int64, format int) (
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	type frozenKey struct {
-		key       string
-		versions  []stored
-		latestRev uint64
-		expiresAt int64
+		maxVersion *int64
+		key        string
+		versions   []stored
+		latestRev  uint64
+		expiresAt  int64
 	}
 	header, err := json.Marshal(checkpoint{Format: format, Config: s.cfg, Seq: s.seq, Keys: []checkpointKey{}})
 	if err != nil {
@@ -142,7 +153,8 @@ func (s *Store) captureSubset(keep func(string) bool, limit int64, format int) (
 	size := int64(len(header))
 	var keys []frozenKey
 	if keep == nil {
-		size += s.used + s.used/3
+		used := s.used + s.tombstoneBytes
+		size += used + used/2
 		keys = make([]frozenKey, 0, len(s.entries))
 	}
 	if size > limit {
@@ -162,7 +174,7 @@ func (s *Store) captureSubset(keep func(string) bool, limit int64, format int) (
 				return false
 			}
 		}
-		keys = append(keys, frozenKey{e.key, e.versions, e.latestRev, e.expiresAt})
+		keys = append(keys, frozenKey{e.maxVersion, e.key, e.versions, e.latestRev, e.expiresAt})
 		return true
 	})
 	if size > limit {
@@ -183,13 +195,13 @@ func (s *Store) captureSubset(keep func(string) bool, limit int64, format int) (
 			}
 			versions = versions[:0]
 			for _, v := range k.versions {
-				versions = append(versions, checkpointVersion{Rev: v.Rev, Data: v.ref.data()})
+				versions = append(versions, checkpointVersion{Timestamp: v.Timestamp, Rev: v.Rev, Data: v.ref.data()})
 			}
 			key := k.key
 			if format == bucketCheckpointFormat {
 				key = base64.StdEncoding.EncodeToString([]byte(key))
 			}
-			data, err := json.Marshal(checkpointKey{Key: key, Versions: versions, LatestRev: k.latestRev, ExpiresAt: k.expiresAt})
+			data, err := json.Marshal(checkpointKey{MaxVersion: k.maxVersion, Key: key, Versions: versions, LatestRev: k.latestRev, ExpiresAt: k.expiresAt})
 			if err != nil {
 				return err
 			}
@@ -256,9 +268,9 @@ func (s *Store) WriteCheckpoint(w io.Writer) error {
 }
 
 func checkpointEntry(e *entry) checkpointKey {
-	k := checkpointKey{Key: e.key, LatestRev: e.latestRev, Versions: make([]checkpointVersion, len(e.versions)), ExpiresAt: e.expiresAt}
+	k := checkpointKey{MaxVersion: e.maxVersion, Key: e.key, LatestRev: e.latestRev, Versions: make([]checkpointVersion, len(e.versions)), ExpiresAt: e.expiresAt}
 	for i, v := range e.versions {
-		k.Versions[i] = checkpointVersion{Rev: v.Rev, Data: v.ref.data()}
+		k.Versions[i] = checkpointVersion{Timestamp: v.Timestamp, Rev: v.Rev, Data: v.ref.data()}
 	}
 	return k
 }
@@ -324,6 +336,9 @@ func (s *Store) restoreImage(data []byte, mode checkpointRestoreMode, target *sn
 	if c.Format < 1 || c.Format > bucketCheckpointFormat {
 		return fmt.Errorf("store: unsupported checkpoint format %d", c.Format)
 	}
+	if c.Config.StaleVersionPolicy == "" {
+		c.Config.StaleVersionPolicy = s.cfg.StaleVersionPolicy
+	}
 	if mode == importReplicationSnapshot {
 		if err := c.Config.validate(); err != nil {
 			return fmt.Errorf("store: invalid replication snapshot config: %w", err)
@@ -360,44 +375,57 @@ func (s *Store) restoreImage(data []byte, mode checkpointRestoreMode, target *sn
 				k.Key,
 			)
 		}
-		e := &entry{key: k.Key, expiresAt: k.ExpiresAt}
+		e := &entry{key: k.Key, expiresAt: k.ExpiresAt, maxVersion: k.MaxVersion}
 		first := max(0, len(k.Versions)-s.cfg.MaxVersions)
-		var prev uint64
+		var latest uint64
+		seen := make(map[uint64]bool)
 		for versionIndex, v := range k.Versions {
-			if v.Rev <= prev || v.Rev > c.Seq || len(v.Data) > c.Config.MaxValueBytes || int64(len(k.Key))+int64(len(v.Data))+recordHeader > maxRecord {
+			if v.Rev == 0 || seen[v.Rev] || v.Rev > c.Seq || len(v.Data) > c.Config.MaxValueBytes || int64(len(k.Key))+int64(len(v.Data))+recordHeader > maxRecord {
 				return fmt.Errorf("store: checkpoint entry %d has an invalid version", i+1)
 			}
-			prev = v.Rev
+			if v.Timestamp != nil && (k.MaxVersion == nil || *v.Timestamp > *k.MaxVersion) {
+				return fmt.Errorf("store: invalid checkpoint timestamp")
+			}
+			if versionIndex > 0 {
+				prev := k.Versions[versionIndex-1]
+				if !ordered(prev.Rev, prev.Timestamp, v.Rev, v.Timestamp) {
+					return fmt.Errorf("store: unordered checkpoint history")
+				}
+			}
+			seen[v.Rev] = true
+			latest = max(latest, v.Rev)
 			if versionIndex < first {
-				trimmedBytes += int64(versionOverhead + len(v.Data))
+				trimmedBytes += versionSize(len(v.Data), v.Timestamp)
 				continue
 			}
 			if len(v.Data) > s.cfg.MaxValueBytes {
 				return fmt.Errorf("store: checkpoint entry %d exceeds the receiver's value limit", i+1)
 			}
-			e.versions = append(e.versions, stored{Rev: v.Rev, ref: st.arena.add(k.Key, v.Rev, v.Data)})
+			e.versions = append(e.versions, stored{Timestamp: v.Timestamp, Rev: v.Rev, ref: st.arena.add(k.Key, v.Rev, v.Data)})
 		}
 		if c.Format < checkpointFormat {
-			k.LatestRev = prev
+			k.LatestRev = latest
 		}
-		if k.LatestRev == 0 || k.LatestRev < prev || k.LatestRev > c.Seq {
+		if k.LatestRev == 0 && (k.MaxVersion == nil || k.ExpiresAt != 0) || k.LatestRev < latest || k.LatestRev > c.Seq {
 			return fmt.Errorf("store: checkpoint entry %d has an invalid latest revision", i+1)
 		}
 		e.latestRev = k.LatestRev
 		e.size = e.computeSize()
-		used += e.size
+		if e.latestRev != 0 {
+			used += e.size
+		}
 		front = append(front, e)
 		st.entries[k.Key] = e
 	}
-	sourceBytes := used + trimmedBytes
+	st.setOrder(front)
+	sourceBytes := used + trimmedBytes + st.tombstoneBytes
 	if mode != restoreLocalReplica &&
 		sourceBytes > c.Config.MaxBytes &&
-		!(!bucket && target == nil && len(st.entries) == 1 && len(c.Keys[0].Versions) <= 1) {
+		!(!bucket && target == nil && len(st.entries) == 1 && len(c.Keys[0].Versions) <= 1 && c.Keys[0].MaxVersion == nil) {
 		return fmt.Errorf("store: checkpoint uses %d bytes, over the %d limit", sourceBytes, c.Config.MaxBytes)
 	}
 
 	st.used = used
-	st.setOrder(front)
 	return s.install(c.Seq, st, staged, allowEviction)
 }
 

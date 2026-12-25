@@ -19,6 +19,7 @@ import (
 	cpb "github.com/OraCache/oracache/gen/controlplane/v1"
 	"github.com/OraCache/oracache/internal/node"
 	"github.com/OraCache/oracache/internal/partition"
+	"github.com/OraCache/oracache/internal/store"
 	"github.com/OraCache/oracache/shardraft"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -64,7 +65,7 @@ func main() {
 	var peers peerFlags
 	var cfg node.Config
 	registerShardID(flag.CommandLine, &cfg.ShardID)
-	var readMode string
+	var readMode, staleVersionPolicy string
 	flag.StringVar(&cfg.NodeID, "node-id", "", "Control Plane node ID, e.g. node-1")
 	flag.StringVar(&cfg.Region, "region", "region-a", "region ID")
 	flag.StringVar(&cfg.GroupID, "group-id", "region-a/shard-0/poc-1", "Raft group incarnation ID; identical on all members")
@@ -83,6 +84,7 @@ func main() {
 	flag.DurationVar(&cfg.HeartbeatInterval, "heartbeat-interval", 0, "CP heartbeat interval (zero follows the Control Plane hint)")
 	flag.StringVar(&readMode, "read-mode", "linearizable", "linearizable (leader ReadIndex), leader-local (possibly stale, including routed bucket Get), or local (any ready replica)")
 	flag.IntVar(&cfg.Store.MaxVersions, "max-versions", 0, "versions kept per key (0: store default)")
+	flag.StringVar(&staleVersionPolicy, "stale-version-policy", string(store.RejectStale), "IGNORE_STALE, REJECT_STALE or KEEP_HISTORY (same on all Raft members)")
 	flag.Int64Var(&cfg.Store.MaxBytes, "max-bytes", 0, "store budget in bytes (0: 1280 MiB)")
 	flag.IntVar(&cfg.TTLBufferCapacity, "ttl-buffer-capacity", 0, "maximum distinct keys in the TTL read observation buffer (0: default 4096)")
 	flag.DurationVar(&cfg.TTL, "ttl", 0, "sliding key TTL in the master region (defaults to "+node.DefaultTTL.String()+")")
@@ -131,6 +133,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "unknown -snapshot-storage")
 		os.Exit(2)
 	}
+	cfg.Store.StaleVersionPolicy = store.StaleVersionPolicy(staleVersionPolicy)
 	switch readMode {
 	case "linearizable":
 		cfg.ReadMode = shardraft.Linearizable

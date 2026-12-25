@@ -50,7 +50,7 @@ func drainReplication(t *testing.T, source, target *StateMachine) []string {
 }
 
 func TestReplicationIncludesAcknowledgedEvictionsAfterRestore(t *testing.T) {
-	cfg := store.Config{MaxVersions: 1, MaxBytes: 420, MaxValueBytes: 256}
+	cfg := store.Config{MaxVersions: 1, MaxBytes: 500, MaxValueBytes: 256}
 	source := replicationMachineWithStore(t, true, 10, cfg)
 	// The receiver has more memory: its own LRU cannot hide missing eviction events.
 	target := replicationMachine(t, false, 10)
@@ -84,7 +84,7 @@ func TestReplicationIncludesAcknowledgedEvictionsAfterRestore(t *testing.T) {
 }
 
 func TestEvictingPutTriggersSnapshotWhenBatchExceedsOutboxLimit(t *testing.T) {
-	cfg := store.Config{MaxVersions: 1, MaxBytes: 420, MaxValueBytes: 256}
+	cfg := store.Config{MaxVersions: 1, MaxBytes: 500, MaxValueBytes: 256}
 	source := replicationMachineWithStore(t, true, 3, cfg)
 	target := replicationMachine(t, false, 10)
 	for _, key := range []string{"a", "b", "c"} {
@@ -109,7 +109,7 @@ func TestEvictingPutTriggersSnapshotWhenBatchExceedsOutboxLimit(t *testing.T) {
 }
 
 func TestDelayedEvictionCannotEraseRecreatedKey(t *testing.T) {
-	source := replicationMachineWithStore(t, true, 10, store.Config{MaxValueBytes: 16, MaxBytes: 128})
+	source := replicationMachineWithStore(t, true, 10, store.Config{MaxValueBytes: 16, MaxBytes: 176})
 	target := replicationMachine(t, false, 10)
 	putReplicationKey(t, source, "key", []byte("old"))
 	drainReplication(t, source, target)
@@ -153,7 +153,7 @@ func TestReplicationDropsEvictedVersions(t *testing.T) {
 		retained int
 	}{
 		{name: "version limit", cfg: store.Config{MaxVersions: 2}, retained: 2},
-		{name: "memory limit", cfg: store.Config{MaxBytes: 160, MaxValueBytes: 64}, retained: 1},
+		{name: "memory limit", cfg: store.Config{MaxBytes: 208, MaxValueBytes: 64}, retained: 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			source := replicationMachineWithStore(t, true, 10, tt.cfg)

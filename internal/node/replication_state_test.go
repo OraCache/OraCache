@@ -117,7 +117,7 @@ func TestOutboxOverflowOnlyCountsSuccessfulChanges(t *testing.T) {
 func TestReplicatedMutationsReproduceEviction(t *testing.T) {
 	ctx := context.Background()
 	m := replicationMachine(t, true, 10)
-	cfg := store.Config{MaxValueBytes: 16, MaxBytes: 128}
+	cfg := store.Config{MaxValueBytes: 16, MaxBytes: 176}
 	s, err := store.New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -307,6 +307,61 @@ func TestReceiverDeduplicationDeletionAndCheckpoint(t *testing.T) {
 	}
 	if restored.s.Peek("k", 0).LatestRev != 55 || hasPending(t, restored) {
 		t.Fatal("incoming generated outbox or changed revision")
+	}
+}
+
+func TestReplicationCarriesDataVersionsAndDeletedWatermark(t *testing.T) {
+	ctx := t.Context()
+	source := replicationMachine(t, true, 10)
+	receiver := replicationMachine(t, false, 10)
+	newest, older := int64(100), int64(50)
+	config := source.s.Config()
+	config.StaleVersionPolicy = store.KeepHistory
+	var err error
+	source.s, err = store.New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, request := range []*pb.PutRequest{
+		{Key: "k", Data: []byte("head"), Version: &newest},
+		{Key: "k", Data: []byte("history"), Version: &older},
+	} {
+		if response, err := source.Put(ctx, request); err != nil || response.GetStatus() != pb.PutStatus_PUT_STATUS_OK {
+			t.Fatal(response, err)
+		}
+	}
+	for expected := uint64(1); expected <= 3; expected++ {
+		if expected == 3 {
+			if result, err := source.Delete(ctx, &pb.DeleteRequest{Key: "k"}); err != nil || result.GetStatus() != pb.DeleteStatus_DELETE_STATUS_DELETED {
+				t.Fatal(result, err)
+			}
+		}
+		out, err := source.ReadOutbox(&rpb.ReadOutboxRequest{TargetRegion: "b"})
+		if err != nil || out.GetEntry().GetId() != expected {
+			t.Fatal(out, err)
+		}
+		if expected < 3 {
+			want := []int64{newest, older}[expected-1]
+			if len(out.Entry.Versions) != 1 || out.Entry.Versions[0].GetVersion() != want {
+				t.Fatalf("expected immutable version %d: %v", want, out)
+			}
+		}
+		request := incoming(expected)
+		request.Entry = out.Entry
+		if _, err := receiver.Replicate(request); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := source.AckOutbox(&rpb.AckOutboxRequest{TargetRegion: "b", Id: expected}); err != nil {
+			t.Fatal(err)
+		}
+		if expected < 3 {
+			if head := receiver.s.Peek("k", 0); head.Version.Rev != 1 || head.LatestRev != expected || head.Version.Timestamp == nil || *head.Version.Timestamp != newest || string(head.Version.Data) != "head" {
+				t.Fatal(head)
+			}
+		}
+	}
+	if versions, maxVersion := receiver.s.VersionState("k"); len(versions) != 0 || maxVersion == nil || *maxVersion != newest {
+		t.Fatal(versions, maxVersion)
 	}
 }
 

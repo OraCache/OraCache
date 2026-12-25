@@ -125,6 +125,7 @@ func TestMemoryNetworkRejectsIncompatibleVoters(t *testing.T) {
 	}{
 		{store.Config{}, 1},
 		{store.Config{MaxVersions: 1}, 2},
+		{store.Config{StaleVersionPolicy: store.KeepHistory}, 2},
 		{store.Config{MaxBytes: 12 << 10}, 2},
 		{store.Config{MaxValueBytes: 1024}, 2},
 	} {
@@ -217,7 +218,7 @@ func TestTransferKeepsTouchesAndProtectedReplies(t *testing.T) {
 }
 
 func TestProtectedBatchRollsBackOnOutboxPressure(t *testing.T) {
-	m, _ := streamPair(t, store.Config{MaxBytes: 420, MaxVersions: 2, MaxValueBytes: 256}, 2)
+	m, _ := streamPair(t, store.Config{MaxBytes: 500, MaxVersions: 2, MaxValueBytes: 256}, 2)
 	m.receiptLimit = 4096
 	for _, key := range []string{"a", "b", "c"} {
 		putEvent(t, m, key, []byte("old"))

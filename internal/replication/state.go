@@ -47,6 +47,7 @@ type outboxItem struct {
 	Mutation pb.Mutation
 	Rev      uint64
 	Data     []byte
+	Version  *int64 `json:",omitempty"`
 
 	endOffset uint64 // cumulative JSON size of entries, with one separator per entry
 }
@@ -183,13 +184,13 @@ func (s *State) Enqueue(key string, mutation pb.Mutation, rev uint64, data []byt
 	if len(s.data.AckedIDs) == 0 {
 		return
 	}
-	s.appendMutation(key, mutation, rev, data)
+	s.appendMutation(key, mutation, rev, data, nil)
 	s.finishEnqueue(data)
 }
 
 // EnqueuePut checks the whole change before appending it. Deletes precede the
 // put so targets with more memory or versions also drop the source's victims.
-func (s *State) EnqueuePut(key string, rev uint64, data []byte, evicted []string, trimmed []uint64) error {
+func (s *State) EnqueuePut(key string, rev uint64, data []byte, version *int64, evicted []string, trimmed []uint64) error {
 	if err := s.canWrite(uint64(len(evicted)) + uint64(len(trimmed)) + 1); err != nil {
 		return err
 	}
@@ -200,12 +201,12 @@ func (s *State) EnqueuePut(key string, rev uint64, data []byte, evicted []string
 		return status.Error(codes.InvalidArgument, "replication key is required")
 	}
 	for _, victim := range evicted {
-		s.appendMutation(victim, pb.Mutation_MUTATION_DELETE, 0, nil)
+		s.appendMutation(victim, pb.Mutation_MUTATION_DELETE, 0, nil, nil)
 	}
 	for _, oldRev := range trimmed {
-		s.appendMutation(key, pb.Mutation_MUTATION_DELETE, oldRev, nil)
+		s.appendMutation(key, pb.Mutation_MUTATION_DELETE, oldRev, nil, nil)
 	}
-	s.appendMutation(key, pb.Mutation_MUTATION_PUT, rev, data)
+	s.appendMutation(key, pb.Mutation_MUTATION_PUT, rev, data, version)
 	s.finishEnqueue(data)
 	return nil
 }
@@ -222,15 +223,18 @@ func (s *State) EnqueueDeletes(keys []string) error {
 		return status.Error(codes.InvalidArgument, "replication key is required")
 	}
 	for _, key := range keys {
-		s.appendMutation(key, pb.Mutation_MUTATION_DELETE, 0, nil)
+		s.appendMutation(key, pb.Mutation_MUTATION_DELETE, 0, nil, nil)
 	}
 	s.finishEnqueue(nil)
 	return nil
 }
 
-func (s *State) appendMutation(key string, mutation pb.Mutation, rev uint64, data []byte) {
+func (s *State) appendMutation(key string, mutation pb.Mutation, rev uint64, data []byte, version *int64) {
 	s.data.NextID++
 	item := outboxItem{ID: s.data.NextID, Key: key, Mutation: mutation, Rev: rev, Data: data}
+	if version != nil {
+		item.Version = new(*version)
+	}
 	if n := len(s.data.Outbox); n > 0 {
 		item.endOffset = s.data.Outbox[n-1].endOffset
 	}
@@ -271,6 +275,9 @@ func (s *State) Peek(target string) (*pb.Entry, error) {
 	switch item.Mutation {
 	case pb.Mutation_MUTATION_PUT:
 		entry.Versions = []*pb.Version{{Rev: item.Rev, Data: bytes.Clone(item.Data)}}
+		if item.Version != nil {
+			entry.Versions[0].Version = new(*item.Version)
+		}
 	case pb.Mutation_MUTATION_DELETE:
 		entry.DeleteRev = item.Rev
 	}
@@ -420,11 +427,11 @@ func (s *State) Restored(data []byte) (*State, error) {
 				continue
 			}
 		case pb.Mutation_MUTATION_DELETE:
-			if len(item.Data) == 0 {
+			if len(item.Data) == 0 && item.Version == nil {
 				continue
 			}
 		case pb.Mutation_MUTATION_UNSPECIFIED:
-			if item.Rev == 0 && len(item.Data) == 0 {
+			if item.Rev == 0 && len(item.Data) == 0 && item.Version == nil {
 				continue
 			}
 		}

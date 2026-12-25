@@ -130,7 +130,7 @@ func (m *machine) count(outcome string) {
 func (m *machine) protectedBatch(puts []*pb.PutRequest, deadline int64) (*pb.BatchPutResponse, error) {
 	items := make([]store.Write, len(puts))
 	for i, p := range puts {
-		items[i] = store.Write{Key: p.Key, Data: p.Data, ExpectedRev: p.ExpectedRev}
+		items[i] = store.Write{Key: p.Key, Data: p.Data, ExpectedRev: p.ExpectedRev, Timestamp: p.Version}
 	}
 	var events []*spb.Event
 	results, err := m.data.PutBatchPlanned(items, deadline, func(plans []store.PutPlan, onImport []string) error {

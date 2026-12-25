@@ -159,10 +159,9 @@ func TestReadBatcherUpdatesTTLAndLRU(t *testing.T) {
 	}
 
 	eventually(t, "only the actively read key survives", func() bool {
-		view := readCheckpoint()
-		return len(view.Keys) == 1 &&
-			view.Keys[0].Key == "a" &&
-			len(view.Keys[0].Versions) == 2
+		// The checkpoint retains the version watermark for expired b.
+		return n.Store().Stats().Keys == 1 && n.Store().Peek("b", 0).Status == store.GetMiss &&
+			n.Store().Peek("a", oldRev).Status == store.GetHit && string(n.Store().Peek("a", 0).Version.Data) == "new"
 	})
 
 	eventually(t, "key expires after reads stop", func() bool {
@@ -265,7 +264,7 @@ func TestReadBatcherChangesLRUEvictionVictim(t *testing.T) {
 	grpcLis := storageListen(t)
 	raftLis := storageListen(t)
 
-	const perKeyBytes = 64 + 1 + 32 + 100
+	perKeyBytes := store.SingleVersionBytes("a", make([]byte, 100))
 
 	n, err := node.New(node.Config{
 		NodeID:  "node-1",
