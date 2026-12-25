@@ -1,4 +1,5 @@
 import {expectedOffers,isTimed,isMaximum} from './benchmark-duration';
+import {phaseOps,adaptiveRange} from './benchmark-accounting';
 import {networkCheckRows,networkEvidence,networkEvidenceLabel} from './benchmark-network-evidence';
 import { gatewaySnapshotRows, topologyObservationLabel, topologySnapshotRows } from './benchmark-topology-observation';
 import { defaultLatencyThreshold, latencyBounds, thresholdPercent, validLatencyDistribution } from './benchmark-latency';
@@ -71,15 +72,25 @@ function pulseReport(run:Run,f:Formats):string {
       ...(['p50_ms','p95_ms','p99_ms'] as const).map(key=>[op+' '+(maximum?'≈':'')+key.slice(0,3)+' '+f.ms,(r:Result)=>r.pulse?.[kind][key]] as [string,(r:Result)=>number|undefined])
     );
   }
+  if(run.results?.some(r=>r.pulse?.accounting||r.pulse?.adaptive))for(const kind of ['read','write'] as const){
+    const op=kind==='read'?'GET':'PUT';
+    metricRows.push([op+' '+t('timeouts','тайм-ауты'),r=>r.pulse?.accounting?.[`${kind}_timeouts`]], [op+' '+t('transport errors','ошибки транспорта'),r=>r.pulse?.accounting?.[`${kind}_transport_errors`]], [op+' '+t('HTTP errors','ошибки HTTP'),r=>r.pulse?.accounting?.[`${kind}_http_errors`]], [op+' '+t('adaptive limit min','мин. адаптивный лимит'),r=>adaptiveRange(r.pulse?.adaptive?.[kind])?.min], [op+' '+t('adaptive limit max','макс. адаптивный лимит'),r=>adaptiveRange(r.pulse?.adaptive?.[kind])?.max], [op+' '+t('adaptive observed peak','пик одновременных запросов'),r=>adaptiveRange(r.pulse?.adaptive?.[kind])?.peak]);
+  }
   metricRows.push(
     [t('PostgreSQL UPDATE','UPDATE PostgreSQL'),r=>r.pulse?.pg_updates],
     ['PostgreSQL SELECT QPS',r=>perSecond(r,r.pg_selects)],
     ['PostgreSQL UPDATE QPS',r=>perSecond(r,r.pulse?.pg_updates)],
-    [t('Cache GET RPC','GET RPC кэша'),r=>r.pulse?.ops.get],
-    [t('Cache fill RPC','RPC заполнения кэша'),r=>r.pulse?.ops.fill],
-    [t('Cache invalidation RPC','RPC инвалидации кэша'),r=>r.pulse?.ops.invalidate],
-    ['OraCache GET RPC/s',r=>r.pulse?.missing===0?perSecond(r,r.pulse.ops.get):undefined],
-    ['OraCache PUT + DELETE RPC/s',r=>r.pulse?.missing===0?perSecond(r,r.pulse.ops.fill+r.pulse.ops.invalidate):undefined],
+    [t('Cache GET RPC','GET RPC кэша'),r=>r.pulse?.accounting?phaseOps(r.pulse)?.get:r.pulse?.ops.get],
+    [t('Cache fill RPC','RPC заполнения кэша'),r=>r.pulse?.accounting?phaseOps(r.pulse)?.fill:r.pulse?.ops.fill],
+    [t('Cache invalidation RPC','RPC инвалидации кэша'),r=>r.pulse?.accounting?phaseOps(r.pulse)?.invalidate:r.pulse?.ops.invalidate],
+    ['OraCache GET RPC/s',r=>perSecond(r,phaseOps(r.pulse)?.get)],
+    ['OraCache PUT + DELETE RPC/s',r=>{const ops=phaseOps(r.pulse);return perSecond(r,ops?ops.fill+ops.invalidate:undefined)}],
+    ...(run.results?.some(r=>r.pulse?.accounting)?[
+    [t('Verified server accounting','Подтверждённый учёт сервиса'),r=>r.pulse?.accounting===undefined?undefined:r.pulse.accounting.verified?1:0],
+    [t('Server failed GET','Ошибки GET сервиса'),r=>r.pulse?.accounting?.failed_read],
+    [t('Server failed PUT','Ошибки PUT сервиса'),r=>r.pulse?.accounting?.failed_write],
+    [t('Response delivery errors','Ошибки отправки ответа'),r=>r.pulse?.accounting?.response_write_errors]
+    ] as [string,(r:Result)=>number|undefined][]:[]),
     [t('Responses without operation counters','Ответы без счётчиков операций'),r=>r.pulse?.missing],
     [t('Peak in flight','Пик одновременных запросов'),r=>r.pulse?.peak_in_flight],
     [t('Concurrency limit','Лимит параллельности'),r=>r.pulse?.limit],
@@ -92,7 +103,8 @@ function pulseReport(run:Run,f:Formats):string {
     return [n(w.start_ms,6)+'–'+n(w.end_ms,6),key==='read'?'GET':'PUT',op?.sent,op?.success,op?.errors,op?.late,op?.capacity,n(op?.p50_ms,6),n(op?.p95_ms,6),n(op?.p99_ms,6),observed?.ops.select,observed?.ops.update,observed?.ops.get,observed?.ops.fill,observed?.ops.invalidate,observed?.missing];
   }))))).join('');
   return section(t('Pulse Flow · HTTP GET / PUT','Pulse Flow · HTTP GET / PUT'),
-    note(t('Configured targets differ from sent and completed rates. Requests skipped before dispatch are not successful HTTP responses. The SQL/RPC counts are confirmed operations; if some response counters are missing, cache totals are observed subtotals only and aggregate RPC/s is unavailable. SQL/RPC interval totals are shared by GET and PUT and shown once per interval. Cache writes comprise fill and invalidation, not user PUTs alone.','Заданные цели, отправленные и завершённые RPS различаются. Пропущенные перед отправкой запросы не являются успешными ответами HTTP. SQL/RPC учитывают подтверждённые операции; при отсутствии части счётчиков итоги кэша отражают лишь наблюдаемую часть, общий RPC/с недоступен. SQL/RPC за интервал общие для GET и PUT и показаны один раз. Запись кэша включает заполнение и инвалидацию, а не только пользовательские PUT.'))+
+    note(t('Configured targets differ from sent and completed rates. Requests skipped before dispatch are not successful HTTP responses. The SQL/RPC counts are confirmed operations; without verified server accounting, missing response counters make cache totals incomplete and aggregate RPC/s unavailable. SQL/RPC interval totals are shared by GET and PUT and shown once per interval. Cache writes comprise fill and invalidation, not user PUTs alone.','Заданные цели, отправленные и завершённые RPS различаются. Пропущенные перед отправкой запросы не являются успешными ответами HTTP. SQL/RPC учитывают подтверждённые операции; без подтверждённого учёта сервиса пропуски ответов делают итоги кэша неполными, общий RPC/с недоступен. SQL/RPC за интервал общие для GET и PUT и показаны один раз. Запись кэша включает заполнение и инвалидацию, а не только пользовательские PUT.'))+
+    (run.results?.some(r=>r.pulse?.accounting)?note(t('Verified server accounting provides phase totals; interval counts still reflect received HTTP responses only. PostgreSQL may have executed cancelled SELECTs even when the response was lost.','Подтверждённый учёт сервиса задаёт итоги этапа; интервальные счётчики отражают только полученные HTTP-ответы. PostgreSQL мог выполнить отменённый SELECT, даже если ответ потерян.')):'')+
     table([t('Metric','Метрика'),...modes.map(m=>phaseLabel(m,t))],metricRows.map(([label,get])=>[label,...modes.map(m=>{const r=row(m);return r?n(get(r),6):'—'})]))+
     (intervals?details(t('Recorded Pulse intervals','Записанные интервалы Pulse'),intervals):''));
 }
@@ -119,7 +131,7 @@ function readBody(run:Run,f:Formats):string {
     [maximum?t('Successful / sent','Успешные / отправленные'):run.settings.pulse?t('Successful / planned','Успешные / по плану'):t('Successful / requested','Успешные / запрошено'),r=>`${r.success} / ${run.settings.pulse?(expectedOffers(run.settings)??r.requests):r.requests}`],
     ['HTTP p50 ('+ms+')',r=>n(r.success?r.p50_ms:undefined,6)],['HTTP p95 ('+ms+')',r=>n(p95(r),6)],['HTTP p99 ('+ms+')',r=>n(r.success?r.p99_ms:undefined,6)],
     [t('Actual offered interval (ms)','Фактическое время подачи (мс)'),r=>n(r.pulse?.offered_ms,6)],[t('Phase duration (ms)','Длительность этапа (мс)'),r=>n(r.duration_ms,6)],[t('Actual HTTP requests/s','Фактические HTTP запросы/с'),r=>n(r.rps,6)],
-    ['PostgreSQL SELECT',r=>n(r.pg_selects,0)],[t('Application SELECT','SELECT приложения'),r=>n(r.db_selects,0)],[t('PostgreSQL SELECT/s','SELECT PostgreSQL/с'),r=>n(r.duration_ms>0?r.pg_selects*1000/r.duration_ms:undefined,6)],
+    ['PostgreSQL SELECT',r=>n(r.pg_selects,0)],[results.some(r=>r.pulse?.accounting)?t('Application SELECT attempts','Попытки SELECT приложения'):t('Application SELECT','SELECT приложения'),r=>n(r.db_selects,0)],[t('PostgreSQL SELECT/s','SELECT PostgreSQL/с'),r=>n(r.duration_ms>0?r.pg_selects*1000/r.duration_ms:undefined,6)],
     [t('PG total SELECT execution (ms)','PG выполнение SELECT (мс всего)'),r=>pg(r,'execution_ms')],[t('PG shared buffer hits','PG попадания в shared buffers'),r=>pg(r,'shared_blks_hit')],[t('PG shared buffer reads','PG чтения shared buffers'),r=>pg(r,'shared_blks_read')],
     [t('PG returned rows','PG возвращённые строки'),r=>pg(r,'rows')],[t('PG temp blocks read','PG временные блоки прочитаны'),r=>pg(r,'temp_blks_read')],[t('PG temp blocks written','PG временные блоки записаны'),r=>pg(r,'temp_blks_written')],
     [t('PG counter status','Статус счётчиков PG'),r=>r.pg_work_issue?pgWorkIssueText(r.pg_work_issue,t):r.pg_work?t('Observed','Измерено'):'—'],

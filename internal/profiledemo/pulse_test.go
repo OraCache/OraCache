@@ -2,12 +2,14 @@ package profiledemo
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fakePulseRepo struct {
@@ -76,7 +78,7 @@ func TestPulseProfileCountersAndNamespaceIsolation(t *testing.T) {
 	direct := getPath(ns, "direct")
 	cached := getPath(ns, "cache")
 	require(call(http.MethodGet, direct, 200), "direct", pulseCounts{Select: 1}, "Paris")
-	require(call(http.MethodGet, cached, 200), "miss", pulseCounts{Select: 1, Get: 1, Fill: 1}, "Paris")
+	require(call(http.MethodGet, cached, 200), "miss", pulseCounts{Select: 1, Get: 2, Fill: 1}, "Paris")
 	require(call(http.MethodGet, cached, 200), "hit", pulseCounts{Get: 1}, "Paris")
 
 	cache.rejectDelete = true
@@ -87,7 +89,7 @@ func TestPulseProfileCountersAndNamespaceIsolation(t *testing.T) {
 	cache.rejectDelete = false
 	require(call(http.MethodPut, cached, 200), "write", pulseCounts{Update: 1, Invalidate: 1}, "Pulse 2")
 	require(call(http.MethodGet, direct, 200), "direct", pulseCounts{Select: 1}, "Pulse 2")
-	require(call(http.MethodGet, cached, 200), "miss", pulseCounts{Select: 1, Get: 1, Fill: 1}, "Pulse 2")
+	require(call(http.MethodGet, cached, 200), "miss", pulseCounts{Select: 1, Get: 2, Fill: 1}, "Pulse 2")
 	require(call(http.MethodGet, cached, 200), "hit", pulseCounts{Get: 1}, "Pulse 2")
 	if repo.writes != 1 {
 		t.Fatalf("one successful update expected, got %d", repo.writes)
@@ -95,7 +97,7 @@ func TestPulseProfileCountersAndNamespaceIsolation(t *testing.T) {
 	// The phase seed is freshly restored; old cache entries are inaccessible.
 	call(http.MethodPost, "/pulse/prepare?namespace="+next+"&view=basic", 200)
 	call(http.MethodGet, cached, 409)
-	require(call(http.MethodGet, getPath(next, "cache"), 200), "miss", pulseCounts{Select: 1, Get: 1, Fill: 1}, "Paris")
+	require(call(http.MethodGet, getPath(next, "cache"), 200), "miss", pulseCounts{Select: 1, Get: 2, Fill: 1}, "Paris")
 	require(call(http.MethodPut, getPath(next, "direct"), 200), "write", pulseCounts{Update: 1}, "Pulse 2")
 	if repo.fakeRepo.city != "Paris" || repo.writes != 2 || repo.reads != 5 {
 		t.Fatalf("pulse state must not mutate the manual profile; writes/read=%d/%d, city=%s", repo.writes, repo.reads, repo.fakeRepo.city)
@@ -105,4 +107,71 @@ func TestPulseProfileCountersAndNamespaceIsolation(t *testing.T) {
 	}
 	call(http.MethodPost, "/pulse/prepare?namespace=manual&view=basic", 400)
 	call(http.MethodGet, "/pulse/profiles/1?namespace="+next+"&mode=cache&view=basic", 400)
+}
+
+func TestPulseLedgerDrainsCancelledRequestsAndSealsNamespace(t *testing.T) {
+	repo := &fakePulseRepo{fakeRepo: fakeRepo{city: "Paris"}}
+	svc := &service{repo: repo, cache: &fakeCache{values: map[string][]byte{}}}
+	h := svc.handler()
+	ns := "bench-00000000000000000000000000000001-cold"
+	prepare := httptest.NewRecorder()
+	h.ServeHTTP(prepare, httptest.NewRequest(http.MethodPost, "/pulse/prepare?namespace="+ns+"&view=basic", nil))
+	if prepare.Code != 200 {
+		t.Fatal(prepare.Body.String())
+	}
+	// Hold stripe lock so the measured handler cannot reach DB. Cancellation
+	// must release it while the stripe remains held and let drain complete.
+	lock := svc.pulse.keys[2]
+	if e := lock.Acquire(context.Background(), 256); e != nil {
+		t.Fatal(e)
+	}
+	defer lock.Release(256)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	path := "/pulse/profiles/2?namespace=" + ns + "&view=basic&mode=direct&measured=1"
+	result := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx))
+		result <- w
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		svc.pulse.ledger.mu.Lock()
+		started := svc.pulse.ledger.StartedRead
+		svc.pulse.ledger.mu.Unlock()
+		if started == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("handler did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case w := <-result:
+		if w.Code != 503 {
+			t.Fatalf("cancel status %d", w.Code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("stripe wait did not respect cancellation")
+	}
+	drain := httptest.NewRecorder()
+	h.ServeHTTP(drain, httptest.NewRequest(http.MethodPost, "/pulse/drain?namespace="+ns, nil))
+	if drain.Code != 200 {
+		t.Fatal(drain.Body.String())
+	}
+	var decoded map[string]any
+	if e := json.Unmarshal(drain.Body.Bytes(), &decoded); e != nil {
+		t.Fatal(e)
+	}
+	if decoded["started_read"] != float64(1) || decoded["completed_read"] != float64(1) || decoded["failed_read"] != float64(1) || decoded["select_attempts"] != float64(0) {
+		t.Fatalf("wrong accounting %s", drain.Body.String())
+	}
+	late := httptest.NewRecorder()
+	h.ServeHTTP(late, httptest.NewRequest(http.MethodGet, path, nil))
+	if late.Code != 409 {
+		t.Fatalf("sealed phase accepted late request %d", late.Code)
+	}
 }

@@ -125,8 +125,12 @@ func (s Settings) defaults() (Settings, error) {
 	default:
 		return Settings{}, errors.New("access_pattern must be hot, uniform or distinct")
 	}
-	if s.Concurrency < 1 || s.Concurrency > 32 {
-		return Settings{}, errors.New("concurrency must be 1–32")
+	maxConcurrency := 32
+	if s.Pulse != nil && s.Pulse.DurationSec > 0 {
+		maxConcurrency = pulseMax
+	}
+	if s.Concurrency < 1 || s.Concurrency > maxConcurrency {
+		return Settings{}, fmt.Errorf("concurrency must be 1–%d", maxConcurrency)
 	}
 	if s.Scenario == "replication" && (s.Requests < 1 || s.Requests > maxReplicationRequests) {
 		return Settings{}, errors.New("replication requests must be 1–1000")

@@ -12,6 +12,7 @@ export const profileControls = [
   { key: 'rps', title: 'Target RPS', ru: 'Целевой RPS', min: 20, max: 10000 },
   { key: 'seed', title: 'Trace seed', ru: 'Seed последовательности', min: 1, max: 2147483647 },
 ] as const;
+export const profileConcurrencyBounds=(s:Run['settings'])=>({min:isMaximum(s)&&s.pulse?.saturate_read&&s.pulse.saturate_write?2:1,max:isTimed(s)?256:profileControls[1].max});
 export const httpLimits={writeRPS:2000,offerSeconds:300} as const;
 export const replicationBounds={min:1,max:1000} as const;
 export const rttBounds={min:0,max:200} as const;
@@ -41,10 +42,10 @@ export function profileIssue(s:Run['settings'],knownProfileCount?:number):Valida
     if(s.pulse&&s.rps+writeRPS<=0)return issue(['rps','write_rps'],'Set a positive read or write RPS. Zero disables that stream.','Укажите RPS чтения или записи больше нуля. Ноль отключает поток.');
   }
   for(const control of profileControls){
-    if(control.key==='rps'||timed&&control.key==='requests'||bounded(s[control.key],control.min,control.max))continue;
-    const {min,max,key}=control;
+    const {key}=control;const {min,max}=key==='concurrency'?profileConcurrencyBounds(s):control;
+    if(key==='rps'||timed&&key==='requests'||bounded(s[key],min,max))continue;
     if(key==='requests')return issue([key],`In advanced settings, set ${min}–${max} requests per stage.`,`В расширенных настройках укажите от ${min} до ${max} запросов на этап.`);
-    if(key==='concurrency')return issue([key],`In advanced settings, set ${min}–${max} simultaneous requests or select automatic mode for fixed RPS.`,`В расширенных настройках задайте от ${min} до ${max} одновременных запросов или включите авто для фиксированного RPS.`);
+    if(key==='concurrency')return issue([key],`In advanced settings, set ${min}–${max} simultaneous requests or select automatic mode.`,`В расширенных настройках задайте от ${min} до ${max} одновременных запросов или включите авто.`);
     if(key==='seed')return issue([key],`In advanced settings, enter a whole request sequence number from ${min} to ${max}.`,`В расширенных настройках укажите целый номер последовательности от ${min} до ${max}.`);
   }
   if(!timed&&!unlimited&&s.pulse&&s.requests>httpLimits.offerSeconds*(s.rps+writeRPS))return issue(['requests','rps','write_rps'],`A stage can generate requests for up to ${httpLimits.offerSeconds} s. Raise RPS or lower requests per stage in advanced settings.`,`Подача на этап ограничена ${httpLimits.offerSeconds} с. Увеличьте RPS или уменьшите число запросов на этап в расширенных настройках.`);

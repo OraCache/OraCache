@@ -71,6 +71,7 @@ type pulseRecorder struct {
 	duration                  time.Duration
 	readRPS, writeRPS         int
 	approximate               bool
+	adaptive                  *PulseAdaptiveResult
 }
 
 // record is called with Service.mu held and timestamps assigned under the lock.
@@ -106,6 +107,12 @@ func (p *pulseRecorder) record(e pulseEvent) {
 func (p *pulseRecorder) capture() *pulseRecorder {
 	c := *p
 	c.buckets = slices.Clone(p.buckets)
+	if p.adaptive != nil {
+		a := *p.adaptive
+		a.Read = slices.Clone(a.Read)
+		a.Write = slices.Clone(a.Write)
+		c.adaptive = &a
+	}
 	if len(c.buckets) > 0 {
 		i := len(c.buckets) - 1
 		c.buckets[i] = p.buckets[i].clone()
@@ -241,7 +248,7 @@ func (p *pulseRecorder) snapshot(final bool) (Live, PhaseSeries, PulseResult, pu
 	ser := PhaseSeries{Mode: p.mode, IntervalMS: 1000, Partial: !final, Windows: make([]PhaseWindow, n)}
 	readChunks, writeChunks := make([][]float64, 0, n), make([][]float64, 0, n)
 	var readHist, writeHist pulseHistogram
-	res := PulseResult{Peak: p.peak, Limit: p.limit}
+	res := PulseResult{Peak: p.peak, Limit: p.limit, Adaptive: p.adaptive}
 	if p.approximate {
 		res.LatencyMethod = "histogram-upper-bound-v1"
 	}

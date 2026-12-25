@@ -28,6 +28,13 @@ describe('actionable benchmark admission rules',()=>{
     expect(networkIssue({...network,db_rtt_ms:201})?.fields).toEqual(['network']);
     expect(profileIssue({...draft,network:{...network,replication_rtt_ms:{b:-1}}})?.fields).toEqual(['network']);
   });
+  it('permits timed manual concurrency up to 256, keeps legacy 32, and reserves two slots for dual maximum',()=>{
+    const manual={...draft,pulse:{...draft.pulse!,auto_concurrency:false}};
+    expect(profileIssue({...manual,concurrency:256})).toBeUndefined();expect(profileIssue({...manual,concurrency:257})?.fields).toEqual(['concurrency']);
+    const legacy={...manual,pulse:{...manual.pulse,duration_sec:undefined}};
+    expect(profileIssue({...legacy,concurrency:32})).toBeUndefined();expect(profileIssue({...legacy,concurrency:33})?.fields).toEqual(['concurrency']);
+    const max=maximumDraft(manual,true,true);expect(profileIssue({...max,concurrency:1})?.fields).toEqual(['concurrency']);expect(profileIssue({...max,concurrency:2})).toBeUndefined();
+  });
   it('validates maximum operation selection and distinct dataset without fake counts',()=>{
     const max=maximumDraft(draft,true,true);
     expect(profileIssue(max)).toBeUndefined();expect(expectedOffers(max)).toBeUndefined();expect(profileRequest(max)).toMatchObject({requests:0,rps:0,pulse:{write_rps:0,duration_sec:15,saturate_read:true,saturate_write:true}});

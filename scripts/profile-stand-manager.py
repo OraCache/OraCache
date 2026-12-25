@@ -59,7 +59,6 @@ def validate_benchmark(data, cfg):
         if type(v) is not int or not lo<=v<=hi:
             raise ValueError(f"Invalid benchmark {key}")
         return v
-    integer(data,"concurrency",8,1,32)
     integer(data,"seed",42,-(1<<63),(1<<63)-1)
     if "profile_count" in data and data["profile_count"]!=cfg["profile_count"]:
         raise ValueError("Benchmark profile_count differs from the requested dataset")
@@ -83,6 +82,7 @@ def validate_benchmark(data, cfg):
             raise ValueError("Unlimited is read-only with explicit concurrency and no timed duration")
     elif rate=="fixed" and 0<rps<20:
         raise ValueError("Legacy fixed-rate benchmarks require at least 20 RPS")
+    integer(data,"concurrency",8,1,256 if duration else 32)
     if duration:
         # Timed comparisons derive their schedule on the generator side. An
         # old archived requests count or a client's placeholder is not a cap.

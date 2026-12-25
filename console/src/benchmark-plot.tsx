@@ -1,4 +1,5 @@
 import {expectedOffers,isTimed,isMaximum} from './benchmark-duration';
+import {consistentPhaseCounters} from './benchmark-accounting';
 import {completeEvidence,completeReadPhase,readComparisonConstraint} from './benchmark-repeatability';
 import {networkEvidence} from './benchmark-network-evidence';
 import {NetworkObservationBadge} from './benchmark-network-observations';
@@ -36,13 +37,14 @@ export function plottedValue(metric:Metric, row:Reading): number | undefined {
   if (metric === 'hits') { const total = (s.hits ?? 0) + (s.misses ?? 0); return s.mode !== 'direct' && total > 0 ? 100 * (s.hits ?? 0) / total : undefined; }
   // Header counts are defined on successful responses only. Only compare with
   // the complete service counters when every response is valid and PG agrees.
+  if(row.final?.pulse?.accounting)return row.final.success>0&&consistentPhaseCounters(row.final)?100*row.final.pg_selects/row.final.success:undefined;
   if (!s.success || s.errors || s.db_selects == null || (row.final && row.final.db_selects !== row.final.pg_selects)) return undefined;
   return 100 * s.db_selects / s.success;
 }
 // The gauge follows only the active measured phase, never the warmup or
 // a previous phase while the next one is starting. An unavailable rate is not zero.
 export function gaugeReading(run?:Run, starting=false) {
-  const unlimited=run?.settings.rate_mode==='unlimited';
+  const unlimited=run?.settings.rate_mode==='unlimited'||!!run&&isMaximum(run.settings);
   const target=unlimited?undefined:run?.settings.rps || 200;
   const live=run?.state==='running' && run.live?.mode===run.phase && run.live.completed>0 ? run.live : undefined;
   const final=run?.state==='done' || run?.state==='error' || run?.state==='cancelled' ? run.results?.at(-1) : undefined;

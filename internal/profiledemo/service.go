@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -119,8 +120,15 @@ func (p *postgres) update(ctx context.Context, city string, expected *string) er
 	return err
 }
 func (p *postgres) stats(ctx context.Context) (databaseStats, error) {
+	return p.queryStats(ctx, statsSQL)
+}
+func (p *postgres) pulseStats(ctx context.Context) (databaseStats, error) {
+	q := strings.Replace(statsSQL, "query LIKE 'SELECT json_build_object(%FROM profiles WHERE id=$1'\n    OR query LIKE 'SELECT json_build_object(%FROM profiles p WHERE p.id=$1' OR ", "", 1)
+	return p.queryStats(ctx, q)
+}
+func (p *postgres) queryStats(ctx context.Context, query string) (databaseStats, error) {
 	var v databaseStats
-	err := p.db.QueryRowContext(ctx, statsSQL).Scan(&v.Calls, &v.Work.ExecutionMS, &v.Work.SharedHits, &v.Work.SharedReads, &v.Work.Rows, &v.Work.TempReads, &v.Work.TempWrites, &v.Work.StatsReset, &v.Work.Dealloc)
+	err := p.db.QueryRowContext(ctx, query).Scan(&v.Calls, &v.Work.ExecutionMS, &v.Work.SharedHits, &v.Work.SharedReads, &v.Work.Rows, &v.Work.TempReads, &v.Work.TempWrites, &v.Work.StatsReset, &v.Work.Dealloc)
 	return v, err
 }
 func (p *postgres) ready(ctx context.Context) error {
@@ -155,6 +163,7 @@ type service struct {
 	routes       string
 	http         *http.Client
 	selects      atomic.Int64
+	pulseSelects atomic.Int64
 	manual       sync.Mutex
 }
 
@@ -173,6 +182,7 @@ func HandlerWithProfileCount(db *sql.DB, cache pb.CacheGatewayClient, routes str
 func (s *service) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /pulse/prepare", s.preparePulse)
+	mux.HandleFunc("POST /pulse/drain", s.drainPulse)
 	mux.HandleFunc("GET /pulse/profiles/{id}", s.pulseProfile)
 	mux.HandleFunc("PUT /pulse/profiles/{id}", s.pulseProfile)
 	mux.HandleFunc("GET /healthz", s.health)
@@ -225,11 +235,20 @@ func (s *service) health(w http.ResponseWriter, r *http.Request) {
 }
 func (s *service) stats(w http.ResponseWriter, r *http.Request) {
 	pg, err := s.repo.stats(r.Context())
+	appSelects := s.selects.Load()
+	if r.URL.Query().Get("pulse") == "1" {
+		if repo, ok := s.repo.(interface {
+			pulseStats(context.Context) (databaseStats, error)
+		}); ok {
+			pg, err = repo.pulseStats(r.Context())
+			appSelects = s.pulseSelects.Load()
+		}
+	}
 	if err != nil {
 		fail(w, 503, "PostgreSQL statistics unavailable")
 		return
 	}
-	out := map[string]any{"app_selects": s.selects.Load(), "pg_selects": pg.Calls, "pg_work": pg.Work}
+	out := map[string]any{"app_selects": appSelects, "pg_selects": pg.Calls, "pg_work": pg.Work}
 	if r.URL.Query().Get("pulse") == "1" {
 		repo, ok := s.repo.(pulseRepository)
 		if !ok {
@@ -252,6 +271,10 @@ func cacheKey(namespace string, id int, v view) string {
 	return fmt.Sprintf("profile-demo:%s:%s:%d", namespace, v, id)
 }
 func (s *service) readDB(ctx context.Context, id int, v view) ([]byte, error) {
+	if m := pulseMeter(ctx); m != nil {
+		m.SelectAttempts++
+		s.pulseSelects.Add(1)
+	}
 	s.selects.Add(1)
 	return s.repo.read(ctx, id, v)
 }
@@ -317,12 +340,37 @@ func (s *service) read(ctx context.Context, id int, mode, ns string, v view) ([]
 	switch hit.GetStatus() {
 	case pb.GetStatus_GET_STATUS_HIT:
 		if !json.Valid(hit.GetData()) {
-			return nil, "", 0, errors.New("invalid cached profile")
+			return nil, "", 0, errPulseIntegrity
 		}
 		return hit.GetData(), "hit", 0, nil
 	case pb.GetStatus_GET_STATUS_MISS:
 	default:
 		return nil, "", 0, fmt.Errorf("unexpected cache get status %s", hit.GetStatus())
+	}
+	// Pulse readers already hold the outer read lock against invalidation.
+	// Serialize only misses for the same key; recheck after acquiring because
+	// another fill can finish between the initial MISS and our reservation.
+	if m := pulseMeter(ctx); m != nil {
+		release, err := s.pulse.fills.acquire(ctx, key)
+		if err != nil {
+			return nil, "", 0, err
+		}
+		defer release()
+		current, err := s.cache.Get(ctx, &pb.GetRequest{Key: key})
+		if err != nil {
+			return nil, "", 0, fmt.Errorf("cache miss recheck: %w", err)
+		}
+		m.Get++
+		switch current.GetStatus() {
+		case pb.GetStatus_GET_STATUS_HIT:
+			if !json.Valid(current.GetData()) {
+				return nil, "", 0, errPulseIntegrity
+			}
+			return current.GetData(), "hit", 0, nil
+		case pb.GetStatus_GET_STATUS_MISS:
+		default:
+			return nil, "", 0, fmt.Errorf("unexpected cache recheck status %s", current.GetStatus())
+		}
 	}
 	data, err := s.readDB(ctx, id, v)
 	if err != nil {
@@ -350,7 +398,10 @@ func (s *service) read(ctx context.Context, id int, mode, ns string, v view) ([]
 		if m := pulseMeter(ctx); m != nil {
 			m.Get++
 		}
-		if winner.GetStatus() != pb.GetStatus_GET_STATUS_HIT || !json.Valid(winner.GetData()) {
+		if winner.GetStatus() == pb.GetStatus_GET_STATUS_HIT && !json.Valid(winner.GetData()) {
+			return nil, "", 1, errPulseIntegrity
+		}
+		if winner.GetStatus() != pb.GetStatus_GET_STATUS_HIT {
 			return nil, "", 1, errors.New("cache conflict not resolved")
 		}
 		return winner.GetData(), "miss", 1, nil

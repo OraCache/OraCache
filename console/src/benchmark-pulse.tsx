@@ -1,21 +1,28 @@
 import {useId,useMemo,useState} from 'react';
 import {Activity,ArrowRight,Database,Layers3,Network,Pause,Play,SlidersHorizontal,Zap} from 'lucide-react';
 import type {ReactNode} from 'react';
-import type {Run,PhaseWindow,NetworkSettings} from './benchmark';
+import type {Run,PhaseWindow,PhaseSeries,NetworkSettings} from './benchmark';
 import {axisLimit,modes,phaseLabel} from './benchmark-chart-utils';
 import {useI18n} from './i18n';
 import {PhaseEvidence} from './benchmark-phase-evidence';
 import {isMaximum,isTimed} from './benchmark-duration';
+import {phaseOps,adaptiveRange,type PulseAccounting,type PulseAdaptive} from './benchmark-accounting';
 import './benchmark-pulse.css';
 import {StandManager,DatabaseFacts,type HTTPBenchmarkRequest} from './benchmark-stand';
 
 export interface PulseOp{sent:number;success:number;errors:number;late:number;capacity:number;planned?:number;scheduled?:number;completed?:number;p50_ms?:number;p95_ms?:number;p99_ms?:number}
 export interface PulseCounts{select:number;update:number;get:number;fill:number;invalidate:number}
 export interface PulseWindow{read:PulseOp;write:PulseOp;ops:PulseCounts;missing:number}
-export interface PulseResult extends PulseWindow{peak_in_flight:number;limit:number;verified_writes:number;pg_updates?:number;offered_ms?:number;duration_ms?:number;latency_method?:string}
+export interface PulseResult extends PulseWindow{peak_in_flight:number;limit:number;verified_writes:number;pg_updates?:number;offered_ms?:number;duration_ms?:number;latency_method?:string;accounting?:PulseAccounting;adaptive?:PulseAdaptive}
 type Phase='direct'|'cold'|'warm';type Filter=Phase|'all';type Quant='p50_ms'|'p95_ms'|'p99_ms';type Source='sql'|'gen'|'cache';
 const seconds=(w:PhaseWindow)=>(w.end_ms-w.start_ms)/1000;
 const rate=(n:number|undefined,s:number)=>n!==undefined&&s>0?n/s:undefined;
+// Do not extrapolate the first 10–100ms polling slice into a per-second dial.
+export function latestFullWindow(series?:PhaseSeries){
+ if(!series||series.interval_ms<=0)return undefined;
+ for(let i=series.windows.length-1;i>=0;i--){const w=series.windows[i]!;if(w.end_ms-w.start_ms>=series.interval_ms-1e-6)return w;}
+ return undefined;
+}
 function Dial({label,n,unit,limit,target,maximum=false,write=false}:{label:string;n?:number;unit:string;limit:number;target?:number;maximum?:boolean;write?:boolean}){
  const {locale,t}=useI18n();const id=useId();const ceiling=limit.toLocaleString(locale,{notation:limit>=10000?'compact':'standard',maximumFractionDigits:1});const value=n===undefined?'—':n.toLocaleString(locale,{maximumFractionDigits:n>=100?0:1});const fill=n===undefined?0:Math.min(1,n/Math.max(1,limit));
  // The printed target is a pacing goal, not the end of the instrument.
@@ -70,11 +77,22 @@ function Chart({run,filter,op,q,source,title,unit}:{run?:Run;filter:Filter;op:'r
  </svg>{!has&&<span className="pulse-blank">{t('No samples','Нет замеров')}</span>}</div><div className="pulse-x"><span>0</span><span>{fmt(mx/1000)} {t('s','с')}</span></div>
  <div id={feedbackId} role="status" aria-live="polite" className={selectedSample||selected==='gap'?'pulse-notes':'sr-only'}>{selectedSample?describe(selectedSample.mode,selectedSample.key,selectedSample):selected==='gap'?t('No measured interval here','Здесь нет измеренного интервала'):null}</div></section>
 }
+function AdaptiveTelemetry({data}:{data:PulseAdaptive}){
+ const {t,locale}=useI18n();const fmt=(n:number)=>n.toLocaleString(locale);
+ const lanes=(['read','write'] as const).flatMap(op=>{const range=adaptiveRange(data[op]);return range?[{op,...range}]:[]});
+ if(!lanes.length)return null;
+ return <span className="pulse-adaptive" title={t('Measured range of admission limits and observed peak simultaneous requests, not a rate limit.','Измеренный диапазон лимита одновременных запросов и фактический пик. Не лимит RPS.')}>{t('Auto concurrency','Авто-параллельность')}: {lanes.map(({op,min,max,peak})=>`${op==='read'?'GET':'PUT'} ${fmt(min)}–${fmt(max)} (${t('peak','пик')} ${fmt(peak)})`).join(' · ')}</span>;
+}
+function AccountingDetails({data}:{data:PulseAccounting}){
+ const {t,locale}=useI18n();const fmt=(n:number|undefined)=>n===undefined?'—':n.toLocaleString(locale,{maximumFractionDigits:2});
+ const errors=(op:'read'|'write')=>[data[`${op}_timeouts`],data[`${op}_transport_errors`],data[`${op}_http_errors`]];
+ return <>{(['read','write'] as const).map(op=>errors(op).some(n=>n!==undefined)&&<p key={op}>{op==='read'?'GET':'PUT'} · {t('Timeouts','Тайм-ауты')}: {fmt(errors(op)[0])} · {t('Transport','Транспорт')}: {fmt(errors(op)[1])} · {t('HTTP errors','Ошибки HTTP')}: {fmt(errors(op)[2])}</p>)}{data.pool&&<p>{t('PostgreSQL connection pool','Пул подключений PostgreSQL')} · {fmt(data.pool.in_use)} / {fmt(data.pool.max_open_connections)} {t('in use / cap','занято / лимит')} · {t('Waits','Ожиданий')}: {fmt(data.pool.wait_count)} · {fmt(data.pool.wait_ms)} {t('ms','мс')}</p>}</>;
+}
 export function PulseDashboard({run,draft,settingsLink,standLocked=false,benchmarkRequest,network,changeNetwork,networkLocked=false}:{run?:Run;draft?:Run;settingsLink?:()=>void;standLocked?:boolean;benchmarkRequest?:HTTPBenchmarkRequest;network?:NetworkSettings;changeNetwork?:(network:NetworkSettings)=>void;networkLocked?:boolean}){
  const {t,locale}=useI18n();const [filter,setFilter]=useState<Filter>('all');const [q,setQ]=useState<Quant>('p95_ms');const [source,setSource]=useState<Source>('sql');const [standOpen,setStandOpen]=useState<'cache'|'db'|null>(null);const [standVisited,setStandVisited]=useState(false);const [moving,setMoving]=useState(true);
  const shown=filter==='all'?(run?.series?.at(-1)?.mode??run?.results?.at(-1)?.mode):filter;const result=run?.results?.find(r=>r.mode===shown);const series=run?.series?.find(s=>s.mode===shown);const live=!!series?.partial&&run?.state==='running'&&run.phase===shown;
- // Prefer the last sealed interval over a 1 ms polling sliver.
- const last=series?.windows.at(live&&series.windows.length>1?-2:-1);
+ // Keep rate dials grounded in a complete measured interval.
+ const last=live?latestFullWindow(series):series?.windows.at(-1);
  const agg=live?last?.pulse:result?.pulse;const sec=live&&last?seconds(last):(result?.duration_ms??0)/1000;
  const settings=(run??draft)?.settings;const net=settings?.network;const maximum=!!settings&&isMaximum(settings);const readTarget=settings?.rate_mode==='unlimited'||maximum?undefined:settings?.rps;const writeTarget=settings?.rate_mode==='unlimited'||maximum?undefined:settings?.pulse?.write_rps??0;
  const editLink=(key:'client_rtt_ms'|'cache_rtt_ms'|'db_rtt_ms', label:string)=>{
@@ -83,9 +101,9 @@ export function PulseDashboard({run,draft,settingsLink,standLocked=false,benchma
  };
  const toggleStand=(key:'cache'|'db')=>{setStandVisited(true);setStandOpen(old=>old===key?null:key);};
  const configure=(key:'cache'|'db')=>settingsLink&&<button className="stand-open" type="button" aria-label={key==='cache'?t('Manage demo stand','Настройка OraCache'):t('Configure PostgreSQL','Настройка PostgreSQL')} aria-expanded={standOpen===key} onClick={()=>toggleStand(key)}><SlidersHorizontal/><span className="stand-open-label">{t('Configure','Настроить')}</span></button>;
- const m=agg?.ops;const complete=agg&&agg.missing===0;const getRate=rate(agg?.read.sent,sec),putRate=rate(agg?.write.sent,sec);
+ const m=live?(agg?.missing===0?agg.ops:undefined):phaseOps(result?.pulse);const complete=m!==undefined;const getRate=rate(agg?.read.sent,sec),putRate=rate(agg?.write.sent,sec);
  const dbRead=rate(live?complete?m?.select:undefined:result?.pg_selects,sec);const dbWrite=rate(live?complete?m?.update:undefined:result?.pulse?.pg_updates,sec);
- const cacheRead=rate(complete?m?.get:shown==='direct'&&result?0:undefined,sec),cacheWrite=rate(complete&&m?m.fill+m.invalidate:shown==='direct'&&result?0:undefined,sec);
+ const cacheRead=rate(complete?m?.get:shown==='direct'&&result&&!result.pulse?.accounting?0:undefined,sec),cacheWrite=rate(complete&&m?m.fill+m.invalidate:shown==='direct'&&result&&!result.pulse?.accounting?0:undefined,sec);
  // Scales follow like operations only, and use the whole recorded run so
  // switching the phase filter never changes its scale. A write target of 20
  // should not look like ~0% merely because the read target is 10,000.
@@ -96,7 +114,7 @@ export function PulseDashboard({run,draft,settingsLink,standLocked=false,benchma
  const readEnabled=maximum?!!settings?.pulse?.saturate_read:settings?.rate_mode==='unlimited'||(settings?.rps??1)>0;
  const writeEnabled=maximum?!!settings?.pulse?.saturate_write:settings?.rate_mode!=='unlimited'&&(settings?.pulse?.write_rps??0)>0;
 
- const stat=result?.pulse??(run?.live?.mode===shown?run?.live?.pulse:undefined);const preparing=run?.state==='running'&&run.phase==='warming_db';const finishing=run?.state==='running'&&run.results?.length===3;const observed=preparing?t('Preparing / warming outside timing','Подготовка / прогрев вне замера'):finishing?t('Final verification','Завершающая проверка'):live?t('Last measured interval','Последний интервал'):shown&&result?t('Recorded phase average','Среднее за этап'):t('Awaiting measurements','Ожидает замера');
+ const stat=result?.pulse??(run?.live?.mode===shown?run?.live?.pulse:undefined);const preparing=run?.state==='running'&&run.phase==='warming_db';const finishing=run?.state==='running'&&run.results?.length===3;const observed=preparing?t('Preparing / warming outside timing','Подготовка / прогрев вне замера'):finishing?t('Final verification','Завершающая проверка'):live?(last?t('Last measured interval (full)','Последний полный интервал'):t('Awaiting a full interval','Ожидаем полный интервал')):shown&&result?t('Recorded phase average','Среднее за этап'):t('Awaiting measurements','Ожидает замера');
  return <section className="pulse-board" aria-label="Pulse Flow"><header className="pulse-bar"><span className="pulse-mark"><Network size={20}/>{t('Topology & load','Топология и нагрузка')}</span><span className="pulse-caption">{observed}{shown&&!preparing&&!finishing?' · '+phaseLabel(shown,t):''}{settings&&isTimed(settings)?` · ${settings.pulse!.duration_sec} ${t('s offered/stage','с подачи/этап')}`:''}</span>{settingsLink&&<button type="button" className="button" onClick={settingsLink}><SlidersHorizontal size={14}/>{t('Network details','Подробности сети')}</button>}</header>
 
  <div className="pulse-map" data-live={live&&moving}><svg className="pulse-wires" viewBox="0 0 1000 300" preserveAspectRatio="none" aria-hidden="true"><path data-traffic={!!agg&&agg.read.sent+agg.write.sent>0} d="M264 150H405"/><path data-traffic={!!complete&&!!m&&m.select+m.update>0} d="M547 150C601 150 596 77 675 77"/><path data-traffic={!!complete&&!!m&&m.get+m.fill+m.invalidate>0} d="M547 150C601 150 596 222 675 222"/></svg>
@@ -106,11 +124,11 @@ export function PulseDashboard({run,draft,settingsLink,standLocked=false,benchma
  <Node kind="pg" title="PostgreSQL" icon={<Database/>} action={configure('db')}><Dial label={t("Read","Чтение")} n={dbRead} unit={t('QPS','SQL/с')} limit={scale('sql','read',dbRead)}/><Dial label={t("Write","Запись")} n={dbWrite} unit={t('QPS','SQL/с')} limit={scale('sql','write',dbWrite)} write/></Node>
  <Node kind="cache-node" title="OraCache" icon={<Layers3/>} action={configure('cache')}><Dial label={t("Read","Чтение")} n={cacheRead} unit={t('RPC/s','RPC/с')} limit={scale('cache','read',cacheRead)}/><Dial label={t("Write & invalidate","Запись / сброс")} n={cacheWrite} unit={t('RPC/s','RPC/с')} limit={scale('cache','write',cacheWrite)} write/></Node></div>
  {settingsLink&&standVisited&&<div hidden={!standOpen}><StandManager visible={standOpen!==null} locked={standLocked} benchmarkRequest={benchmarkRequest} focus={standOpen??undefined}/></div>}{run?.database&&<details className="pulse-notes"><summary>{t('Database configuration','Конфигурация БД')}</summary><DatabaseFacts data={run.database} recorded/></details>}
- <div className="pulse-foot"><span>{t('Emulated network delay (RTT)','Эмуляция задержки сети (RTT)')}</span>{live&&<button type="button" className="pulse-motion" aria-pressed={!moving} aria-label={moving?t('Pause path animation','Приостановить анимацию путей'):t('Resume path animation','Включить анимацию путей')} onClick={()=>setMoving(v=>!v)}>{moving?<Pause size={13}/>:<Play size={13}/>}</button>}{stat&&<span>{t('Skipped','Пропущено')}: {stat.read.late+stat.read.capacity+stat.write.late+stat.write.capacity} · {t('Errors','Ошибки')}: {stat.read.errors+stat.write.errors}</span>}</div>
+ <div className="pulse-foot"><span>{t('Emulated network delay (RTT)','Эмуляция задержки сети (RTT)')}</span>{live&&<button type="button" className="pulse-motion" aria-pressed={!moving} aria-label={moving?t('Pause path animation','Приостановить анимацию путей'):t('Resume path animation','Включить анимацию путей')} onClick={()=>setMoving(v=>!v)}>{moving?<Pause size={13}/>:<Play size={13}/>}</button>}{maximum&&settings?.pulse?.auto_concurrency!==false&&stat?.adaptive&&<AdaptiveTelemetry data={stat.adaptive}/>}{stat&&<span>{t('Skipped','Пропущено')}: {stat.read.late+stat.read.capacity+stat.write.late+stat.write.capacity} · {t('Errors','Ошибки')}: {stat.read.errors+stat.write.errors}</span>}</div>
  <section className="pulse-results"><header><h3><Activity/>{t('Measured results','Результаты замера')}</h3></header>
  <PhaseEvidence run={run} showRead={readEnabled} showWrite={writeEnabled} filter={filter} setFilter={setFilter}/>
 
  <div className="pulse-chart-tools"><label>{t('Latency','Задержка')} <select value={q} onChange={e=>setQ(e.target.value as Quant)}>{(['p50_ms','p95_ms','p99_ms'] as const).map(k=><option key={k} value={k}>{k.slice(0,3)}</option>)}</select></label><label>{t('Throughput','Нагрузка')} <select value={source} onChange={e=>setSource(e.target.value as Source)}><option value="sql">PostgreSQL · {t('QPS','SQL/с')}</option><option value="gen">{t('Generator','Генератор')} · RPS</option><option value="cache">OraCache · {t('RPC/s','RPC/с')}</option></select></label><small>{writeEnabled&&readEnabled?t('Solid: read · dashed: write','Сплошная: чтение · пунктир: запись'):null}</small></div>
  <div className="pulse-charts" data-dual={readEnabled&&writeEnabled}>{readEnabled&&<Chart run={run} filter={filter} op="read" q={q} title={t('Read latency','Задержка чтения')+' · '+(maximum?'≈':'')+q.slice(0,3)} unit={t('ms','мс')}/>} {writeEnabled&&<Chart run={run} filter={filter} op="write" q={q} title={t('Write latency','Задержка записи')+' · '+(maximum?'≈':'')+q.slice(0,3)} unit={t('ms','мс')}/>}<Chart run={run} filter={filter} op="read" q={q} source={source} title={source==='sql'?t('Database load','Нагрузка на БД'):source==='gen'?t('Requests sent','Отправлено генератором'):t('Cache operations','Операции кэша')} unit={source==='sql'?t('QPS','SQL/с'):source==='gen'?'RPS':t('RPC/s','RPC/с')}/></div>
- {stat&&<details className="pulse-notes"><summary>{t('Counter details','Как читать счётчики')}</summary><p>{t('Generator: sent HTTP attempts. SQL and cache operations: confirmed operations attributed to the HTTP response interval. SQL phase totals are checked against pg_stat_statements. Cache writes include fills and invalidations, not user PUTs.','Генератор: отправленные HTTP-запросы. Операции SQL и кэша отнесены к интервалу получения HTTP-ответа; итоги SQL сверены с pg_stat_statements. Запись кэша включает заполнения и инвалидации, а не только пользовательские PUT.')} PUT {stat.ops.fill.toLocaleString(locale)} · DELETE {stat.ops.invalidate.toLocaleString(locale)}.</p></details>}</section></section>
+ {stat&&<details className="pulse-notes"><summary>{t('Counter details','Как читать счётчики')}</summary><p>{t('Generator: HTTP attempts dispatched before waiting for a response. Interval SQL/RPC counts are confirmed by received responses; final SQL counts are completed statements observed by PostgreSQL. Cold starts with an empty namespace; warm uses its own namespace prefilled before timing. Cache writes include fills and invalidations, not user PUTs.','Генератор: попытки HTTP, зарегистрированные до ожидания ответа. SQL/RPC интервала — по полученным ответам; итог SQL — завершённые запросы PostgreSQL. Cold начинает с пустого пространства ключей; Warm прогревается отдельно до замера. Запись кэша включает заполнения и инвалидации, не только PUT.')} {stat.accounting? <>{t('Phase totals come from the drained server ledger; interval graphs retain response observations only.','Итоги этапа — из учёта сервиса; графики показывают только наблюдения по ответам.')} {t('Responses without counters','Ответов без счётчиков')}: {stat.missing.toLocaleString(locale)} · {t('Server failures','Ошибки сервиса')}: {(stat.accounting.failed_read+stat.accounting.failed_write).toLocaleString(locale)} · {t('Response write errors','Ошибки отправки ответа')}: {stat.accounting.response_write_errors.toLocaleString(locale)} · {stat.accounting.verified?t('Ledger verified','Учёт подтверждён'):t('Ledger not verified','Учёт не подтверждён')}.</>:<>PUT {stat.ops.fill.toLocaleString(locale)} · DELETE {stat.ops.invalidate.toLocaleString(locale)}.</>}</p>{stat.accounting&&<AccountingDetails data={stat.accounting}/>}</details>}</section></section>
 }

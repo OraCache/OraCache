@@ -1,6 +1,7 @@
 import type { Run,Result } from './benchmark';
 import {durationBounds,expectedOffers,isTimed,isMaximum} from './benchmark-duration';
 import {networkEvidence} from './benchmark-network-evidence';
+import {consistentPhaseCounters} from './benchmark-accounting';
 import type { BenchmarkTopology } from './benchmark-topology';
 import { modes, phaseLabel, type Phase } from './benchmark-chart-utils';
 import type { Translate } from './i18n';
@@ -62,11 +63,7 @@ export function readComparisonConstraint(run?:Run):ReadComparisonConstraint|unde
   if(rows.length!==modes.length||run.results?.length!==modes.length)return 'incomplete';
   if(rows.some(r=>r.errors||r.pulse&&(r.pulse.read.errors||r.pulse.write.errors)))return 'errors';
   if(rows.some(({pulse:p})=>p&&(p.read.late||p.write.late||p.read.capacity||p.write.capacity)))return 'skips';
-  if(rows.some(r=>{
-    const p=r.pulse;
-    return !validCount(r.db_selects)||r.db_selects!==r.pg_selects||['reset_or_eviction','counter_decreased','counter_inconsistent'].includes(r.pg_work_issue??'')||
-      p&&(p.missing!==0||p.ops.select!==r.pg_selects||(p.write.success>0||p.pg_updates!==undefined)&&p.ops.update!==p.pg_updates);
-  }))return 'counters';
+  if(rows.some(r=>!consistentPhaseCounters(r)))return 'counters';
   if(maximum)return rows.some(r=>!r.pulse||r.requests===0||r.success===0)?'incomplete':'maximum';
   if(n===undefined)return 'incomplete';
   const first=rows[0]!;

@@ -2,21 +2,168 @@ package profiledemo
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
+	"golang.org/x/sync/semaphore"
 )
 
 // Pulse uses its own mutable copy; the original synthetic profiles, the manual
 // inspector, and all user-defined data remain untouched even after a crash.
 type pulseKey struct{}
-type pulseCounts struct{ Select, Update, Get, Fill, Invalidate int }
+
+var errPulseIntegrity = errors.New("profile integrity check failed")
+
+type pulseCounts struct {
+	Select, Update, Get, Fill, Invalidate int
+	SelectAttempts, UpdateAttempts        int
+}
+type pulsePoolStats struct {
+	MaxOpen   int     `json:"max_open_connections"`
+	Open      int     `json:"open_connections"`
+	InUse     int     `json:"in_use"`
+	WaitCount int64   `json:"wait_count"`
+	WaitMS    float64 `json:"wait_ms"`
+}
+
+func (p *postgres) pulsePool() sql.DBStats { return p.db.Stats() }
+
+type pulseLedger struct {
+	mu                  sync.Mutex
+	closed              bool
+	done                chan struct{}
+	active              int
+	StartedRead         int         `json:"started_read"`
+	StartedWrite        int         `json:"started_write"`
+	CompletedRead       int         `json:"completed_read"`
+	CompletedWrite      int         `json:"completed_write"`
+	FailedRead          int         `json:"failed_read"`
+	FailedWrite         int         `json:"failed_write"`
+	IntegrityFailures   int         `json:"integrity_failures"`
+	ResponseWriteErrors int         `json:"response_write_errors"`
+	SelectAttempts      int         `json:"select_attempts"`
+	UpdateAttempts      int         `json:"update_attempts"`
+	Ops                 pulseCounts `json:"-"`
+	written             map[int]bool
+	poolStart           *sql.DBStats
+	Pool                *pulsePoolStats `json:"pool,omitempty"`
+}
+
+func newPulseLedger() *pulseLedger {
+	return &pulseLedger{done: make(chan struct{}), written: map[int]bool{}}
+}
+func (l *pulseLedger) begin(write bool, repo pulseRepository) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return false
+	}
+	if l.StartedRead+l.StartedWrite == 0 {
+		if p, ok := repo.(interface{ pulsePool() sql.DBStats }); ok {
+			v := p.pulsePool()
+			l.poolStart = &v
+		}
+	}
+	l.active++
+	if write {
+		l.StartedWrite++
+	} else {
+		l.StartedRead++
+	}
+	return true
+}
+func (l *pulseLedger) finish(write bool, id int, m pulseCounts, failed, responseError, integrity bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.active--
+	if integrity {
+		l.IntegrityFailures++
+	}
+	if write {
+		l.CompletedWrite++
+		if failed {
+			l.FailedWrite++
+		}
+		if m.Update > 0 {
+			l.written[id] = true
+		}
+	} else {
+		l.CompletedRead++
+		if failed {
+			l.FailedRead++
+		}
+	}
+	if responseError {
+		l.ResponseWriteErrors++
+	}
+	l.SelectAttempts += m.SelectAttempts
+	l.UpdateAttempts += m.UpdateAttempts
+	l.Ops.Select += m.Select
+	l.Ops.Update += m.Update
+	l.Ops.Get += m.Get
+	l.Ops.Fill += m.Fill
+	l.Ops.Invalidate += m.Invalidate
+	if l.closed && l.active == 0 {
+		close(l.done)
+	}
+}
+func (l *pulseLedger) seal() <-chan struct{} {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.closed {
+		l.closed = true
+		if l.active == 0 {
+			close(l.done)
+		}
+	}
+	return l.done
+}
+func (s *service) drainPulse(w http.ResponseWriter, r *http.Request) {
+	s.pulse.mu.RLock()
+	defer s.pulse.mu.RUnlock()
+	if s.pulse.active != r.URL.Query().Get("namespace") || s.pulse.ledger == nil {
+		fail(w, 409, "Benchmark namespace no longer active")
+		return
+	}
+	l := s.pulse.ledger
+	select {
+	case <-l.seal():
+	case <-r.Context().Done():
+		fail(w, 503, "Benchmark phase did not drain")
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.poolStart != nil {
+		if p, ok := s.repo.(interface{ pulsePool() sql.DBStats }); ok {
+			v := p.pulsePool()
+			d := v.WaitDuration - l.poolStart.WaitDuration
+			n := v.WaitCount - l.poolStart.WaitCount
+			if n >= 0 && d >= 0 {
+				l.Pool = &pulsePoolStats{MaxOpen: v.MaxOpenConnections, Open: v.OpenConnections, InUse: v.InUse, WaitCount: n, WaitMS: float64(d) / float64(time.Millisecond)}
+			}
+		}
+	}
+	keys := make([]int, 0, len(l.written))
+	for id := range l.written {
+		keys = append(keys, id)
+	}
+	sort.Ints(keys)
+	writeJSON(w, 200, struct {
+		*pulseLedger
+		Operations map[string]int `json:"ops"`
+		Written    []int          `json:"written_ids"`
+	}{l, map[string]int{"select": l.Ops.Select, "update": l.Ops.Update, "get": l.Ops.Get, "fill": l.Ops.Fill, "invalidate": l.Ops.Invalidate}, keys})
+}
 
 func pulseMeter(ctx context.Context) *pulseCounts {
 	m, _ := ctx.Value(pulseKey{}).(*pulseCounts)
@@ -27,7 +174,9 @@ type pulseState struct {
 	mu         sync.RWMutex
 	active     string
 	activeView view
-	keys       [256]sync.RWMutex
+	keys       [256]*semaphore.Weighted
+	fills      pulseFills
+	ledger     *pulseLedger
 }
 
 var pulseNamespace = regexp.MustCompile("^bench-[0-9a-f]{32}-(direct|cold|warm)$")
@@ -87,7 +236,7 @@ func (p *postgres) pulseUpdate(ctx context.Context, id int, city string) error {
 		return e
 	}
 	if n != 1 {
-		return errors.New("missing synthetic profile")
+		return errPulseIntegrity
 	}
 	return nil
 }
@@ -110,8 +259,14 @@ func (s *service) preparePulse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.pulse.active = ns
+	s.pulse.ledger = newPulseLedger()
+	for i := range s.pulse.keys {
+		if s.pulse.keys[i] == nil {
+			s.pulse.keys[i] = semaphore.NewWeighted(256)
+		}
+	}
 	s.pulse.activeView = v
-	writeJSON(w, 200, map[string]bool{"ready": true})
+	writeJSON(w, 200, map[string]bool{"ready": true, "accounting_v1": true})
 }
 func (s *service) pulseProfile(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
@@ -130,12 +285,33 @@ func (s *service) pulseProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	meter := pulseCounts{}
 	ctx := context.WithValue(r.Context(), pulseKey{}, &meter)
-	lock := &s.pulse.keys[id%len(s.pulse.keys)]
+	lock := s.pulse.keys[id%len(s.pulse.keys)]
+	write := r.Method == http.MethodPut
+	responseError := false
+	if q.Get("measured") == "1" {
+		l := s.pulse.ledger
+		if !l.begin(write, repo) {
+			fail(w, 409, "Benchmark phase is sealed")
+			return
+		}
+		defer func() {
+			l.finish(write, id, meter, e != nil, responseError, errors.Is(e, errPulseIntegrity) || errors.Is(e, sql.ErrNoRows))
+		}()
+	}
+	weight := int64(1)
+	if write {
+		weight = 256
+	}
+	e = lock.Acquire(ctx, weight)
+	if e == nil {
+		defer lock.Release(weight)
+		e = ctx.Err()
+	}
 	var source string
 	var data []byte
-	if r.Method == http.MethodPut {
-		lock.Lock()
-		defer lock.Unlock()
+	if e != nil {
+		// A cancelled lock wait never reaches a dependency.
+	} else if write {
 		city := "Pulse " + strconv.Itoa(id)
 		if mode == "cache" {
 			// Only the run's fixed projection is served in this namespace. Invalidate
@@ -150,6 +326,7 @@ func (s *service) pulseProfile(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if e == nil {
+			meter.UpdateAttempts++
 			e = repo.pulseUpdate(ctx, id, city)
 			if e == nil {
 				meter.Update++
@@ -158,8 +335,6 @@ func (s *service) pulseProfile(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	} else {
-		lock.RLock()
-		defer lock.RUnlock()
 		data, source, _, e = s.read(ctx, id, mode, ns, v)
 	}
 	for k, n := range map[string]int{"Select": meter.Select, "Update": meter.Update, "Get": meter.Get, "Fill": meter.Fill, "Invalidate": meter.Invalidate} {
@@ -167,9 +342,12 @@ func (s *service) pulseProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("X-Profile-Source", source)
 	if e != nil {
-		fail(w, 503, "Benchmark profile operation failed")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(503)
+		responseError = json.NewEncoder(w).Encode(map[string]string{"error": "Benchmark profile operation failed"}) != nil
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write(data)
+	_, writeErr := w.Write(data)
+	responseError = writeErr != nil
 }

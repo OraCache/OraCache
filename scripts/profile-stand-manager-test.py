@@ -99,6 +99,11 @@ class ControllerTest(unittest.TestCase):
     def test_timed_benchmark_validation(self):
         settings={"scenario":"read","requests":300,"rps":10000,"pulse":{"write_rps":2000,"auto_concurrency":True,"duration_sec":60}}
         self.assertEqual(m.validate_benchmark(settings,m.DEFAULT),settings)
+        self.assertEqual(m.validate_benchmark({**settings,"concurrency":256},m.DEFAULT)["concurrency"],256)
+        with self.assertRaises(ValueError):
+            m.validate_benchmark({**settings,"concurrency":257},m.DEFAULT)
+        with self.assertRaises(ValueError):
+            m.validate_benchmark({"rps":100,"concurrency":33},m.DEFAULT)
         self.assertEqual(m.validate_benchmark({**settings,"requests":720000},m.DEFAULT)["requests"],720000)
         self.assertEqual(m.validate_benchmark({"rps":1,"pulse":{"duration_sec":1}},m.DEFAULT)["rps"],1)
         self.assertEqual(m.validate_benchmark({"rps":0,"pulse":{"write_rps":1,"duration_sec":1}},m.DEFAULT)["rps"],0)

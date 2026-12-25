@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -400,6 +401,206 @@ func TestSaturationRejectionsWithCompleteEvidenceRemainMeasured(t *testing.T) {
 		for _, r := range got.Results {
 			if r.Success != 0 || r.Errors == 0 || r.Pulse.Read.Errors != r.Pulse.Read.Sent || r.Pulse.Missing != 0 || r.PGSelects != 0 || r.Pulse.Read.P95 != nil {
 				t.Fatalf("invalid overload evidence %+v", r)
+			}
+		}
+	}
+}
+
+// A lost transport response is not a lost DB write. The fake server records
+// selected work before a connection is closed, then the drain endpoint returns
+// the server's independent accounting. The loader must verify written IDs.
+func TestSaturationLostResponseReconcilesAllPhases(t *testing.T) {
+	f := &timedFakeProfiles{cache: map[string]bool{}}
+	var mu sync.Mutex
+	var a PulseAccounting
+	lostRead, lostWrite := false, false
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/control"), "/measure")
+		switch path {
+		case "/pulse/prepare":
+			f.ServeHTTP(httptest.NewRecorder(), r)
+			mu.Lock()
+			a = PulseAccounting{}
+			lostRead, lostWrite = false, false
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]bool{"ready": true, "accounting_v1": true})
+			return
+		case "/pulse/drain":
+			mu.Lock()
+			defer mu.Unlock()
+			_ = json.NewEncoder(w).Encode(a)
+			return
+		}
+		if !strings.HasPrefix(r.URL.Path, "/measure/") {
+			f.ServeHTTP(w, r)
+			return
+		}
+		if r.URL.Query().Get("measured") != "1" {
+			t.Error("measured accounting marker absent")
+		}
+		rr := httptest.NewRecorder()
+		f.ServeHTTP(rr, r)
+		write := r.Method == http.MethodPut
+		mu.Lock()
+		var lose bool
+		if write {
+			a.StartedWrite++
+			a.CompletedWrite++
+			id, _ := strconv.Atoi(strings.TrimPrefix(path, "/pulse/profiles/"))
+			if !slices.Contains(a.WrittenIDs, id) {
+				a.WrittenIDs = append(a.WrittenIDs, id)
+			}
+			lose = !lostWrite
+			lostWrite = true
+		} else {
+			a.StartedRead++
+			a.CompletedRead++
+			lose = !lostRead
+			lostRead = true
+		}
+		for k, ptr := range map[string]*int{"Select": &a.Ops.Select, "Update": &a.Ops.Update, "Get": &a.Ops.Get, "Fill": &a.Ops.Fill, "Invalidate": &a.Ops.Invalidate} {
+			n, _ := strconv.Atoi(rr.Header().Get("X-Pulse-" + k))
+			*ptr += n
+		}
+		a.SelectAttempts = a.Ops.Select
+		a.UpdateAttempts = a.Ops.Update
+		mu.Unlock()
+		if lose {
+			if write {
+				conn, _, e := w.(http.Hijacker).Hijack()
+				if e != nil {
+					t.Error(e)
+					return
+				}
+				_ = conn.Close()
+				return
+			}
+			// Deliberately omit the response observation but preserve the completed
+			// server operation. Avoid client GET automatic retry by responding with a
+			// complete response lacking observation headers, as a proxy might do.
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		for k, vs := range rr.Header() {
+			for _, v := range vs {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(rr.Code)
+		_, _ = w.Write(rr.Body.Bytes())
+	}))
+	defer h.Close()
+	svc, e := NewWithNetwork(h.URL+"/measure", h.URL+"/control", "")
+	if e != nil {
+		t.Fatal(e)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	w := httptest.NewRecorder()
+	svc.Handler(ctx).ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/runs", strings.NewReader(`{"concurrency":4,"pulse":{"duration_sec":1,"saturate_read":true,"saturate_write":true}}`)))
+	if w.Code != 202 {
+		t.Fatal(w.Body.String())
+	}
+	svc.Wait()
+	run := svc.current()
+	if run.State != "done" || len(run.Results) != 3 {
+		t.Fatalf("run state=%s results=%d error=%s", run.State, len(run.Results), run.Error)
+	}
+	for _, r := range run.Results {
+		p := r.Pulse
+		if p.Missing != 2 || p.Accounting == nil || !p.Accounting.Verified || p.Accounting.Ops.Update <= p.Ops.Update || p.Accounting.WrittenKeys != p.Verified || p.Accounting.WriteTransportErrors != 1 || len(p.Accounting.WrittenIDs) > 0 {
+			t.Fatalf("bad recovered result %+v", p)
+		}
+	}
+}
+func TestPulseAccountingRejectsUncertainWritesAndCounterMismatch(t *testing.T) {
+	p := PulseResult{PulseWindow: PulseWindow{Read: PulseOp{Sent: 10, Success: 8, Errors: 2}, Write: PulseOp{Sent: 10, Success: 8, Errors: 2}, Ops: PulseCounts{Select: 8, Update: 8}}}
+	a := PulseAccounting{StartedRead: 10, CompletedRead: 10, FailedRead: 1, StartedWrite: 10, CompletedWrite: 10, FailedWrite: 1, SelectAttempts: 10, UpdateAttempts: 10, Ops: PulseCounts{Select: 9, Update: 9}, WrittenIDs: []int{2}}
+	if e := a.reconcile(p, 10, 9, 9); e != nil {
+		t.Fatal(e)
+	}
+	if e := a.reconcile(p, 10, 9, 10); e == nil {
+		t.Fatal("uncertain committed write accepted")
+	}
+	if e := a.reconcile(p, 10, 11, 9); e == nil {
+		t.Fatal("outside SQL attempts accepted")
+	}
+	a.CompletedRead = 9
+	if e := a.reconcile(p, 10, 9, 9); e == nil {
+		t.Fatal("undrained phase accepted")
+	}
+}
+
+func TestPulseWakeQuantumPreservesDueTraceAndDeadline(t *testing.T) {
+	cfg, e := (Settings{RPS: 10000, Pulse: &PulseSettings{DurationSec: 1, WriteRPS: 2000}}).defaults()
+	if e != nil {
+		t.Fatal(e)
+	}
+	c := newPulseCursor(cfg, trace(cfg))
+	var prev time.Duration
+	wakes := map[time.Duration]bool{}
+	for o, ok := c.next(); ok; o, ok = c.next() {
+		w := pulseWake(o.due, time.Second, 12000)
+		if w < o.due || w-o.due >= time.Millisecond || w >= time.Second || w < prev {
+			t.Fatalf("invalid wake %v due %v prev %v", w, o.due, prev)
+		}
+		wakes[w] = true
+		prev = w
+	}
+	if len(wakes) > 1020 {
+		t.Fatalf("too many wakeups %d", len(wakes))
+	}
+	if pulseWake(500*time.Millisecond, time.Second, 2) != 500*time.Millisecond || pulseGrace(12000) != 5*time.Millisecond {
+		t.Fatal("low rate or grace changed")
+	}
+}
+
+func TestAutomaticSaturationAdaptiveTelemetryReconciles(t *testing.T) {
+	svc, _ := startTimedFake(t, `{"pulse":{"duration_sec":2,"saturate_read":true,"saturate_write":true,"auto_concurrency":true}}`, 5*time.Millisecond)
+	done := make(chan struct{})
+	var polling sync.WaitGroup
+	polling.Go(func() {
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				_ = svc.current()
+			}
+		}
+	})
+	svc.Wait()
+	close(done)
+	polling.Wait()
+	run := svc.current()
+	if run.State != "done" || len(run.Results) != 3 {
+		t.Fatalf("adaptive run failed: %s %s", run.State, run.Error)
+	}
+	for _, r := range run.Results {
+		p := r.Pulse
+		if p.Adaptive == nil || p.Adaptive.Policy != pulseAdaptivePolicy {
+			t.Fatal("adaptive evidence missing")
+		}
+		for _, lane := range []struct {
+			windows        []PulseAdaptiveWindow
+			op             PulseOp
+			first, ceiling int
+		}{{p.Adaptive.Read, p.Read, 8, 192}, {p.Adaptive.Write, p.Write, 4, 64}} {
+			if len(lane.windows) < 2 || lane.windows[0].Limit != lane.first {
+				t.Fatalf("invalid initial lane %+v", lane.windows)
+			}
+			var successes, failures int
+			for _, w := range lane.windows {
+				if w.Limit < 1 || w.NextLimit > lane.ceiling || w.PeakInFlight > lane.ceiling || w.EndMS < w.StartMS {
+					t.Fatalf("invalid adaptive bounds %+v", w)
+				}
+				successes += w.Success
+				failures += w.Errors
+			}
+			if successes != lane.op.Success || failures != lane.op.Errors {
+				t.Fatalf("adaptive completions %d/%d vs recorder %d/%d", successes, failures, lane.op.Success, lane.op.Errors)
 			}
 		}
 	}

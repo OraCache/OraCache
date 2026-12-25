@@ -1,4 +1,5 @@
 import {completeEvidence} from './benchmark-repeatability';
+import {consistentPhaseCounters} from './benchmark-accounting';
 import {expectedOffers,isTimed} from './benchmark-duration';
 import { RawRunDownload } from './benchmark-export-controls';
 import type { Result, Run } from './benchmark';
@@ -18,7 +19,7 @@ const qps = (r: Result) => r.duration_ms > 0 ? r.pg_selects * 1000 / r.duration_
 export function resultWarnings(results: Result[], t: Translate = english, relative=true): string[] {
   const warnings: string[] = [];
   if (results.some(r => r.errors > 0)) warnings.push(t('Some requests failed or returned mismatching data. Latency percentiles cover successful requests only.', 'Часть запросов завершилась ошибкой или вернула несовпадающие данные. Перцентили задержки рассчитаны только по успешным запросам.'));
-  if (results.some(r => r.db_selects !== r.pg_selects)) warnings.push(t('Application SELECT count differs from PostgreSQL observations. Other database traffic or measurement errors may affect this run.', 'Число SELECT в приложении отличается от наблюдений PostgreSQL. На результаты могли повлиять другие обращения к БД или ошибки измерения.'));
+  if (results.some(r => r.pulse?.accounting?!consistentPhaseCounters(r):r.db_selects !== r.pg_selects)) warnings.push(t('Application SELECT count differs from PostgreSQL observations. Other database traffic or measurement errors may affect this run.', 'Число SELECT в приложении отличается от наблюдений PostgreSQL. На результаты могли повлиять другие обращения к БД или ошибки измерения.'));
   const direct = results.find(r => r.mode === 'direct');
   const warm = results.find(r => r.mode === 'warm');
   if(warm&&warm.misses>0)warnings.push(t('The warm replay still had cache misses. Identical key order does not guarantee retention; check the measured hit rate, TTL and capacity.','В прогретом этапе остались промахи. Повтор того же порядка ключей не гарантирует их сохранность; смотрите фактическую долю HIT, TTL и ёмкость кэша.'));
@@ -56,7 +57,7 @@ export function BenchmarkResults({results,run}:{results:Result[];run?:Run}) {
             [t('Phase duration (ms)', 'Длительность этапа (мс)'), (r: Result) => fmt(r.duration_ms, 2)],
             [t('Actual requests/s', 'Фактических запросов/с'), (r: Result) => fmt(r.rps, 1)],
             [t('PostgreSQL SELECTs', 'SELECT в PostgreSQL'), (r: Result) => fmt(r.pg_selects)],
-            [t('App SELECTs', 'SELECT приложения'), (r: Result) => fmt(r.db_selects)],
+            [results.some(r=>r.pulse?.accounting)?t('App SELECT attempts','Попытки SELECT приложения'):t('App SELECTs', 'SELECT приложения'), (r: Result) => fmt(r.db_selects)],
             [t('PostgreSQL SELECTs/s', 'SELECT в PostgreSQL/с'), (r: Result) => fmt(qps(r), 1)],
             ...workRows,
             [t('Cache hit rate', 'Доля попаданий в кэш'), rate],

@@ -5,6 +5,7 @@ import {modes, phaseLabel, type Phase} from './benchmark-chart-utils';
 import {useI18n,type Translate} from './i18n';
 import {readComparisonConstraint,type ReadComparisonConstraint} from './benchmark-repeatability';
 import {expectedOffers,isTimed,isMaximum} from './benchmark-duration';
+import {normalizedSQL} from './benchmark-accounting';
 
 type Metric = 'read' | 'write' | 'select' | 'update';
 type Slots = [number | undefined, number | undefined, number | undefined];
@@ -12,7 +13,7 @@ type Slots = [number | undefined, number | undefined, number | undefined];
 const finite = (n: number | undefined) => n !== undefined && Number.isFinite(n) && n >= 0 ? n : undefined;
 function measure(r: Result | undefined, what: Metric, maximum=false) {
   if (!r) return undefined;
-  if (what === 'select'||what==='update') {const p=r.pulse,value=finite(what==='select'?r.pg_selects:p?.pg_updates);if(!maximum)return value;const success=what==='select'?p?.read.success:p?.write.success;const matched=what==='select'?r.db_selects===r.pg_selects&&p?.ops.select===r.pg_selects:p?.ops.update===p?.pg_updates;return value!==undefined&&success&&p?.missing===0&&matched?value*100/success:undefined;}
+  if (what === 'select'||what==='update') {const p=r.pulse,value=finite(what==='select'?r.pg_selects:p?.pg_updates);if(!maximum)return value;return normalizedSQL(r,what==='select'?'read':'write');}
   if (r.pulse) return r.pulse[what].success > 0 ? finite(r.pulse[what].p95_ms) : undefined;
   return what === 'read' && r.success > 0 ? finite(r.p95_ms) : undefined;
 }

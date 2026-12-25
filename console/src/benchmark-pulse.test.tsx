@@ -1,6 +1,6 @@
 import {describe,expect,it} from 'vitest';
 import {renderToStaticMarkup} from 'react-dom/server';
-import {PulseDashboard, type PulseWindow} from './benchmark-pulse';
+import {PulseDashboard,latestFullWindow, type PulseWindow} from './benchmark-pulse';
 import type {Run,PhaseSeries,PhaseWindow,Result} from './benchmark';
 import {I18nProvider} from './i18n';
 
@@ -45,5 +45,25 @@ describe('Pulse Flow telemetry',()=>{
     const incomplete={...counters,missing:1};
     const run:Run={...draft,state:'running',phase:'warm',series:[{...seriesFor('warm',incomplete),partial:true}]};
     expect(dialValues(render(run))).toEqual(['194','19',undefined,undefined,undefined,undefined]);
+  });
+  it('waits for a sealed full interval and ignores the trailing polling sliver',()=>{
+    const full=windowFor(counters),partial={...full,start_ms:0,end_ms:40};const one={...seriesFor('warm',counters),partial:true,windows:[partial]};
+    expect(latestFullWindow(one)).toBeUndefined();const run:Run={...draft,state:'running',phase:'warm',series:[one]};expect(dialValues(render(run))).toEqual(Array(6).fill(undefined));expect(render(run)).toContain('Awaiting a full interval');
+    expect(latestFullWindow({...one,windows:[full,{...partial,start_ms:1000,end_ms:1040}]})).toEqual(full);
+  });
+  it('uses verified server totals only for completed phases, leaving missing response intervals unavailable',()=>{
+    const response={...counters,missing:4,ops:{...counters.ops,get:180,select:48}};
+    const row=rowFor('warm',response);const ledger={verified:true,started_read:194,started_write:19,completed_read:194,completed_write:19,failed_read:4,failed_write:0,response_write_errors:4,select_attempts:51,update_attempts:19,ops:{...counters.ops,get:194,select:49},read_timeouts:4,write_timeouts:0};
+    const measured={...row,db_selects:51,pg_selects:50,pulse:{...row.pulse!,accounting:ledger}};
+    const run:Run={...draft,state:'done',phase:'done',results:[measured],series:[seriesFor('warm',response)]};
+    const markup=render(run);expect(dialValues(markup)).toEqual(['194','19','50','19','194','69']);expect(markup).toContain('Ledger verified');expect(markup).toContain('Timeouts');expect(markup).toContain('Responses without counters');
+    const bad={...run,results:[{...measured,pulse:{...measured.pulse,accounting:{...ledger,verified:false}}}]};
+    expect(dialValues(render(bad))).toEqual(['194','19','50','19',undefined,undefined]);
+    const active:Run={...run,state:'running',phase:'warm',results:[],series:[{...seriesFor('warm',response),partial:true}]};expect(dialValues(render(active))).toEqual(['194','19',undefined,undefined,undefined,undefined]);
+  });
+  it('shows adaptive admitted range separately from observed in-flight peak, only for maximum auto',()=>{
+    const row=rowFor('warm',counters);const window={start_ms:0,end_ms:500,limit:8,next_limit:12,in_flight:6,peak_in_flight:8,mean_in_flight:5,success:50,errors:0,mean_latency_ms:2,reason:'probe_up'};
+    const run:Run={...draft,state:'done',phase:'done',settings:{...draft.settings,rps:0,pulse:{auto_concurrency:true,write_rps:0,duration_sec:1,saturate_read:true,saturate_write:false}},results:[{...row,pulse:{...row.pulse!,adaptive:{policy:'adaptive-capacity-v1',read:[window,{...window,start_ms:500,end_ms:1000,limit:12,next_limit:18,peak_in_flight:11}]}}}],series:[seriesFor('warm',counters)]};
+    expect(render(run)).toContain('GET 8–12 (peak 11)');expect(render(run)).not.toContain('GET 8–18');expect(render({...run,settings:{...run.settings,pulse:{...run.settings.pulse!,auto_concurrency:false}}})).not.toContain('GET 8–12');
   });
 });
