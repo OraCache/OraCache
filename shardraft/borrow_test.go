@@ -118,14 +118,18 @@ func TestGetBorrowedFollowerMatchesGet(t *testing.T) {
 			nodes, _ := newBorrowCluster(t, mode)
 			c := &cluster{nodes: nodes}
 			leader := c.leader(t, 0)
-			put(t, leader, "k", "value")
+			written := put(t, leader, "k", "value")
 			for _, n := range nodes {
 				if n == leader {
 					continue
 				}
-				eventually(t, "follower applied", func() bool {
-					_, err := n.Get(context.Background(), &pb.GetRequest{Key: "k"})
-					return (err == nil) == (mode == shardraft.Local)
+				eventually(t, "follower read mode and revision", func() bool {
+					g, err := n.Get(context.Background(), &pb.GetRequest{Key: "k"})
+					if mode != shardraft.Local {
+						return err != nil
+					}
+					// A local MISS can succeed before the follower applies the PUT.
+					return err == nil && g.Status == pb.GetStatus_GET_STATUS_HIT && g.Rev == written.Rev
 				})
 				g1, e1 := n.GetBorrowed(context.Background(), &pb.GetRequest{Key: "k"})
 				g2, e2 := n.Get(context.Background(), &pb.GetRequest{Key: "k"})
