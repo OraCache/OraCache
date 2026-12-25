@@ -19,22 +19,24 @@ import (
 const _ = grpc.SupportPackageIsVersion8
 
 const (
-	ShardAdmin_AddShard_FullMethodName     = "/sharding.v1.ShardAdmin/AddShard"
-	ShardAdmin_RemoveShard_FullMethodName  = "/sharding.v1.ShardAdmin/RemoveShard"
-	ShardAdmin_GetOperation_FullMethodName = "/sharding.v1.ShardAdmin/GetOperation"
-	ShardAdmin_GetConfig_FullMethodName    = "/sharding.v1.ShardAdmin/GetConfig"
+	ShardAdmin_AddShard_FullMethodName      = "/sharding.v1.ShardAdmin/AddShard"
+	ShardAdmin_RemoveShard_FullMethodName   = "/sharding.v1.ShardAdmin/RemoveShard"
+	ShardAdmin_GetOperation_FullMethodName  = "/sharding.v1.ShardAdmin/GetOperation"
+	ShardAdmin_GetConfig_FullMethodName     = "/sharding.v1.ShardAdmin/GetConfig"
+	ShardAdmin_GetCandidates_FullMethodName = "/sharding.v1.ShardAdmin/GetCandidates"
 )
 
 // ShardAdminClient is the client API for ShardAdmin service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
-// Public administration of a preconfigured multi-region cluster.
+// Public administration of a multi-region cluster.
 type ShardAdminClient interface {
 	AddShard(ctx context.Context, in *AddShardRequest, opts ...grpc.CallOption) (*Operation, error)
 	RemoveShard(ctx context.Context, in *RemoveShardRequest, opts ...grpc.CallOption) (*Operation, error)
 	GetOperation(ctx context.Context, in *GetOperationRequest, opts ...grpc.CallOption) (*Operation, error)
 	GetConfig(ctx context.Context, in *GetConfigRequest, opts ...grpc.CallOption) (*Topology, error)
+	GetCandidates(ctx context.Context, in *GetCandidatesRequest, opts ...grpc.CallOption) (*GetCandidatesResponse, error)
 }
 
 type shardAdminClient struct {
@@ -85,16 +87,27 @@ func (c *shardAdminClient) GetConfig(ctx context.Context, in *GetConfigRequest, 
 	return out, nil
 }
 
+func (c *shardAdminClient) GetCandidates(ctx context.Context, in *GetCandidatesRequest, opts ...grpc.CallOption) (*GetCandidatesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetCandidatesResponse)
+	err := c.cc.Invoke(ctx, ShardAdmin_GetCandidates_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ShardAdminServer is the server API for ShardAdmin service.
 // All implementations must embed UnimplementedShardAdminServer
 // for forward compatibility
 //
-// Public administration of a preconfigured multi-region cluster.
+// Public administration of a multi-region cluster.
 type ShardAdminServer interface {
 	AddShard(context.Context, *AddShardRequest) (*Operation, error)
 	RemoveShard(context.Context, *RemoveShardRequest) (*Operation, error)
 	GetOperation(context.Context, *GetOperationRequest) (*Operation, error)
 	GetConfig(context.Context, *GetConfigRequest) (*Topology, error)
+	GetCandidates(context.Context, *GetCandidatesRequest) (*GetCandidatesResponse, error)
 	mustEmbedUnimplementedShardAdminServer()
 }
 
@@ -113,6 +126,9 @@ func (UnimplementedShardAdminServer) GetOperation(context.Context, *GetOperation
 }
 func (UnimplementedShardAdminServer) GetConfig(context.Context, *GetConfigRequest) (*Topology, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetConfig not implemented")
+}
+func (UnimplementedShardAdminServer) GetCandidates(context.Context, *GetCandidatesRequest) (*GetCandidatesResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetCandidates not implemented")
 }
 func (UnimplementedShardAdminServer) mustEmbedUnimplementedShardAdminServer() {}
 
@@ -199,6 +215,24 @@ func _ShardAdmin_GetConfig_Handler(srv interface{}, ctx context.Context, dec fun
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ShardAdmin_GetCandidates_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetCandidatesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ShardAdminServer).GetCandidates(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ShardAdmin_GetCandidates_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ShardAdminServer).GetCandidates(ctx, req.(*GetCandidatesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ShardAdmin_ServiceDesc is the grpc.ServiceDesc for ShardAdmin service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -221,6 +255,10 @@ var ShardAdmin_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetConfig",
 			Handler:    _ShardAdmin_GetConfig_Handler,
+		},
+		{
+			MethodName: "GetCandidates",
+			Handler:    _ShardAdmin_GetCandidates_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

@@ -25,3 +25,6 @@ func (a *ShardAdmin) GetOperation(ctx context.Context, r *spb.GetOperationReques
 func (a *ShardAdmin) GetConfig(ctx context.Context, r *spb.GetConfigRequest) (*spb.Topology, error) {
 	return a.Client.GetConfig(ctx, r)
 }
+func (a *ShardAdmin) GetCandidates(ctx context.Context, r *spb.GetCandidatesRequest) (*spb.GetCandidatesResponse, error) {
+	return a.Client.GetCandidates(ctx, r)
+}

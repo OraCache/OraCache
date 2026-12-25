@@ -351,6 +351,9 @@ func (a *Agent) pullConfig(ctx context.Context) error {
 		return err
 	}
 	if resp.Config != nil {
+		// BucketCount is local catalog metadata. The wire format carries the
+		// map separately, and its size stays fixed as the group catalog grows.
+		next.BucketCount = uint32(len(top.GetTarget()))
 		if err := a.holder.ApplyView(next); err != nil {
 			return fmt.Errorf("get config: apply config: %w", err)
 		}

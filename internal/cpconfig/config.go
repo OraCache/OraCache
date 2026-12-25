@@ -156,6 +156,9 @@ type Node struct {
 // Ready/Readable/Writable заполняются live-view по heartbeat. В статическом
 // bootstrap snapshot они могут быть false.
 type PartitionAssignment struct {
+	// CP-only. A new group can report Raft readiness before its nodes
+	// have received the catalog that lets them serve cache requests.
+	AddedRevision           uint64   `json:"added_revision,omitempty"`
 	PartitionID             uint32   `json:"partition_id"`
 	Region                  string   `json:"region"`
 	GroupID                 string   `json:"group_id,omitempty"`
@@ -256,6 +259,9 @@ func (c *Config) Validate() error {
 	}
 	for i := range c.Partitions {
 		a := c.Partitions[i]
+		if a.AddedRevision > c.Revision || (a.AddedRevision != 0 && c.BucketCount == 0) {
+			return fmt.Errorf("%w: invalid catalog revision for assignment (%s,%d)", ErrInvalidConfig, a.Region, a.PartitionID)
+		}
 		if a.PartitionID >= c.PartitionCount {
 			return fmt.Errorf("%w: partition %d is outside [0,%d)", ErrInvalidConfig, a.PartitionID, c.PartitionCount)
 		}

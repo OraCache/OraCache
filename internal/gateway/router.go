@@ -101,7 +101,7 @@ func (r *Router) Apply(cfg *cpconfig.Config) error {
 
 // ApplyView применяет live-view с тем же revision, что и текущая конфигурация.
 // Это позволяет обновлять liveness и лидеров без изменения revision топологии.
-// Более старая revision и изменение числа партиций отклоняются.
+// Для фиксированных партиций размер таблицы маршрутизации неизменяем.
 func (r *Router) ApplyView(cfg *cpconfig.Config) error { return r.ApplyTopology(cfg, nil) }
 
 // ApplyTopology publishes a complete CP view and its bucket map together.
@@ -133,7 +133,8 @@ func (r *Router) apply(cfg *cpconfig.Config, top *spb.Topology, live bool) error
 		if cfg.Revision < old.revision || !live && cfg.Revision == old.revision {
 			return fmt.Errorf("%w: have %d, got %d", ErrStaleRevision, old.revision, cfg.Revision)
 		}
-		if cfg.PartitionCount != old.partitionCount {
+		growing := old.topology != nil && top != nil && cfg.Revision > old.revision && cfg.PartitionCount > old.partitionCount
+		if cfg.PartitionCount != old.partitionCount && !growing {
 			return fmt.Errorf("%w: have %d, got %d", ErrPartitionCountChanged, old.partitionCount, cfg.PartitionCount)
 		}
 		if live {

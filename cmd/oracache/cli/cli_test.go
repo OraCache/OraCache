@@ -35,20 +35,20 @@ type shardAdminStub struct {
 	spb.UnimplementedShardAdminServer
 }
 
-func (shardAdminStub) RemoveShard(_ context.Context, req *spb.RemoveShardRequest) (*spb.Operation, error) {
-	return &spb.Operation{Id: "op-2", ShardId: req.ShardId, Action: "REMOVE"}, nil
+func (shardAdminStub) GetCandidates(context.Context, *spb.GetCandidatesRequest) (*spb.GetCandidatesResponse, error) {
+	return &spb.GetCandidatesResponse{NextShardId: "8"}, nil
 }
 
-func TestShardRemove(t *testing.T) {
-	serveCLI(t)
-	var out, stderr bytes.Buffer
-	if code := Run([]string{"shard", "remove", "0"}, forbiddenReader{}, &out, &stderr); code != 0 {
-		t.Fatalf("code=%d %s", code, stderr.String())
+func (shardAdminStub) AddShard(_ context.Context, req *spb.AddShardRequest) (*spb.Operation, error) {
+	id := "auto"
+	if groups := req.RaftGroupIdsByRegion; len(groups) != 0 {
+		id = groups["eu"] + "/" + groups["us"]
 	}
-	var response map[string]any
-	if err := json.Unmarshal(out.Bytes(), &response); err != nil || response["shardId"] != "0" || response["id"] != "op-2" || response["action"] != "REMOVE" {
-		t.Fatalf("unexpected response %s: %v", out.String(), err)
-	}
+	return &spb.Operation{Id: id, ShardId: req.ShardId, Action: "ADD"}, nil
+}
+
+func (shardAdminStub) RemoveShard(_ context.Context, req *spb.RemoveShardRequest) (*spb.Operation, error) {
+	return &spb.Operation{Id: "op-2", ShardId: req.ShardId, Action: "REMOVE"}, nil
 }
 
 func TestCLI(t *testing.T) {
@@ -64,6 +64,18 @@ func TestCLI(t *testing.T) {
 			t.Fatal(err)
 		}
 		return v
+	}
+	if v := call("shard", "candidates"); v["nextShardId"] != "8" {
+		t.Fatal(v)
+	}
+	if v := call("shard", "add", "8"); v["shardId"] != "8" || v["id"] != "auto" {
+		t.Fatal(v)
+	}
+	if v := call("shard", "add", "8", "--group=eu=e8", "--group=us=u8"); v["id"] != "e8/u8" {
+		t.Fatal(v)
+	}
+	if v := call("shard", "remove", "0"); v["shardId"] != "0" || v["id"] != "op-2" || v["action"] != "REMOVE" {
+		t.Fatal(v)
 	}
 	if v := call("get", "k"); v["status"] != "GET_STATUS_MISS" {
 		t.Fatal(v)

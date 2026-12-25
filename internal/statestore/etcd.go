@@ -90,27 +90,75 @@ func (s *EtcdStore) LoadShards(ctx context.Context) ([]byte, int64, error) {
 // SaveShards returns the winning value even if a previous attempt committed
 // and its response was lost. A missing key has revision zero.
 func (s *EtcdStore) SaveShards(ctx context.Context, prev int64, data []byte) ([]byte, int64, error) {
+	return s.saveShards(ctx, prev, data, nil)
+}
+
+func (s *EtcdStore) AppendShard(ctx context.Context, prev int64, data []byte, next *cpconfig.Config) ([]byte, int64, error) {
+	if next == nil || len(data) == 0 {
+		return nil, 0, cpconfig.ErrInvalidConfig
+	}
+	return s.saveShards(ctx, prev, data, next)
+}
+
+func (s *EtcdStore) saveShards(ctx context.Context, prev int64, data []byte, next *cpconfig.Config) ([]byte, int64, error) {
 	if prev <= 0 {
 		return nil, 0, errors.New("sharding snapshot requires an existing revision")
 	}
 	ctx, cancel := etcdContext(ctx)
 	defer cancel()
 	key := s.shardsKey()
-	resp, err := s.client.Txn(ctx).
-		If(clientv3.Compare(clientv3.ModRevision(key), "=", prev)).
-		Then(clientv3.OpPut(key, string(data))).
-		Else(clientv3.OpGet(key)).Commit()
-	if err != nil {
-		return nil, 0, err
+	for {
+		checks := []clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(key), "=", prev)}
+		ops := []clientv3.Op{clientv3.OpPut(key, string(data))}
+		if next != nil {
+			state, err := s.readState(ctx, false)
+			if err != nil {
+				return nil, 0, err
+			}
+			// Another publication (possibly our own lost reply) fences this
+			// request. Return the winning shard record to resolve the outcome.
+			if state.snapshot.Revision+1 != next.Revision {
+				return s.LoadShards(ctx)
+			}
+			catalog, memberships, err := prepareShardAppend(state.snapshot.Config, next, state.memberships)
+			if err != nil {
+				return nil, 0, err
+			}
+			membershipOp, err := putMemberships(s.membershipsKey(), memberships)
+			if err != nil {
+				return nil, 0, err
+			}
+			value, err := json.Marshal(catalog)
+			if err != nil {
+				return nil, 0, err
+			}
+			checks = append(checks,
+				clientv3.Compare(clientv3.ModRevision(s.configKey()), "=", state.configMod),
+				clientv3.Compare(clientv3.ModRevision(s.membershipsKey()), "=", state.membershipsMod),
+			)
+			ops = append(ops, clientv3.OpPut(s.configKey(), string(value)), membershipOp)
+		}
+		resp, err := s.client.Txn(ctx).
+			If(checks...).
+			Then(ops...).
+			Else(clientv3.OpGet(key)).Commit()
+		if err != nil {
+			return nil, 0, err
+		}
+		if resp.Succeeded {
+			return data, resp.Header.Revision, nil
+		}
+		kvs := resp.Responses[0].GetResponseRange().Kvs
+		if len(kvs) == 0 {
+			return nil, 0, nil
+		}
+		if next != nil && kvs[0].ModRevision == prev {
+			// A heartbeat can update memberships without changing the catalog.
+			// Merge against the latest state instead of losing that update.
+			continue
+		}
+		return kvs[0].Value, kvs[0].ModRevision, nil
 	}
-	if resp.Succeeded {
-		return data, resp.Header.Revision, nil
-	}
-	kvs := resp.Responses[0].GetResponseRange().Kvs
-	if len(kvs) == 0 {
-		return nil, 0, nil
-	}
-	return kvs[0].Value, kvs[0].ModRevision, nil
 }
 
 // Config implements Store.

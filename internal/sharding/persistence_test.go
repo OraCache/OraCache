@@ -343,6 +343,65 @@ func TestClaimCannotOverwriteConcurrentPlan(t *testing.T) {
 	waitDone(t, old, id)
 }
 
+func TestDynamicAdmissionLostReply(t *testing.T) {
+	base := testCluster(t, testConfig())
+	for _, committed := range []bool{false, true} {
+		db := &testState{revision: 1}
+		cfg := base.cfg
+		cfg.Persistence = db
+		cfg.Groups = map[string]map[string]string{"0": base.cfg.Groups["0"]}
+		baseline := map[string]Group{"a0": base.groups["a0"], "b0": base.groups["b0"]}
+		c, err := NewController(t.Context(), cfg, baseline)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(c.Close)
+		ctx, cancel := context.WithCancel(t.Context())
+		req := &spb.AddShardRequest{ShardId: "2", RaftGroupIdsByRegion: base.cfg.Groups["2"]}
+		var delayed []byte
+		var revision int64
+		admit := func(ctx context.Context, prev int64, data []byte) ([]byte, int64, error) {
+			revision, delayed = prev, data
+			if committed {
+				db.SaveShards(ctx, prev, data)
+			}
+			cancel()
+			return nil, 0, context.Canceled
+		}
+		op, err := c.AddWithGroups(ctx, req, base.groups, func() (PublishShard, error) { return admit, nil })
+		cancel()
+		if !committed {
+			if status.Code(err) != codes.Canceled || c.cfg.Groups["2"] != nil || c.groups["a2"] != nil {
+				t.Fatalf("rolled-back groups survived cancellation: %v, %v", op, err)
+			}
+			if got, rev, _ := db.SaveShards(t.Context(), revision, delayed); rev == revision || bytes.Equal(got, delayed) {
+				t.Fatal("late registration overwrote the rollback")
+			}
+			c.Close()
+			recovered, err := NewController(t.Context(), cfg, baseline)
+			if err != nil {
+				t.Fatal(err)
+			}
+			recovered.Close()
+			continue
+		}
+		if err != nil || op.Id != "op-1" {
+			t.Fatalf("lost confirmed admission: %v, %v", op, err)
+		}
+		waitDone(t, c, op.Id)
+		c.Close()
+		cfg.Groups = map[string]map[string]string{"0": base.cfg.Groups["0"], "2": base.cfg.Groups["2"]}
+		recovered, err := NewController(t.Context(), cfg, base.groups)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer recovered.Close()
+		if !proto.Equal(recovered.topology.Load(), c.topology.Load()) {
+			t.Fatal("recovered a different map")
+		}
+	}
+}
+
 func TestMissingOrInvalidSnapshotDoesNotBootstrap(t *testing.T) {
 	base := testCluster(t, testConfig())
 	for _, s := range []*testState{{}, {raw: []byte("{}"), revision: 1}} {

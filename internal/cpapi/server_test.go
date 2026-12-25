@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	controlplanev1 "github.com/OraCache/oracache/gen/controlplane/v1"
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/internal/cpapi"
 	"github.com/OraCache/oracache/internal/cpconfig"
 	"github.com/OraCache/oracache/internal/cpconfig/cpconfigtest"
@@ -608,20 +610,15 @@ func TestStoreErrorsMapToUnavailable(t *testing.T) {
 	}
 }
 
-func TestGRPCContractOverBufconn(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	store := statestore.NewMemory()
-	if err := store.ApplyConfig(ctx, cpconfigtest.Config(1)); err != nil {
-		t.Fatalf("ApplyConfig: %v", err)
-	}
-	srv := cpapi.New(store, cpapi.WithClock(fixedClock{now: time.Unix(2000, 0)}))
-
+func serveBufconn(t *testing.T, ctx context.Context, srv *cpapi.Server) *grpc.ClientConn {
+	t.Helper()
 	listener := bufconn.Listen(1 << 20)
 	grpcServer := grpc.NewServer()
 	controlplanev1.RegisterControlPlaneAPIServer(grpcServer, srv)
+	if err := srv.RegisterShards(ctx, grpcServer); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Close)
 	go func() {
 		if err := grpcServer.Serve(listener); err != nil {
 			t.Logf("grpc server stopped: %v", err)
@@ -640,8 +637,20 @@ func TestGRPCContractOverBufconn(t *testing.T) {
 		t.Fatalf("dial: %v", err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
 
-	client := controlplanev1.NewControlPlaneAPIClient(conn)
+func TestGRPCContractOverBufconn(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	store := statestore.NewMemory()
+	if err := store.ApplyConfig(ctx, cpconfigtest.Config(1)); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
+	srv := cpapi.New(store, cpapi.WithClock(fixedClock{now: time.Unix(2000, 0)}))
+	client := controlplanev1.NewControlPlaneAPIClient(serveBufconn(t, ctx, srv))
 	if _, err := client.ReportHeartbeat(ctx, validHeartbeat()); err != nil {
 		t.Fatalf("ReportHeartbeat: %v", err)
 	}
@@ -655,6 +664,181 @@ func TestGRPCContractOverBufconn(t *testing.T) {
 	}
 	if resp.GetRevision() != 1 || resp.GetConfig() == nil {
 		t.Fatalf("response = %+v", resp)
+	}
+}
+
+func TestAddShardRechecksCandidates(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	cfg := cpconfigtest.ConfigWithCount(1, 1)
+	cfg.BucketCount = cpconfig.DefaultPartitionCount
+	cfg.Partitions[0].GroupID, cfg.Partitions[1].GroupID = "eu0", "us0"
+	store := statestore.NewMemory()
+	if err := store.ApplyConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	clock := &mutableClock{now: time.Unix(1000, 0)}
+	srv := cpapi.New(store, cpapi.WithClock(clock), cpapi.WithNodeTTL(time.Minute))
+	admin := spb.NewShardAdminClient(serveBufconn(t, ctx, srv))
+	report := func(region, group string, term uint64) {
+		t.Helper()
+		node := "node-" + group
+		_, err := srv.ReportHeartbeat(ctx, &controlplanev1.HeartbeatRequest{
+			NodeId: node, Region: region,
+			Partitions: []*controlplanev1.PartitionStatus{{
+				PartitionId: 1, Role: controlplanev1.RaftRole_RAFT_ROLE_LEADER, Ready: true, Term: term, LeaderId: node,
+				Membership: &controlplanev1.GroupMembership{
+					GroupId: group, Region: region, PartitionId: 1, ReporterPeerId: 1, ConfigIndex: 1,
+					Members: []*controlplanev1.GroupMember{{PeerId: 1, NodeId: node, Address: node + ":7000", RaftAddress: node + ":7001", Voter: true}},
+				},
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	list := func() *spb.GetCandidatesResponse {
+		t.Helper()
+		resp, err := admin.GetCandidates(ctx, &spb.GetCandidatesRequest{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	report("eu", "eu1", 1)
+	if got := list(); len(got.Candidates) != 0 || !strings.Contains(got.Unavailable["1"], "us") {
+		t.Fatalf("missing region: %v", got)
+	}
+	report("us", "us1", 1)
+	if got := list(); len(got.Candidates) != 1 || got.Candidates[0].ShardId != "1" || len(got.Unavailable) != 0 {
+		t.Fatalf("unique candidates: %v", got)
+	}
+	// Terms from different groups are incomparable, even for the same shard.
+	report("eu", "other", 9)
+	req := &spb.AddShardRequest{ShardId: "1"}
+	if _, err := admin.AddShard(ctx, req); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("ambiguous add: %v", err)
+	}
+	if got := list(); len(got.Candidates) != 0 || !strings.Contains(got.Unavailable["1"], "eu=[eu1 other], us=[us1]") {
+		t.Fatalf("ambiguous placement: %v", got)
+	}
+	// Choosing explicitly gets past discovery to the active shard check.
+	// Neither eu0 nor us0 has reported a leader in this test.
+	explicit := &spb.AddShardRequest{ShardId: "1", RaftGroupIdsByRegion: map[string]string{"eu": "eu1", "us": "us1"}}
+	if _, err := admin.AddShard(ctx, explicit); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "no ready leader") {
+		t.Fatalf("explicit selection: %v", err)
+	}
+	clock.Advance(time.Minute)
+	if got := list(); got.NextShardId != "1" || len(got.Candidates) != 0 || len(got.Unavailable) != 0 {
+		t.Fatalf("expired reports still listed: %v", got)
+	}
+	if _, err := admin.AddShard(ctx, req); status.Code(err) != codes.Unavailable {
+		t.Fatalf("expired reports: %v", err)
+	}
+	if snap, err := store.Config(ctx); err != nil || snap.Config.PartitionCount != 1 || snap.Revision != 1 {
+		t.Fatalf("discovery changed the catalog: %v %v", snap, err)
+	}
+}
+
+type admissionInspector struct {
+	spb.UnimplementedBucketTransferServer
+	id      string
+	inspect chan chan struct{}
+}
+
+func (s admissionInspector) Inspect(ctx context.Context, _ *spb.GetConfigRequest) (*spb.Group, error) {
+	if s.inspect != nil {
+		release := make(chan struct{})
+		select {
+		case s.inspect <- release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return &spb.Group{GroupId: "eu" + s.id, ShardId: s.id, Region: "eu", MasterRegion: "eu",
+		Store: &spb.StoreConfig{MaxBytes: 1024, MaxVersions: 1, MaxValueBytes: 128}}, nil
+}
+
+func TestAddShardChangesDuringInspect(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	inspect := make(chan chan struct{})
+	serve := func(id string, hold chan chan struct{}) string {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		server := grpc.NewServer()
+		spb.RegisterBucketTransferServer(server, admissionInspector{id: id, inspect: hold})
+		go server.Serve(listener)
+		t.Cleanup(server.Stop)
+		return listener.Addr().String()
+	}
+	a0, a1 := serve("0", nil), serve("1", inspect)
+	store := statestore.NewMemory()
+	if err := store.ApplyConfig(ctx, &cpconfig.Config{
+		Revision: 1, PartitionCount: 1, BucketCount: cpconfig.DefaultPartitionCount,
+		Regions:    []cpconfig.Region{{ID: "eu", Role: cpconfig.RegionRoleMaster}},
+		Nodes:      []cpconfig.Node{{ID: "n0", Region: "eu", Address: a0}},
+		Partitions: []cpconfig.PartitionAssignment{{Region: "eu", GroupID: "eu0", LeaderNodeID: "n0", ReplicaNodeIDs: []string{"n0"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv := cpapi.New(store)
+	admin := spb.NewShardAdminClient(serveBufconn(t, ctx, srv))
+	report := func(node string, shard uint32, membership *controlplanev1.GroupMembership) {
+		t.Helper()
+		_, err := srv.ReportHeartbeat(ctx, &controlplanev1.HeartbeatRequest{NodeId: node, Region: "eu", ConfigRevision: 1,
+			Partitions: []*controlplanev1.PartitionStatus{{PartitionId: shard, LeaderId: node, Term: 1,
+				Role: controlplanev1.RaftRole_RAFT_ROLE_LEADER, Ready: true, Membership: membership}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	member := func(group, node, addr string) *controlplanev1.GroupMembership {
+		return &controlplanev1.GroupMembership{GroupId: group, Region: "eu", PartitionId: 1, ReporterPeerId: 1, ConfigIndex: 1,
+			Members: []*controlplanev1.GroupMember{{PeerId: 1, NodeId: node, Address: addr, RaftAddress: "r1", Voter: true}}}
+	}
+	report("n0", 0, nil)
+	m := member("eu1", "n1", a1)
+	report("n1", 1, m)
+	add := func(groups map[string]string, change func(), want codes.Code) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() {
+			_, err := admin.AddShard(ctx, &spb.AddShardRequest{ShardId: "1", RaftGroupIdsByRegion: groups})
+			done <- err
+		}()
+		select {
+		case release := <-inspect:
+			change()
+			close(release)
+		case err := <-done:
+			t.Fatalf("add returned before Inspect: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		if err := <-done; status.Code(err) != want {
+			t.Fatalf("add returned %v, want %v", err, want)
+		}
+	}
+	add(nil, func() {
+		m.ConfigIndex++
+		m.Members = append(m.Members, &controlplanev1.GroupMember{PeerId: 2, NodeId: "n2", Address: "n2:7000", RaftAddress: "r2", Learner: true})
+		report("n1", 1, m)
+	}, codes.Unavailable)
+	add(nil, func() { report("n3", 1, member("other", "n3", "n3:7000")) }, codes.FailedPrecondition)
+	add(map[string]string{"eu": "eu1"}, func() { report("n1", 1, m) }, codes.OK)
+	snap, err := store.Config(ctx)
+	if err != nil || snap.Revision != 2 || len(snap.AppliedMemberships) != 1 || snap.AppliedMemberships[0].Index != 2 ||
+		len(snap.AppliedMemberships[0].Members) != 2 {
+		t.Fatalf("wrong admitted membership: %v, %v", snap, err)
 	}
 }
 

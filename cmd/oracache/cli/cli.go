@@ -74,16 +74,17 @@ type membershipCommands struct {
 
 type shardCommands struct {
 	Add struct {
-		ID    string   `arg:"" help:"Prepared shard ID."`
-		Group []string `required:"" help:"Regional Raft group, REGION=GROUP_ID (repeat for every region)."`
-	} `cmd:"" help:"Allocate buckets to a prepared shard in all regions."`
+		ID    string   `arg:"" help:"Prepared shard ID or the next unused numeric ID."`
+		Group []string `help:"Override automatic selection with REGION=GROUP_ID for every region."`
+	} `cmd:"" help:"Add a shard in all regions or resume the same blocked addition."`
 	Remove struct {
 		ID string `arg:"" help:"Active shard ID."`
-	} `cmd:"" help:"Move all buckets off this shard in every region. The ID stays reserved."`
+	} `cmd:"" help:"Move all buckets off a shard or resume its blocked removal. The ID stays reserved."`
 	Status struct {
 		ID string `arg:"" help:"Operation ID returned by shard add or shard remove."`
 	} `cmd:"" help:"Show progress per region."`
-	Map struct{} `cmd:"" help:"Show current bucket owners and the target map."`
+	Candidates struct{} `cmd:"" help:"List shard IDs and regional groups available for shard add."`
+	Map        struct{} `cmd:"" help:"Show current bucket owners and the target map."`
 }
 
 type arguments struct {
@@ -257,6 +258,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 				response, err = admin.RemoveShard(ctx, &spb.RemoveShardRequest{ShardId: opts.Shard.Remove.ID})
 			case "status":
 				response, err = admin.GetOperation(ctx, &spb.GetOperationRequest{OperationId: opts.Shard.Status.ID})
+			case "candidates":
+				response, err = admin.GetCandidates(ctx, &spb.GetCandidatesRequest{})
 			case "map":
 				response, err = admin.GetConfig(ctx, &spb.GetConfigRequest{})
 			}

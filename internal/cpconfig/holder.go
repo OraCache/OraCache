@@ -8,7 +8,7 @@ import (
 
 // Holder хранит последний успешный неизменяемый snapshot конфигурации. Apply —
 // единственный mutator: он валидирует перед заменой, отклоняет устаревшие revision
-// и запрещает менять число партиций. Читатели используют Current без блокировки.
+// и сохраняет число фиксированных партиций. Читатели используют Current без блокировки.
 //
 // Holder нельзя копировать после первого использования.
 type Holder struct {
@@ -42,7 +42,8 @@ func (h *Holder) apply(next *Config, allowSameRevision bool) error {
 			(next.Revision == old.Revision && !allowSameRevision) {
 			return fmt.Errorf("%w: have %d, got %d", ErrStaleRevision, old.Revision, next.Revision)
 		}
-		if next.PartitionCount != old.PartitionCount {
+		if next.PartitionCount != old.PartitionCount && !(allowSameRevision && old.BucketCount != 0 &&
+			next.BucketCount == old.BucketCount && next.PartitionCount > old.PartitionCount && next.Revision > old.Revision) {
 			return fmt.Errorf("%w: have %d, got %d", ErrPartitionCountChanged, old.PartitionCount, next.PartitionCount)
 		}
 	}
