@@ -1,3 +1,4 @@
+import {openNetwork,selectBenchmarkMode} from './benchmark-controls';
 import {expect,test} from '@playwright/test';
 import {mkdir} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -15,11 +16,12 @@ test('shows actual replication paths and preserves independent HTTP/replication 
   await page.goto('/settings');
   await page.getByRole('button',{name:'Русский',exact:true}).click();
   await page.goto('/benchmark?scenario=read');
-  await expect(page.getByRole('button',{name:'Сравнить режимы'})).toBeEnabled();
+  await expect(page.getByRole('button',{name:'Запустить сравнение'})).toBeEnabled();
+  await openNetwork(page);
   await page.getByRole('combobox',{name:'Сетевой сценарий',exact:true}).selectOption('remote_db');
   await expect(page.getByRole('spinbutton',{name:'Клиент ↔ профили мс RTT',exact:true})).toHaveValue('4');
   await expect(page.getByRole('spinbutton',{name:'Профили ↔ БД мс RTT',exact:true})).toHaveValue('60');
-  await page.getByRole('button',{name:'Записи и репликация'}).click();
+  await selectBenchmarkMode(page,'replication');
   const actual=page.locator('.replication-direct-path');
   await expect(actual).toContainText('LocalOnly GET');
   await expect(actual).toContainText('не через Gateway');
@@ -37,10 +39,11 @@ test('shows actual replication paths and preserves independent HTTP/replication 
   await expect(cache).toBeFocused();
   await expect(page.getByRole('combobox',{name:'Сетевой сценарий репликации',exact:true})).toHaveValue('custom');
   if(capture)await page.screenshot({path:join(capture,'replication-path-desktop.png')});
-  await page.getByRole('button',{name:'Чтения профилей'}).click();
+  await selectBenchmarkMode(page,'read');
+  await openNetwork(page);
   await expect(page.getByRole('spinbutton',{name:'Клиент ↔ профили мс RTT',exact:true})).toHaveValue('4');
   await expect(page.getByRole('spinbutton',{name:'Профили ↔ БД мс RTT',exact:true})).toHaveValue('60');
-  await page.getByRole('button',{name:'Записи и репликация'}).click();
+  await selectBenchmarkMode(page,'replication');
   await page.getByRole('button',{name:'Сбросить RTT репликации'}).click();
   await expect(page.locator('.repl-inactive-http')).toContainText('60 мс');
   await cache.click();

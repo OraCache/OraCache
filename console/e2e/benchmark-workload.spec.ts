@@ -1,3 +1,4 @@
+import {openAdvanced,openNetwork,openTechnicalReport} from './benchmark-controls';
 import {expect,test} from '@playwright/test';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -11,14 +12,16 @@ test('records an identical ordered trace for repeat runs and different locality 
   await page.goto('/settings');
   await page.getByRole('button',{name:'Русский',exact:true}).click();
   await page.goto('/benchmark?scenario=read');
-  await page.locator('.cockpit-details-drawer > summary').click();
-  const start=page.getByRole('button',{name:'Сравнить режимы'});
+  await openTechnicalReport(page);
+  const start=page.getByRole('button',{name:'Запустить сравнение'});
   await expect(start).toBeEnabled();
-  await page.getByLabel('Запросов за этап').fill('100');
+  await openAdvanced(page);
+  await page.getByLabel('Запросов на каждый этап').fill('100');
   await page.getByLabel('Сценарий нагрузки').selectOption('basic');
   await page.getByLabel('Режим нагрузки').selectOption('unlimited');
+  await openNetwork(page);
   await page.getByLabel('Сетевой сценарий').selectOption('local');
-  const pick=page.getByLabel('Доступ к ключам');
+  const pick=page.getByLabel('Выбор профилей');
   const recorded:Run[]=[];
   for(const pattern of ['distinct','distinct','uniform','hot'] as const){
     await pick.selectOption(pattern);

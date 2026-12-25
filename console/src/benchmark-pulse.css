@@ -66,3 +66,72 @@
 :root:not([data-theme="light"]) .pulse-filters button[aria-pressed=true] {background:var(--accent-wash);border-color:var(--accent-line);}
 :root:not([data-theme="light"]) .pulse-results>header h3 svg,
 :root:not([data-theme="light"]) .pulse-mark svg {color:var(--accent);}
+
+/* Defense view: one primary experiment, selectable nodes, result-first summary. */
+.demo-advanced-modes{font-size:12px;color:var(--muted)}
+.demo-advanced-modes>summary{cursor:pointer;padding:4px 0}
+.demo-advanced-modes[open]>.bench-experiment{margin:8px 0}
+.pulse-rtt{display:flex;flex-direction:column;align-items:center;font-size:10px;gap:3px;white-space:normal;text-align:center}
+.pulse-rtt input{width:53px;min-width:0;padding:2px 3px;text-align:center;font-size:13px;font-variant-numeric:tabular-nums}
+.pulse-link:has(.pulse-rtt){padding:4px;max-width:100%;transform:none}
+.pulse-link:has(.pulse-rtt)>svg{display:none}
+.demo-phase-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:12px 0}
+.demo-phase{border-top:3px solid var(--line-color);background:var(--plate);padding:10px 12px;border-radius:4px 4px 9px 9px;min-width:0}
+.demo-phase h4{margin:0 0 7px;font-size:13px;color:var(--fg);display:flex;justify-content:space-between;align-items:center;gap:5px}
+.demo-phase h4 span{font-size:10px;color:var(--line-color)}
+.demo-phase strong{font-size:25px;line-height:1.2;color:var(--fg);font-weight:680}
+.demo-phase strong small,.demo-phase>div>span{font-size:11px;color:var(--sub)}
+.demo-phase>div>span{display:block}
+.demo-phase-db{display:flex;flex-wrap:wrap;gap:5px 16px;margin-top:8px;padding-top:7px;border-top:1px solid var(--edge)}
+.demo-phase-db b{font-size:14px;color:var(--fg)}
+.stand-settings fieldset[hidden],.stand-stepper[hidden]{display:none}
+.stand-settings:has(fieldset[hidden]){grid-template-columns:1fr}
+@container(max-width:500px){.demo-phase-summary{grid-template-columns:1fr}.pulse-rtt{flex-direction:row;flex-wrap:wrap;justify-content:center}.pulse-link:has(.pulse-rtt){width:100%}}
+.demo-phase-latency{display:flex;flex-wrap:wrap;gap:8px 18px}
+.demo-phase-latency>div>span{display:block;color:var(--sub);font-size:11px}
+.pulse-page .cockpit-settings .benchmark-form>label.demo-preset{flex:1 1 175px;max-width:230px}
+.pulse-page .cockpit-settings .benchmark-form>label.demo-preset select{width:100%}
+.demo-test-mode{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
+.demo-test-mode select{max-width:100%;width:auto;min-width:0;font-size:12px}
+@container(max-width:500px){.demo-test-mode{align-items:flex-start;flex-direction:column}.demo-test-mode select{width:100%}}
+
+/* Comparable facts share a scale across stages. The rail itself remains empty
+   until a real measurement exists; zero is printed as zero. */
+.phase-evidence { margin:14px 0; }
+.phase-ribbon{display:flex;list-style:none;padding:0;margin:0;gap:4px;}
+.phase-ribbon li{flex:1;display:flex;align-items:center;justify-content:center;gap:6px;min-width:0;padding:7px 3px;border-block-start:2px solid var(--edge);font-size:12px;color:var(--sub)}
+.phase-ribbon li[data-state=done],.phase-ribbon li[data-state=active]{border-color:var(--line-color);color:var(--fg)}
+.phase-ribbon li:not([data-state=waiting]) svg{color:var(--line-color)}
+.phase-ribbon li[data-state=active] svg{animation:phase-live 1.6s linear infinite}
+.phase-comparisons{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 24px;margin-top:8px;padding:8px 0;border-block:1px solid var(--edge)}
+.phase-measure header,.phase-row,.phase-row dd{display:flex;align-items:center;gap:8px}
+.phase-measure header{justify-content:space-between;min-height:25px}
+.phase-measure h4,.phase-measure dl,.phase-row dd,.phase-basis{margin:0}
+.phase-measure h4{font-size:13px;font-weight:650}
+.phase-change{font-size:12px;font-weight:700;color:var(--sub)}
+.phase-change[data-sign=lower]{color:var(--green)}
+.phase-change[data-sign=higher]{color:var(--accent)}
+.phase-row{margin-block:5px;font-size:11px}
+.phase-row dt{width:7.7em;color:var(--sub);flex-shrink:0}
+.phase-row dd{flex:1;min-width:0}
+.phase-row dd b{font-size:12px;min-width:5.7em;text-align:end;white-space:nowrap}
+.phase-row dd small{color:var(--sub);font-weight:500}
+.phase-track{height:5px;border-radius:4px;overflow:hidden;flex:1;background:var(--edge)}
+.phase-track i{display:block;width:100%;height:100%;border-radius:4px;transform-origin:left;background:var(--line-color);transition:transform .28s ease-out}
+.phase-basis{font-size:11px;color:var(--sub);margin-top:5px}
+.phase-basis.note{color:var(--fg)}
+@keyframes phase-live{to{transform:rotate(360deg)}}
+@container(max-width:610px){.phase-comparisons{grid-template-columns:1fr}.phase-ribbon li{font-size:10px;gap:3px}.phase-ribbon li svg{width:11px}}
+@media(prefers-reduced-motion:reduce){.phase-ribbon li[data-state=active] svg{animation:none}.phase-track i{transition:none}}
+.pulse-dial>svg text{font:9px system-ui;fill:var(--sub)}
+.pulse-chart-inner rect,.pulse-chart-inner polygon{fill:var(--line-color)}
+.pulse-filters button.phase-direct::before{border-radius:50%}
+.pulse-filters button.phase-warm::before{clip-path:polygon(50% 0,100% 100%,0 100%)}
+.pulse-motion{padding:3px 6px;border:1px solid var(--edge);background:var(--plate);color:var(--fg);border-radius:4px;display:inline-flex}
+.pulse-provenance{border-inline-start:2px solid var(--accent);padding:3px 8px;margin:2px 0 6px;color:var(--sub);font-size:12px}
+.pulse-charts[data-dual=false]{grid-template-columns:repeat(2,minmax(0,1fr))}
+@container(max-width:720px){.pulse-charts[data-dual=false]{grid-template-columns:1fr}}
+.phase-ribbon li{position:relative}
+.phase-fill{position:absolute;inset:auto 0 0;height:3px;background:var(--edge);overflow:hidden}
+.phase-fill i{display:block;height:100%;background:var(--line-color);transform-origin:left;transition:transform .35s ease-out}
+@media(prefers-reduced-motion:reduce){.phase-fill i{transition:none}}

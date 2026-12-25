@@ -1,3 +1,4 @@
+import {openAdvanced,openNetwork,openTechnicalReport,selectBenchmarkMode} from './benchmark-controls';
 import {networkEvidence} from '../src/benchmark-network-evidence';
 import {downloadRawRecord} from './download-record';
 import { expect,test } from '@playwright/test';
@@ -15,7 +16,7 @@ test('renders actual topology and measures real replication with independent RTT
   await page.getByRole('button',{name:'Русский',exact:true}).click();
   await page.getByRole('link',{name:'Тест кэша',exact:true}).click();
   // A previous native run may be retained by the shared validation journal.
-  await page.getByRole('button',{name:'Чтения профилей',exact:true}).click();
+  await selectBenchmarkMode(page,'read');
   const response=await page.request.get('/api/v1/benchmark/topology');
   expect(response.ok()).toBe(true);
   const topology=await response.json() as BenchmarkTopology;
@@ -30,6 +31,7 @@ test('renders actual topology and measures real replication with independent RTT
     expect(region.partitions.length).toBe(2);
     expect(region.partitions.every(p=>p.replicas.length===1&&p.leader)).toBe(true);
   }
+  await openNetwork(page);
   const cache=page.locator('.cache-node-button');
   const dialog=page.getByRole('dialog',{name:'OraCache Топология'});
   await expect(cache.locator('.cache-node-region')).toHaveCount(3);
@@ -61,14 +63,15 @@ test('renders actual topology and measures real replication with independent RTT
   await page.keyboard.press('Escape');
   await expect(dialog).not.toBeVisible();
   await expect(cache).toBeFocused();
-  await page.getByRole('button',{name:'Чтения профилей',exact:true}).click();
-  const startRead=page.getByRole('button',{name:'Сравнить режимы'});
+  await selectBenchmarkMode(page,'read');
+  const startRead=page.getByRole('button',{name:'Запустить сравнение'});
   await expect(startRead).toBeEnabled();
-  await page.getByLabel('Запросов за этап').fill('120');
+  await openAdvanced(page);
+  await page.getByLabel('Запросов на каждый этап').fill('120');
   await page.getByLabel('Режим нагрузки').selectOption('fixed');
-  await page.getByLabel('Целевой RPS').fill('30');
+  await page.getByLabel('Чтение, запр./с').fill('30');
   const details=page.locator('.cockpit-details-drawer');
-  await details.locator(':scope > summary').click();
+  await openTechnicalReport(page);
   await startRead.click();
   const timeline=details.locator('.phase-timeline');
   await expect(timeline).toBeVisible();
@@ -106,7 +109,7 @@ test('renders actual topology and measures real replication with independent RTT
   await expect(timeline).toContainText('границах этапов');
   await details.getByRole('button',{name:'Задержка',exact:true}).click();
   if(capture)await page.screenshot({path:join(capture,'regional-reads.png'),fullPage:true});
-  await page.getByRole('button',{name:'Записи и репликация',exact:true}).click();
+  await selectBenchmarkMode(page,'replication');
   await page.getByLabel('Последовательных записей').fill('8');
   const recorded:Run[]=[];
   for(const profile of [{b:0,c:0},{b:40,c:160}]){
@@ -159,7 +162,7 @@ test('renders actual topology and measures real replication with independent RTT
     await expect(page.locator('.cockpit-stages li[data-stage="delivery"]')).toHaveAttribute('data-state','done');
     await expect(page.locator('.cockpit-face[data-accent="teal"] .cockpit-dial-numbers strong')).toHaveAttribute('data-value','8');
     await expect(page.locator('.cockpit-face[data-accent="amber"] .cockpit-dial-numbers strong')).toHaveAttribute('data-value','16');
-    if(await details.getAttribute('open')===null)await details.locator(':scope > summary').click();
+    if(await details.getAttribute('open')===null)await openTechnicalReport(page);
     const trace=details.locator('.replication-trace');
     await expect(trace.locator('.trace-cell[data-state="delivered"]')).toHaveCount(24);
     await expect(trace.locator('.coverage-shard')).toHaveCount(2);
@@ -183,7 +186,7 @@ test('renders actual topology and measures real replication with independent RTT
   await page.setViewportSize({width:390,height:844});
   expect(await page.locator('body').evaluate(body=>body.scrollWidth)).toBeLessThanOrEqual(390);
   await page.getByRole('button',{name:'Переключить на английский'}).click();
-  await expect(page.getByRole('button',{name:'Write & replicate'})).toBeVisible();
+  await expect(page.getByRole('combobox',{name:'Test target'})).toHaveValue('replication');
   await cache.click();
   const enDialog=page.getByRole('dialog',{name:'OraCache Topology'});
   await expect(enDialog).toBeVisible();

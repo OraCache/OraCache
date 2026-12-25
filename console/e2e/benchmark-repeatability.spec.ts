@@ -1,3 +1,4 @@
+import {openAdvanced} from './benchmark-controls';
 import {expect,test} from '@playwright/test';
 import {mkdir,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -19,7 +20,7 @@ test('prepares exact saved settings, measures repeats, and presents distinct rec
   await page.goto('/settings');
   await page.getByRole('button',{name:'Русский',exact:true}).click();
   await page.goto(`/benchmark?scenario=${scenario}`);
-  const launch=page.getByRole('button',{name:regional?'Проверить репликацию':'Сравнить режимы'});
+  const launch=page.getByRole('button',{name:regional?'Проверить репликацию':'Запустить сравнение'});
   await expect(launch).toBeEnabled();
   if(old.id!==source!.id){
     await expect(page.locator('.benchmark-retained')).toContainText('#'+source!.id!.slice(0,8));
@@ -42,11 +43,13 @@ test('prepares exact saved settings, measures repeats, and presents distinct rec
   if(regional){
     await expect(page.getByLabel('Последовательных записей')).toHaveValue(String(source!.settings.requests));
   }else{
-    await expect(page.getByLabel('Запросов за этап')).toHaveValue(String(source!.settings.requests));
-    await expect(page.getByLabel('Параллельные запросы')).toHaveValue(String(source!.settings.concurrency));
+    await openAdvanced(page);
+    await expect(page.getByLabel('Запросов на каждый этап')).toHaveValue(String(source!.settings.requests));
+    if(source!.settings.pulse?.auto_concurrency&&source!.settings.rate_mode!=='unlimited') await expect(page.locator('select[name="auto_concurrency"]')).toHaveValue('auto');
+    else await expect(page.getByLabel('Параллельные запросы')).toHaveValue(String(source!.settings.concurrency));
     await expect(page.getByLabel('Режим нагрузки')).toHaveValue(source!.settings.rate_mode??'fixed');
     await expect(page.getByLabel('Сценарий нагрузки')).toHaveValue(source!.settings.view);
-    await expect(page.getByLabel('Доступ к ключам')).toHaveValue(source!.settings.access_pattern??'hot');
+    await expect(page.getByLabel('Выбор профилей')).toHaveValue(source!.settings.access_pattern??'hot');
   }
   if(capture)await page.screenshot({path:join(capture,`prepared-draft-${port}.png`)});
   if(process.env.CONSOLE_REPEATABILITY_CHECK_ONLY==='1'){

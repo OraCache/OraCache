@@ -1,3 +1,4 @@
+import {openTechnicalReport} from './benchmark-controls';
 import {expect,test} from '@playwright/test';
 import {mkdir,readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -22,8 +23,9 @@ test('proves both cache-aside views after explicit conditional edit, then restor
     await page.goto('/settings');
     await page.getByRole('button',{name:'Русский',exact:true}).click();
     await page.goto('/benchmark?scenario=read');
-    const start=page.getByRole('button',{name:'Сравнить режимы'});
+    const start=page.getByRole('button',{name:'Запустить сравнение'});
     await expect(start).toBeEnabled();
+    await openTechnicalReport(page);
     await page.getByText('Проверка актуальности кэша',{exact:true}).click();
     const section=page.locator('.freshness-disclosure');
     const edit=section.getByRole('button',{name:'Изменить город и проверить'});

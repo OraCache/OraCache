@@ -1,0 +1,16 @@
+/* The same launch controls stay predictable across all three benchmark modes. */
+.benchmark-page .demo-test-mode { min-width: 0; align-items: center; flex-wrap: wrap; }
+.benchmark-page .demo-test-mode select { min-height: 36px; font-size: 13px; }
+.benchmark-page .demo-control-help { flex-basis: 100%; color: var(--muted); line-height: 1.5; font-size: 12px; }
+.benchmark-page .pulse-other { align-items: start; }
+.benchmark-page .pulse-more > summary { min-height: 36px; line-height: 36px; padding: 0 8px; border-radius: 6px; }
+.benchmark-page .pulse-more > summary:hover { background: var(--canvas); color: var(--text); }
+.benchmark-page .pulse-more > summary:focus-visible { outline: 2px solid var(--bench-amber); outline-offset: 2px; }
+.benchmark-page .cockpit-details-drawer > .bench-disclosure { grid-column: 1 / -1; margin: 0; }
+.benchmark-page .demo-test-mode select:disabled { opacity: .7; }
+@container (max-width: 500px) {
+  .benchmark-page .demo-test-mode { align-items: stretch; }
+  .benchmark-page .demo-test-mode select { width: 100%; }
+  .benchmark-page .pulse-more > summary { min-height: 44px; line-height: 44px; }
+}
+.benchmark-page .demo-stand-route { justify-self: start; font-size: 12px; min-height: 34px; }

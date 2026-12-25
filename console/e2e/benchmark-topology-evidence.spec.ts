@@ -1,3 +1,4 @@
+import {openAdvanced,openNetwork,openTechnicalReport,selectBenchmarkMode} from './benchmark-controls';
 import {expect,test} from '@playwright/test';
 import {mkdir,readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -39,6 +40,7 @@ test('proves complete boundary topology and exports the exact observed membershi
     }
   };
   check(await(await page.request.get('/api/v1/benchmark/topology')).json());
+  await openNetwork(page);
   await page.locator('.cache-node-button').click();
   const dialog=page.getByRole('dialog',{name:'OraCache Топология'});
   await dialog.locator('.topology-region-evidence').first().locator('summary').click();
@@ -51,11 +53,13 @@ test('proves complete boundary topology and exports the exact observed membershi
   if(capture)await page.screenshot({path:join(capture,'topology-live-'+port+'.png')});
   await dialog.getByRole('button',{name:'Закрыть топологию'}).click();
   if(regional){
-    await page.getByRole('button',{name:'Записи и репликация',exact:true}).click();
+    await selectBenchmarkMode(page,'replication');
     await page.getByLabel('Последовательных записей').fill('4');
   }else{
-    await page.getByRole('button',{name:'Чтения профилей',exact:true}).click();
-    await page.getByLabel('Запросов за этап').fill('100');
+    await selectBenchmarkMode(page,'read');
+    await openAdvanced(page);
+    await page.getByLabel('Запросов на каждый этап').fill('100');
+    await openNetwork(page);
     await page.getByLabel('Сетевой сценарий').selectOption('local');
     await page.getByLabel('Режим нагрузки').selectOption('unlimited');
   }
@@ -64,7 +68,7 @@ test('proves complete boundary topology and exports the exact observed membershi
     run=await(await page.request.get('/api/v1/benchmark/runs/current')).json() as Run;
   }else{
     const launched=page.waitForResponse(r=>r.request().method()==='POST'&&r.url().endsWith('/api/v1/benchmark/runs'));
-    await page.getByRole('button',{name:regional?'Проверить репликацию':'Сравнить режимы',exact:true}).click();
+    await page.getByRole('button',{name:regional?'Проверить репликацию':'Запустить сравнение',exact:true}).click();
     const started=await launched;
     expect(started.status()).toBe(202);
     const startedRun=await started.json() as Run;
@@ -81,7 +85,7 @@ test('proves complete boundary topology and exports the exact observed membershi
     expect(run.write_ack?.success).toBe(4);
     expect(run.replication_results?.every(r=>r.delivered===4)).toBe(true);
   }else expect(run.results?.every(r=>r.success===100&&r.errors===0)).toBe(true);
-  await page.locator('.cockpit-details-drawer > summary').click();
+  await openTechnicalReport(page);
   await expect(page.locator(regional?'.replication-topology-snapshot':'.instrument-config').getByText('Снимки до/после совпали',{exact:true})).toBeVisible();
   await page.getByText('Методика прогона',{exact:true}).click();
   const observation=page.locator('.bench-method .topology-observation');

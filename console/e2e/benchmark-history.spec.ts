@@ -1,3 +1,4 @@
+import {openAdvanced,openNetwork,openTechnicalReport} from './benchmark-controls';
 import {networkEvidence} from '../src/benchmark-network-evidence';
 import {downloadRawRecord} from './download-record';
 import { expect,test } from '@playwright/test';
@@ -17,11 +18,13 @@ test('stops only the active run, resets RTT, and compares exact terminal history
   await page.getByRole('button',{name:'Русский',exact:true}).click();
   await page.goto('/benchmark?scenario=read');
   const current=async()=>await(await page.request.get('/api/v1/benchmark/runs/current')).json() as Run;
-  const start=page.getByRole('button',{name:'Сравнить режимы'});
+  const start=page.getByRole('button',{name:'Запустить сравнение'});
   await expect(start).toBeEnabled();
-  const requestCount=page.getByLabel('Запросов за этап');
+  await openAdvanced(page);
+  const requestCount=page.getByLabel('Запросов на каждый этап');
   const rate=page.getByLabel('Режим нагрузки');
-  const rps=page.getByLabel('Целевой RPS');
+  const rps=page.getByLabel('Чтение, запр./с');
+  await openNetwork(page);
   const preset=page.getByLabel('Сетевой сценарий');
   await requestCount.fill('100');
   await rate.selectOption('fixed');
@@ -42,7 +45,7 @@ test('stops only the active run, resets RTT, and compares exact terminal history
   expect(cancelled.id).toBe(started.id);
   expect(cancelled.cancel_requested).toBe(true);
   expect(cancelled.network_checks?.at(-1)).toMatchObject({stage:'cleared',status:'matched',verified_proxies:3});
-  await page.locator('.cockpit-details-drawer > summary').click();
+  await openTechnicalReport(page);
   await expect(page.locator('.instrument-comparison [data-direction="lower"],.instrument-comparison [data-direction="higher"]')).toHaveCount(0);
   expect(cancelled.series?.some(s=>s.partial)).toBe(true);
   await expect(page.locator('.cockpit-observation-label')).toHaveText('Прогон остановлен');

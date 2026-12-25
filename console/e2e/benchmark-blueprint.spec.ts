@@ -1,3 +1,4 @@
+import {openNetwork} from './benchmark-controls';
 import {expect,test} from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -10,6 +11,7 @@ test('previews real fixture counts without changing live topology',async({page})
   await page.goto('/settings');
   await page.getByRole('button',{name:'Русский',exact:true}).click();
   await page.goto('/benchmark?scenario=read');
+  await openNetwork(page);
   const cache=page.locator('.cache-node-button');
   const dialog=page.getByRole('dialog',{name:'OraCache Топология'});
   await cache.click();

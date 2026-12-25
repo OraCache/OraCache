@@ -1,3 +1,4 @@
+import {selectBenchmarkMode} from './benchmark-controls';
 import { expect, test } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -8,7 +9,7 @@ const routes = [
   ['/overview','Обзор кластера'], ['/topology','Топология кластера'], ['/regions','Регионы'], ['/nodes','Узлы хранения'],
   ['/shards','Raft-группы'], ['/replication','Межрегиональная репликация'], ['/containers','Инфраструктура'],
   ['/services','Сервисы и компоненты'], ['/operations','Операции и события'], ['/data','Данные кэша'],
-  ['/benchmark','Тестирование кэша'], ['/grpc','Обозреватель gRPC API'], ['/api-docs','Документация API'],
+  ['/benchmark','Демонстрация OraCache'], ['/grpc','Обозреватель gRPC API'], ['/api-docs','Документация API'],
   ['/grafana','Grafana'], ['/logs','Журналы контейнеров'], ['/profiles','Профили подключения'], ['/settings','Настройки'],
 ] as const;
 
@@ -65,14 +66,14 @@ test('all console routes preserve reflow, language, and accessible navigation', 
   await expect(page.getByText('Network inventory is not enabled.')).toBeVisible();
   await expect(page.locator('.problem')).toHaveCount(0);
   await page.goto('/benchmark?scenario=replication');
-  await expect(page.getByRole('button',{name:'Write & replicate'})).toHaveAttribute('aria-pressed','true');
+  await expect(page.getByRole('combobox',{name:'Test target'})).toHaveValue('replication');
   await expect(page.getByRole('heading',{name:'Run telemetry'})).toBeVisible();
   await expect(page.locator('.benchmark-cockpit[data-mode="replication"],.benchmark-cockpit-page[data-mode="replication"] .benchmark-cockpit')).toBeVisible();
   await expect(page.locator('.replication-direct-path')).toBeVisible();
-  await page.getByRole('button',{name:'Profile reads'}).click();
-  await expect(page.getByRole('heading',{name:'Run telemetry'})).toBeVisible();
+  await selectBenchmarkMode(page,'read');
+  await expect(page.getByRole('region',{name:'Pulse Flow'})).toBeVisible();
   await expect(page.locator('.replication-direct-path')).toHaveCount(0);
-  await expect(page.locator('.benchmark-cockpit-page[data-mode="read"] .benchmark-cockpit')).toBeVisible();
+  await expect(page.locator('.benchmark-cockpit-page[data-mode="read"] .pulse-map')).toBeVisible();
   await expect(page).toHaveURL(/scenario=read/);
   expect(errors).toEqual([]);
 });

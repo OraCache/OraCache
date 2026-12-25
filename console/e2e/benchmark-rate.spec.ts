@@ -1,3 +1,4 @@
+import {openAdvanced,openNetwork,openTechnicalReport,setManualConcurrency} from './benchmark-controls';
 import {networkEvidence} from '../src/benchmark-network-evidence';
 import {downloadRawRecord} from './download-record';
 import { expect, test } from '@playwright/test';
@@ -14,18 +15,21 @@ test('switches fixed and unlimited dispatch while retaining the same workload an
   await page.goto('/settings');
   await page.getByRole('button',{name:'Русский',exact:true}).click();
   await page.getByRole('link',{name:'Тест кэша',exact:true}).click();
+  await openAdvanced(page);
   const mode=page.getByLabel('Режим нагрузки');
-  const target=page.getByLabel('Целевой RPS');
-  const start=page.getByRole('button',{name:'Сравнить режимы'});
+  const target=page.getByLabel('Чтение, запр./с');
+  const start=page.getByRole('button',{name:'Запустить сравнение'});
   await expect(start).toBeEnabled();
-  await page.getByLabel('Запросов за этап').fill('400');
+  await page.getByLabel('Запросов на каждый этап').fill('400');
+  await setManualConcurrency(page);
   await page.getByLabel('Параллельные запросы').fill('8');
   await page.getByLabel('Сценарий нагрузки').selectOption('basic');
+  await openNetwork(page);
   await page.getByLabel('Сетевой сценарий').selectOption('local');
   await mode.selectOption('fixed');
   await target.fill('200');
   const details=page.locator('.cockpit-details-drawer');
-  await details.locator(':scope > summary').click();
+  await openTechnicalReport(page);
   const results:Run[]=[];
   for(const rate of ['fixed','unlimited'] as const) {
     await mode.selectOption(rate);
@@ -93,7 +97,8 @@ test('switches fixed and unlimited dispatch while retaining the same workload an
   await page.setViewportSize({width:390,height:844});
   expect(await page.locator('body').evaluate(el=>el.scrollWidth)).toBeLessThanOrEqual(390);
   await page.getByRole('button',{name:'Переключить на английский'}).click();
+  await openAdvanced(page);
   await expect(page.getByLabel('Rate mode')).toHaveValue('unlimited');
-  await expect(page.getByLabel('Target RPS')).toBeDisabled();
+  await expect(page.getByLabel('Read requests / sec')).toBeDisabled();
   console.log(JSON.stringify(results.map(r=>({settings:r.settings,results:r.results}))));
 });

@@ -1,3 +1,4 @@
+import {openNetwork} from './benchmark-controls';
 import { expect,test } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -14,6 +15,7 @@ test('opens the actual cache topology by mouse and keyboard without replacing ru
   const topo=await(await page.request.get('/api/v1/benchmark/topology')).json() as BenchmarkTopology;
   expect(topo.ready).toBe(true);
   expect(topo.regions).toHaveLength(1);
+  await openNetwork(page);
   const cache=page.locator('.cache-node-button');
   await expect(cache).toContainText('RF3');
   await expect(page.locator('.benchmark-net-grid .cache-node-region')).toHaveCount(1);

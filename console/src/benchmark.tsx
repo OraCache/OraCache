@@ -2,7 +2,7 @@ import {useManagedStandGate,type DatabaseMetrics} from './benchmark-stand';
 import {PulseDashboard,type PulseWindow,type PulseResult} from './benchmark-pulse';
 import type {NetworkCheck} from './benchmark-network-evidence';
 import {NetworkObservations} from './benchmark-network-observations';
-import {QuickExperiments,experimentSettings,type ExperimentPreset} from './benchmark-experiments';
+import {currentDemoPreset,demoPresetSettings,type DemoPreset} from './benchmark-demo-presets';
 import { TopologyObservation } from './benchmark-topology-observation';
 import { ProfileFreshness } from './benchmark-freshness';
 import { experimentScenario, recordedTopologyKey, safeRevision } from './benchmark-repeatability';
@@ -28,8 +28,9 @@ import './benchmark.css';
 import { StressControls, StressPath, StressResults } from './benchmark-stress';
 import { CockpitInstrument } from './benchmark-cockpit';
 import { FlowLatencyPanel } from './benchmark-flow-summary';
-import { BookOpen, Layers3, Zap, Settings2, ChevronDown } from 'lucide-react';
+import { Settings2 } from 'lucide-react';
 import './benchmark-cockpit-layout.css';
+import './benchmark-demo-controls.css';
 import { defaultStressSettings, validStressSettings, type StressSettings, type StressResult } from './benchmark-stress-types';
 
 type Mode = 'direct' | 'cold' | 'warm';
@@ -215,7 +216,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
   const standGate=useManagedStandGate();
   const settingsLocked=active||!run||!!error||standGate.blocked;
   const measuredScenario: Scenario = run ? experimentScenario(run) : 'read';
-  const scenario: Scenario = run?.state === 'running' ? measuredScenario : requestedScenario ?? measuredScenario;
+  const scenario: Scenario = run?.state === 'running' ? measuredScenario : requestedScenario ?? 'read';
   const setScenario = (value: Scenario) => setParams(previous => {
     const next = new URLSearchParams(previous); next.set('scenario',value); return next;
   });
@@ -295,9 +296,9 @@ export function BenchmarkPage({ config }: { config?: Config }) {
     const master=topology.regions.find(r=>r.role==='master')?.id;
     if(master){initializedStressRegions.current=true;setStressSettings(previous=>({...previous,read_regions:previous.read_rps>0?[master]:[]}));}
   },[topology]);
-  function prepareExperiment(id:ExperimentPreset) {
+  function prepareExperiment(id:DemoPreset) {
     if(settingsLocked||reading||freshnessBusy||!topology)return;
-    setSettings({...experimentSettings(id,topology.replication_targets??[]),pulse:{auto_concurrency:true,write_rps:0}});
+    setSettings(demoPresetSettings(id,topology.replication_targets??[]));
     setPrepared(undefined);
     setStartError('');
   }
@@ -381,42 +382,42 @@ export function BenchmarkPage({ config }: { config?: Config }) {
   const draft: Run = {state:'idle',phase:'idle',completed:0,total:0,results:[],topology:currentTopology,settings:{...settings,scenario,...(scenario==='stress'?{stress:stressSettings}:scenario==='replication'?{requests:writes}: {})}};
   const diagram=scenario==='stress'?<StressPath run={observedRun} settings={stressSettings} topology={currentTopology} active={active}/>:<NetworkDiagram network={settings.network??localNetwork} run={observedRun} topology={currentTopology} scenario={scenario} change={network=>setSettings(s=>({...s,network}))} disabled={settingsLocked}/>;
   return <div className={"stack benchmark-page benchmark-cockpit-page"+(scenario==="read"?" pulse-page":"")} data-mode={scenario}>
-    <Heading title={t("Cache Benchmark", "Тестирование кэша")} caption={scenario==='stress'?t('Independent concurrent GET and PUT through real Gateway RPC','Одновременные независимые GET и PUT через Gateway по gRPC'):scenario==='replication'?t('Independent regional delivery measurements via gRPC','Независимые замеры межрегиональной доставки gRPC'):t('PostgreSQL and OraCache on the same HTTP workload','PostgreSQL и OraCache под одинаковой HTTP-нагрузкой')} icon={<BarChart3 size={24} />} action={enabled&&<><button type="button" className="button cockpit-details-button" onClick={()=>{if(detailDrawer.current){detailDrawer.current.open=true;detailDrawer.current.scrollIntoView({block:'start'});detailDrawer.current.querySelector('summary')?.focus();}}}><BarChart3 size={16} aria-hidden="true"/>{t('Details','Детали')}</button><ReportButton run={observedRun}/><RunJournal current={run} prepare={reuseSettings} canPrepare={!settingsLocked&&!reading&&!freshnessBusy&&!!topology}/></>}/>
+    <Heading title={t("Cache Benchmark", "Демонстрация OraCache")} caption={scenario==='read'?t('Compare PostgreSQL with and without OraCache','Сравнение PostgreSQL с кэшем и без него'):scenario==='stress'?t('Direct cache load','Прямая нагрузка на кэш'):t('Regional replication','Межрегиональная репликация')} icon={<BarChart3 size={24} />} action={enabled&&<><button type="button" className="button cockpit-details-button" onClick={()=>{if(detailDrawer.current){detailDrawer.current.open=true;detailDrawer.current.scrollIntoView({block:'start'});detailDrawer.current.querySelector('summary')?.focus();}}}><BarChart3 size={16} aria-hidden="true"/>{t('Details','Детали')}</button><ReportButton run={observedRun}/><RunJournal current={run} prepare={reuseSettings} canPrepare={!settingsLocked&&!reading&&!freshnessBusy&&!!topology}/></>}/>
     {!enabled ? <Panel title={t("Profile demo environment", "Демонстрационный стенд профилей")}><Empty>{config ? t('Benchmark services are not configured. Launch the profile demo stack to enable this page.', 'Сервисы тестирования не настроены. Запустите демонстрационный стенд профилей.') : t('Waiting for console configuration…', 'Ожидание конфигурации консоли…')}</Empty></Panel> : <>
       <div className="cockpit-top-grid">
       <section className="bench-launch cockpit-settings" aria-label={t('Experiment settings','Настройки эксперимента')}>
         <div className="cockpit-settings-heading"><Settings2 size={18} aria-hidden="true"/><h2>{t('Settings','Настройки')}</h2></div>
-        <div className="bench-experiment" role="group" aria-label={t('Experiment','Эксперимент')}>
-          <button type="button" aria-pressed={scenario==='read'} disabled={active} onClick={()=>setScenario('read')}><BookOpen size={17} aria-hidden="true"/><span>{t('HTTP profiles','HTTP · Профили')}</span><i aria-hidden="true"/></button>
-          <button type="button" aria-pressed={scenario==='replication'} disabled={active||!canReplicate} onClick={()=>setScenario('replication')} title={!canReplicate?t('Requires at least two ready regions','Нужны минимум два готовых региона'):undefined}><Layers3 size={17} aria-hidden="true"/><span>{t('Write & replicate','Записи и репликация')}</span><i aria-hidden="true"/></button>
-          <button type="button" aria-pressed={scenario==='stress'} disabled={active} onClick={()=>setScenario('stress')}><Zap size={17} aria-hidden="true"/><span>{t('Native stress test','Стресс-тест GET / PUT')}</span><i aria-hidden="true"/></button>
-          {!canReplicate&&<small>{t('Delivery probe requires 2+ ready regions','Проверка доставки: нужны 2+ готовых региона')}</small>}
-        </div>
-        {scenario==='read'&&<details className="cockpit-presets"><summary>{t('Quick experiments','Быстрые эксперименты')}<ChevronDown size={14} aria-hidden="true"/></summary><QuickExperiments settings={settings} disabled={settingsLocked||reading||freshnessBusy||!topology} prepare={prepareExperiment}/></details>}
+        <label className="demo-test-mode">{t('Test target','Что тестируем')}<select aria-label={t('Test target','Что тестируем')} value={scenario} disabled={active||reading||freshnessBusy} onChange={e=>setScenario(e.target.value as Scenario)}>
+          <option value="read">{t('Compare database and cache','Сравнение БД и кэша')}</option>
+          <option value="stress">{t('Cache stress test','Стресс-тест GET / PUT')}</option>
+          <option value="replication" disabled={!canReplicate}>{t('Replication check','Проверка репликации')}{!canReplicate&&t(' (2+ regions required)',' (нужно 2+ региона)')}</option>
+        </select></label>
+        {scenario!=='read'&&<button type="button" className="button demo-stand-route" disabled={active||reading||freshnessBusy} onClick={()=>setScenario('read')}><Settings2 size={15} aria-hidden="true"/>{t('Go to stand settings','К настройкам стенда')}</button>}
         {scenario==='stress'?<StressControls settings={stressSettings} onChange={next=>{initializedStressRegions.current=true;setStressSettings(next);}} topology={currentTopology} locked={settingsLocked||reading||freshnessBusy} valid={valid} active={run?.state==='running'} stopping={!!stopping} start={()=>{void start();}} stop={()=>{void stop();}}/>:<>
         <form className={scenario==='read'?'benchmark-form':'benchmark-form replication-form'} onSubmit={e => { e.preventDefault(); void start(); }}>
           {scenario==='read'?<>
-          <label>{t('Read RPS','Чтение RPS')}<input type="number" name="rps" required={!unlimited} min={0} max={10000} step={1} value={unlimited||Number.isNaN(settings.rps)?'':settings.rps} placeholder={unlimited?t('No limit','Без лимита'):undefined} disabled={settingsLocked||unlimited}
+          <label className="demo-preset">{t('Scenario','Сценарий')}<select value={currentDemoPreset(settings)} disabled={settingsLocked||reading||freshnessBusy||!topology} onChange={e=>{if(e.target.value)prepareExperiment(e.target.value as DemoPreset);}}><option value="" disabled>{t('Custom settings','Свои настройки')}</option><option value="local_overview">{t('Local database','Локальная БД')}</option><option value="database_wan">{t('Remote database (+60 ms)','Удалённая БД (+60 мс)')}</option><option value="indexed_local">{t('Simple lookup','Простой запрос')}</option><option value="mixed">{t('Mixed workload (200 / 20)','Смешанная (200 / 20)')}</option><option value="intense">{t('High load (10k / 500)','Высокая (10 000 / 500)')}</option></select></label>
+          <label>{t('Read requests / sec','Чтение, запр./с')}<input type="number" name="rps" required={!unlimited} min={0} max={10000} step={1} value={unlimited||Number.isNaN(settings.rps)?'':settings.rps} placeholder={unlimited?t('No limit','Без лимита'):undefined} disabled={settingsLocked||unlimited}
             onChange={e=>setSettings(s=>({...s,rps:e.target.valueAsNumber}))}/></label>
-          <label>{t('Write RPS','Запись RPS')}<input type="number" name="write_rps" required={!unlimited} min={0} max={2000} step={1} value={unlimited||Number.isNaN(settings.pulse?.write_rps)?'':settings.pulse?.write_rps??0} disabled={settingsLocked||unlimited} onChange={e=>setSettings(s=>({...s,pulse:{auto_concurrency:s.pulse?.auto_concurrency??true,write_rps:e.target.valueAsNumber}}))}/></label>
-          {!unlimited&&<button type="button" className="button pulse-rate-preset" disabled={settingsLocked} onClick={()=>setSettings(s=>({...s,rps:10000,pulse:{auto_concurrency:true,write_rps:500}}))} title={t("Set 10,000 read RPS and 500 write RPS","Задать 10 000 чтений/с и 500 записей/с")}>10k / 500</button>}<details className="pulse-more"><summary>{t('More settings','Параметры нагрузки')}</summary><div className="pulse-other">
-          {!unlimited&&<label>{t('Concurrency','Параллельность')}<select name="auto_concurrency" disabled={settingsLocked} value={settings.pulse?.auto_concurrency===false?'manual':'auto'} onChange={e=>setSettings(s=>({...s,pulse:{write_rps:s.pulse?.write_rps??0,auto_concurrency:e.target.value==='auto'}}))}><option value="auto">{t('Automatic · up to 256','Авто · до 256')}</option><option value="manual">{t('Manual limit','Ручной лимит')}</option></select></label>}
+          <label>{t('Write requests / sec','Запись, запр./с')}<input type="number" name="write_rps" required={!unlimited} min={0} max={2000} step={1} value={unlimited||Number.isNaN(settings.pulse?.write_rps)?'':settings.pulse?.write_rps??0} disabled={settingsLocked||unlimited} onChange={e=>setSettings(s=>({...s,pulse:{auto_concurrency:s.pulse?.auto_concurrency??true,write_rps:e.target.valueAsNumber}}))}/></label>
+          <details className="pulse-more"><summary>{t('Advanced settings','Расширенные настройки')}</summary><div className="pulse-other">
+          {!unlimited&&<label>{t('In-flight requests','Одновременные запросы')}<select name="auto_concurrency" disabled={settingsLocked} value={settings.pulse?.auto_concurrency===false?'manual':'auto'} onChange={e=>setSettings(s=>({...s,pulse:{write_rps:s.pulse?.write_rps??0,auto_concurrency:e.target.value==='auto'}}))}><option value="auto">{t('Automatic · up to 256','Авто · до 256')}</option><option value="manual">{t('Manual limit','Ручной лимит')}</option></select></label>}
           <label className="benchmark-view-control">{t("Workload", "Сценарий нагрузки")}<select value={settings.view} disabled={settingsLocked} onChange={e => setSettings(s => ({ ...s, view: e.target.value as View }))}><option value="overview">{t("Profile overview", "Расширенный профиль")}</option><option value="basic">{t("Basic profile", "Базовый профиль")}</option></select></label>
-          <label>{t('Key access','Доступ к ключам')}<select name="access_pattern" value={settings.access_pattern??'hot'} disabled={settingsLocked} aria-describedby="bench-pattern-rule" onChange={event=>setSettings(s=>({...s,access_pattern:event.target.value as AccessPattern}))}>{patterns.map(pattern=><option key={pattern} value={pattern}>{patternName(pattern,t)}</option>)}</select></label>
-          {controls.filter(c=>c.key!=='rps'&&(c.key!=='concurrency'||unlimited||settings.pulse?.auto_concurrency===false)).map(c => <label key={c.key}>{c.key==='seed'?'Seed':t(c.title,c.ru)}<input aria-label={c.key==='seed'?t(c.title,c.ru):undefined} title={c.key==='seed'?t(c.title,c.ru):undefined} type="number" name={c.key} required min={c.min} max={c.max} step={1} value={Number.isNaN(settings[c.key])?'':settings[c.key]} disabled={settingsLocked}
+          <label>{t('Profile selection','Выбор профилей')}<select name="access_pattern" value={settings.access_pattern??'hot'} disabled={settingsLocked} aria-describedby="bench-pattern-rule" onChange={event=>setSettings(s=>({...s,access_pattern:event.target.value as AccessPattern}))}>{patterns.map(pattern=><option key={pattern} value={pattern}>{patternName(pattern,t)}</option>)}</select></label>
+          <small id="bench-pattern-rule" className="demo-control-help">{patternRule(settings.access_pattern,t)}</small>
+          {controls.filter(c=>c.key!=='rps'&&(c.key!=='concurrency'||unlimited||settings.pulse?.auto_concurrency===false)).map(c => <label key={c.key}>{c.key==='seed'?t('Request sequence number','Номер последовательности запросов'):c.key==='requests'?t('Requests per stage','Запросов на каждый этап'):t(c.title,c.ru)}<input aria-label={c.key==='seed'?t('Request sequence number','Номер последовательности запросов'):undefined} title={c.key==='seed'?t('Same number repeats the same selection of profile IDs.','Один номер повторяет выбор тех же ID профилей.'):undefined} type="number" name={c.key} required min={c.min} max={c.max} step={1} value={Number.isNaN(settings[c.key])?'':settings[c.key]} disabled={settingsLocked}
             onChange={e=>setSettings(s=>({...s,[c.key]:e.target.valueAsNumber}))} aria-describedby={c.key==='concurrency'?'bench-concurrency-help':undefined}/></label>)}
           <label>{t('Rate mode','Режим нагрузки')}<select name="rate_mode" value={settings.rate_mode??'fixed'} disabled={settingsLocked} onChange={e=>setSettings(s=>({...s,rate_mode:e.target.value as RateMode,rps:e.target.value==='fixed'&&s.rps===0?defaultSettings.rps:s.rps}))}><option value="fixed">{t('Fixed RPS','Фиксированный RPS')}</option><option value="unlimited">{t('Unlimited RPS','Без лимита RPS')}</option></select></label>
-          </div></details>
+          <small id="bench-concurrency-help" className="demo-control-help">{unlimited?t('Up to 32 simultaneous requests, sent as fast as responses arrive.','До 32 одновременных запросов, без пауз между ответом и следующим запросом.'):t('Auto mode permits up to 256 simultaneous requests; any excess is counted as skipped.','Авто: до 256 одновременных запросов; остальные учитываются как пропущенные.')}</small></div></details>
           </>:<label>{t('Sequential writes','Последовательных записей')}<input type="number" min={1} max={100} step={1} required value={Number.isNaN(writes)?'':writes} disabled={settingsLocked} onChange={event=>setWrites(event.target.valueAsNumber)}/></label>}
           {run?.state==='running'?<button type="button" className="bench-stop" disabled={!run.id||stopping} onClick={()=>{void stop();}}><Square size={15} aria-hidden="true"/>{stopping?t('Stopping…','Остановка…'):t('Stop run','Остановить прогон')}</button>:
-          <button type="submit" className="primary" disabled={!valid || !available || active || reading || freshnessBusy || !run || !!error}><Play size={16} aria-hidden="true"/>{active ? t('Running…', 'Выполняется…') : scenario==='replication'?t('Measure replication','Проверить репликацию'):t('Compare modes', 'Сравнить режимы')}</button>}
+          <button type="submit" className="primary" disabled={!valid || !available || active || reading || freshnessBusy || !run || !!error}><Play size={16} aria-hidden="true"/>{active ? t('Running…', 'Выполняется…') : scenario==='replication'?t('Measure replication','Проверить репликацию'):t('Compare modes', 'Запустить сравнение')}</button>}
         </form>
-        <details className="cockpit-limit-help"><summary>{t('Load limits','Лимиты нагрузки')}</summary><div>        <small id="bench-concurrency-help" className="bench-concurrency-help">{scenario==='replication'?t('One write at a time; each slave is probed locally for the confirmed value. No profile/DB traffic.','Записи последовательно; каждый slave проверяется локальным чтением подтверждённого значения. Без запросов в профили и БД.'):unlimited?t('Each free slot starts another request immediately, up to 32 simultaneous requests.','Каждый свободный слот сразу отправляет следующий запрос. Не более 32 запросов одновременно.'):t('Independent GET / PUT targets. In auto mode requests start on demand (256 in flight maximum); excess offers are counted, never queued.','Цели чтения и записи независимы. В авторежиме запросы запускаются по мере необходимости, до 256 одновременно. Опоздания и нехватка слотов считаются пропусками, а не очередью.')}</small></div></details>
+
         </>}
         {prepared&&experimentScenario(prepared.source)===scenario&&<div className="benchmark-draft-banner" role="status"><RotateCcw size={16} aria-hidden="true"/><div><strong>{t('Draft from run','Черновик из прогона')} #{prepared.source.id?.slice(0,8)}</strong><small>{t('Review and start manually.','Проверьте настройки и запустите вручную.')} {sameDraftTopology?t('Recorded topology matches the current snapshot.','Текущая топология совпадает с зафиксированной.'):t('Current topology is different or unverified; deployment is unchanged.','Текущая топология отличается или не подтверждена; развёртывание не менялось.')}
           {prepared.removed.length>0&&` · ${t('Unavailable replication targets omitted','Недоступные направления репликации исключены')}: ${prepared.removed.join(', ')}`}
           {prepared.added.length>0&&` · ${t('New targets at zero RTT','Новые направления с нулевой RTT')}: ${prepared.added.join(', ')}`}</small></div><button type="button" className="button" onClick={()=>setPrepared(undefined)}>{t('Dismiss','Скрыть')}</button></div>}
-        {scenario==='read'&&<small id="bench-pattern-rule" className="bench-pattern-rule">{patternRule(settings.access_pattern,t)}</small>}
 
         {stopping&&<p className="bench-stopping" role="status">{t('Waiting for in-flight requests to finish and network delays to be cleared.','Ожидаем завершения активных запросов и сброса сетевых задержек.')}</p>}
         {topologyError&&<Problem>{problemText(topologyError,lang)}</Problem>}
@@ -425,23 +426,23 @@ export function BenchmarkPage({ config }: { config?: Config }) {
         {observedRun?.error && <Problem>{problemText(observedRun.error, lang)}</Problem>}
       </section>
       <div className="bench-instrument cockpit-instrument-shell">
-        {scenario==='read'?<PulseDashboard run={observedRun} draft={draft} standLocked={active||reading||freshnessBusy} benchmarkRequest={scenario==='read'&&valid?httpBenchmarkRequest:undefined} settingsLink={()=>{if(networkDrawer.current){networkDrawer.current.open=true;networkDrawer.current.scrollIntoView({block:'start'});networkDrawer.current.querySelector('summary')?.focus();}}}/>:<CockpitInstrument scenario={scenario} run={observedRun} draft={draft} starting={starting}/>}
+        {scenario==='read'?<PulseDashboard run={observedRun} draft={draft} standLocked={active||reading||freshnessBusy} benchmarkRequest={scenario==='read'&&valid?httpBenchmarkRequest:undefined} network={settings.network??localNetwork} changeNetwork={network=>setSettings(s=>({...s,network}))} networkLocked={settingsLocked} settingsLink={()=>{if(networkDrawer.current){if(detailDrawer.current)detailDrawer.current.open=true;networkDrawer.current.open=true;networkDrawer.current.scrollIntoView({block:'start'});networkDrawer.current.querySelector('summary')?.focus();}}}/>:<CockpitInstrument scenario={scenario} run={observedRun} draft={draft} starting={starting}/>}
         {retained&&<div className="benchmark-retained cockpit-retained"><History size={17} aria-hidden="true"/><div><strong>{t('Recorded result','Сохранённый результат')} #{observedRun.id?.slice(0,8)}</strong><small>{t('Results from history; controls are the next-run draft.','Результаты из журнала; настройки относятся к следующему прогону.')}</small></div><Link className="button" to={`/benchmark?scenario=${scenario}&archive=${observedRun.id}`}>{t('Open record','Открыть запись')}</Link></div>}
       </div>
-      {scenario==='read'?<details ref={networkDrawer} className="bench-disclosure"><summary>{t('Topology settings and diagnostics','Настройки топологии и диагностика')}</summary>{diagram}</details>:(      <div className="cockpit-flow-deck">
+      {scenario==='read'?null:(      <div className="cockpit-flow-deck">
         <div className="cockpit-flow-map">{diagram}</div>
         <FlowLatencyPanel scenario={scenario} run={observedRun} starting={starting}/>
       </div>)}
       </div>
       <details className="bench-disclosure cockpit-details-drawer" ref={detailDrawer}>
-        <summary><span><BarChart3 size={17} aria-hidden="true"/>{t('Detailed measurements','Детальные измерения')}</span><small>{t('All measurements, intervals and exact values','Все метрики, интервалы и точные значения')}</small></summary>
+        <summary><span><BarChart3 size={17} aria-hidden="true"/>{t('Detailed measurements','Технический отчёт')}</span><small>{t('All measurements','Все измерения')}</small></summary>
         {scenario==='read'&&<><CockpitInstrument scenario={scenario} run={observedRun} draft={draft} starting={starting}/><FlowLatencyPanel scenario={scenario} run={observedRun} starting={starting}/></>}
         {scenario==='read'&&observedRun?.workload_plan&&<WorkloadPlanSummary key={observedRun.id} plan={observedRun.workload_plan} active={observedRun.state==='running'}/>}
         {scenario==='stress'?<StressResults run={observedRun??draft} detailsOnly/>:scenario==='replication'?<ReplicationMonitor run={observedRun} starting={starting} detailsOnly/>:<>
           <BenchmarkMonitor run={observedRun??draft} starting={starting} detailsOnly/>
           <BenchmarkResults results={observedRun?.results??[]} run={observedRun}/>
         </>}
-      </details>
+      {scenario==='read'&&<details ref={networkDrawer} className="bench-disclosure"><summary>{t('Topology diagnostics','Диагностика сети')}</summary>{diagram}</details>}
       <details className="bench-disclosure"><summary><span>{t('Run methodology','Методика прогона')}</span></summary>
       <div className="bench-method">
         {scenario!=='stress'&&<p>{t('Added RTT is split across both directions by a network proxy. The values are configured, not measured ping.','Добавленная задержка RTT разделяется сетевым прокси между направлениями. Это заданные значения, а не измеренный ping.')}</p>}
@@ -474,6 +475,7 @@ export function BenchmarkPage({ config }: { config?: Config }) {
       </details>
       <ProfileFreshness disabled={active||reading||!run||!!error} onBusy={setFreshnessBusy}/>
       </>}
+      </details>
     </>}
   </div>;
 }

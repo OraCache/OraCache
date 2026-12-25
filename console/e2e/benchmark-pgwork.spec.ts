@@ -1,3 +1,4 @@
+import {openAdvanced,openNetwork,openTechnicalReport} from './benchmark-controls';
 import {downloadRawRecord} from './download-record';
 import {expect,test} from '@playwright/test';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -12,16 +13,18 @@ test('renders real PostgreSQL execution and buffer counters with phase-boundary 
   await page.goto('/settings');
   await page.getByRole('button',{name:'Русский',exact:true}).click();
   await page.goto('/benchmark?scenario=read');
+  await openAdvanced(page);
   await page.getByLabel('Сценарий нагрузки').selectOption('overview');
-  await page.getByLabel('Доступ к ключам').selectOption('hot');
-  await page.getByLabel('Запросов за этап').fill('240');
+  await page.getByLabel('Выбор профилей').selectOption('hot');
+  await page.getByLabel('Запросов на каждый этап').fill('240');
   await page.getByLabel('Режим нагрузки').selectOption('fixed');
-  await page.getByLabel('Целевой RPS').fill('80');
+  await page.getByLabel('Чтение, запр./с').fill('80');
+  await openNetwork(page);
   await page.getByLabel('Сетевой сценарий').selectOption('remote_db');
-  const start=page.getByRole('button',{name:'Сравнить режимы'});
+  const start=page.getByRole('button',{name:'Запустить сравнение'});
   await expect(start).toBeEnabled();
   await start.click();
-  await page.locator('.cockpit-details-drawer > summary').click();
+  await openTechnicalReport(page);
   const work=page.locator('.pg-work-panel');
   await expect(work).toBeVisible({timeout:20000});
   await expect(work.locator('.pg-work-row.direct[data-measured=true]')).toHaveCount(2);

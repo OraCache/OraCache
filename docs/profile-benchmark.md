@@ -1,6 +1,35 @@
 # Cache Benchmark: демо приложения профилей
 
-## Запуск (Docker с Compose 2.24.4+)
+## Рекомендуемый запуск / Recommended launch
+
+Требования / Requirements: macOS или Linux, Python 3, запущенный Docker
+Engine (Docker Desktop или Colima), Compose 2.24.4+. Из корня репозитория:
+
+```bash
+python3 scripts/profile-stand-manager.py
+# Colima: если контекст не выбран по умолчанию / if context is not default:
+# colima start
+# python3 scripts/profile-stand-manager.py --context colima
+```
+
+Перейдите по ссылке **[4090/benchmark](http://127.0.0.1:4090/benchmark)**,
+при первом запуске нажмите **Apply and start**. Дождитесь готовности и
+запустите сравнение или другой вид измерения из интерфейса.
+На уже работающем стенде просто откройте ссылку. Не запускайте одновременно
+второй менеджер или прежние стенды на 4088/4089 для этой демонстрации.
+Первый запуск требует сети для загрузки образов и зависимостей.
+
+EN: After cloning the repository, start Docker and run one of these commands.
+Open the local URL, press **Apply and start** on first launch, wait for the UI,
+and start a test. Keep the manager terminal running throughout the demo.
+Select EN/RU in the console. Stop the stand from its own UI, then press Ctrl+C
+in the manager terminal. Stopping does not delete database volumes or results.
+
+## Необязательный статический запуск (Docker с Compose 2.24.4+)
+
+Для разработки и обратной совместимости можно отдельно поднять прежний
+статический стенд. Для просмотра/настройки управляемой топологии на защите
+используйте 4090 выше.
 
 Из корня репозитория, одна команда (первая сборка скачивает образы и зависимости):
 
@@ -37,22 +66,12 @@ flowchart LR
   CP[Control Plane] -->|topology| GW
 ```
 
-## Управление отдельным демостендом из браузера (локальный Compose)
+## Управляемый стенд 4090: конфигурация и безопасность
 
-Вместо ручного изменения Compose запустите на хосте Python 3 (без дополнительных
-библиотек) и Docker. На Mac с Colima:
-
-```bash
-colima start
-python3 scripts/profile-stand-manager.py --context colima
-```
-
-С Docker Desktop / обычным активным контекстом:
-`python3 scripts/profile-stand-manager.py`.
-Откройте **http://127.0.0.1:4090/benchmark**. Пока контейнеры не готовы, на
-этом адресе остаётся панель запуска. После проверки готовности открывается
-консоль. В Pulse Flow нажмите **Стенд** в узле OraCache, выберите конфигурацию
-и подтвердите действие. «Применить и запустить» только поднимает стенд,
+После запуска менеджера по инструкции выше откройте 4090/benchmark.
+Пока контейнеры не готовы, на этом адресе остаётся панель запуска. После
+проверки готовности открывается консоль. В сетевой схеме откройте настройки
+OraCache или PostgreSQL, выберите параметры и подтвердите действие. «Применить и запустить» только поднимает стенд,
 «Запустить стенд и тест» дополнительно запускает выбранный HTTP-тест ровно один
 раз после успешной проверки; обычный ручной старт остаётся. Перезапуск и
 остановка недоступны при активном замере.

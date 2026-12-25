@@ -1,3 +1,4 @@
+import {openTechnicalReport} from './benchmark-controls';
 import {expect,test} from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -46,7 +47,7 @@ test('navigates actual partition routes and member groups via filters, keyboard 
   await expect(page.locator('.node-group-title')).toHaveCount(6);
   if(capture)await page.screenshot({path:join(capture,'nodes-filtered.png')});
   await page.goto('/benchmark?scenario=replication');
-  await page.locator('.cockpit-details-drawer > summary').click();
+  await openTechnicalReport(page);
   const trace=page.locator('.replication-trace');
   await expect(trace.locator('.trace-readout')).toBeVisible();
   await trace.getByRole('button',{name:'Просмотреть запись 1',exact:true}).click();

@@ -1,3 +1,4 @@
+import {openAdvanced,openNetwork} from './benchmark-controls';
 import {expect,test} from '@playwright/test';
 import {mkdir,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -36,16 +37,19 @@ test('retains the actual archived experiment and saves new terminal evidence in 
   if(regional){
     await expect(page.getByRole('button',{name:'Проверить репликацию'})).toBeEnabled();
     await page.getByLabel('Последовательных записей').fill('4');
+    await openNetwork(page);
     await page.getByRole('combobox',{name:'Сетевой сценарий репликации',exact:true}).selectOption('regional');
   }else{
-    await expect(page.getByRole('button',{name:'Сравнить режимы'})).toBeEnabled();
-    await page.getByLabel('Запросов за этап').fill('100');
+    await expect(page.getByRole('button',{name:'Запустить сравнение'})).toBeEnabled();
+    await openAdvanced(page);
+    await page.getByLabel('Запросов на каждый этап').fill('100');
     await page.getByLabel('Сценарий нагрузки').selectOption('basic');
     await page.getByLabel('Режим нагрузки').selectOption('unlimited');
+    await openNetwork(page);
     await page.getByRole('combobox',{name:'Сетевой сценарий',exact:true}).selectOption('local');
   }
   const start=page.waitForResponse(r=>r.request().method()==='POST'&&r.url().endsWith('/api/v1/benchmark/runs'));
-  await page.getByRole('button',{name:regional?'Проверить репликацию':'Сравнить режимы'}).click();
+  await page.getByRole('button',{name:regional?'Проверить репликацию':'Запустить сравнение'}).click();
   const begun=await(await start).json() as Run;
   expect(begun.id).toBeTruthy();
   await expect.poll(async()=>{const r=await(await page.request.get('/api/v1/benchmark/runs/current')).json() as Run;return r.id===begun.id&&r.state==='done';},{timeout:20000}).toBe(true);

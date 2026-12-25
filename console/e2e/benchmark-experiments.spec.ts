@@ -1,3 +1,4 @@
+import {openAdvanced,openNetwork} from './benchmark-controls';
 import {expect,test} from '@playwright/test';
 import {mkdir,readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -14,27 +15,28 @@ test('prepares the local and DB-only drafts, measures identical traces and chart
   await page.goto('/benchmark?scenario=read');
   const current=async()=>await(await page.request.get('/api/v1/benchmark/runs/current')).json() as Run;
   const before=await current();
-  await page.locator('.cockpit-presets > summary').click();
-  const presets=page.getByRole('group',{name:'Подготовить эксперимент'});
+  await openAdvanced(page);
+  await openNetwork(page);
+  const presets=page.getByRole('combobox',{name:'Сценарий',exact:true});
   const network=page.locator('.benchmark-network');
-  await expect(presets.getByRole('button',{name:/Индексный поиск/})).toBeEnabled();
+  await expect(presets).toBeEnabled();
   await page.getByLabel('Сетевой сценарий').selectOption('custom');
   await network.getByLabel(/Профили ↔ БД/).fill('37');
-  await presets.getByRole('button',{name:/Индексный поиск/}).click();
+  await presets.selectOption('indexed_local');
+  await expect(presets).toHaveValue('indexed_local');
   await expect(page.getByLabel('Сценарий нагрузки')).toHaveValue('basic');
   await expect(page.getByLabel('Сетевой сценарий')).toHaveValue('local');
   expect((await current()).id).toBe(before.id);
   const runs:Run[]=[];
-  for(const [name,rtt,networkPreset] of [['Локальный замер',0,'local'],['Только БД +60 мс',60,'db_only']] as const){
-    const button=presets.getByRole('button',{name:new RegExp(name.replace('+','\\+'))});
-    await button.click();
-    await expect(button).toHaveAttribute('aria-pressed','true');
+  for(const [name,rtt,networkPreset] of [['local_overview',0,'local'],['database_wan',60,'db_only']] as const){
+    await presets.selectOption(name);
+    await expect(presets).toHaveValue(name);
     await expect(page.getByLabel('Сценарий нагрузки')).toHaveValue('overview');
-    await expect(page.getByLabel('Доступ к ключам')).toHaveValue('hot');
-    await expect(page.getByLabel('Запросов за этап')).toHaveValue('300');
-    await expect(page.getByLabel('Параллельные запросы')).toHaveValue('8');
-    await expect(page.getByLabel('Целевой RPS')).toHaveValue('100');
-    await expect(page.getByLabel('Seed последовательности')).toHaveValue('42');
+    await expect(page.getByLabel('Выбор профилей')).toHaveValue('hot');
+    await expect(page.getByLabel('Запросов на каждый этап')).toHaveValue('300');
+    await expect(page.locator('select[name="auto_concurrency"]')).toHaveValue('auto');
+    await expect(page.getByLabel('Чтение, запр./с')).toHaveValue('100');
+    await expect(page.getByLabel('Номер последовательности запросов')).toHaveValue('42');
     await expect(page.getByLabel('Сетевой сценарий')).toHaveValue(networkPreset);
     await expect(network.getByLabel(/Клиент ↔ профили/)).toHaveValue('0');
     await expect(network.getByLabel(/Профили ↔ кэш/)).toHaveValue('0');
@@ -42,11 +44,11 @@ test('prepares the local and DB-only drafts, measures identical traces and chart
     expect((await current()).id).toBe(runs.at(-1)?.id??before.id);
     if(capture)await page.screenshot({path:join(capture,'experiment-draft-'+rtt+'.png')});
     const pending=page.waitForResponse(r=>r.request().method()==='POST'&&r.url().endsWith('/api/v1/benchmark/runs'));
-    await page.getByRole('button',{name:'Сравнить режимы',exact:true}).click();
+    await page.getByRole('button',{name:'Запустить сравнение',exact:true}).click();
     const response=await pending;
     expect(response.status()).toBe(202);
     const started=await response.json() as Run;
-    await expect(button).toBeDisabled();
+    await expect(presets).toBeDisabled();
     await expect.poll(async()=>{const r=await current();return r.id===started.id&&r.state!=='running';},{timeout:35000}).toBe(true);
     const run=await current();
     expect(run.state,run.error).toBe('done');
@@ -54,7 +56,7 @@ test('prepares the local and DB-only drafts, measures identical traces and chart
     expect(run.settings.network?.db_rtt_ms).toBe(rtt);
     expect(run.results?.every(r=>r.success===300&&r.errors===0&&r.pg_selects===r.db_selects)).toBe(true);
     runs.push(run);
-    await expect(button).toBeEnabled();
+    await expect(presets).toBeEnabled();
   }
   const [b,a]=runs as [Run,Run];
   expect(sameRequestPlan(a,b)).toBe(true);

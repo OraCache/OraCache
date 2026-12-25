@@ -1,3 +1,4 @@
+import {openAdvanced,openNetwork,openTechnicalReport,selectBenchmarkMode} from './benchmark-controls';
 import {expect,test} from '@playwright/test';
 import {mkdir,readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -14,22 +15,23 @@ test('records observed WAN boundaries and refuses misleading relative KPIs for i
   await page.getByRole('button',{name:'Русский',exact:true}).click();
   await page.goto('/benchmark?scenario='+(regional?'replication':'read'));
   if(regional){
-    await page.getByRole('button',{name:'Записи и репликация',exact:true}).click();
+    await selectBenchmarkMode(page,'replication');
     await page.getByLabel('Последовательных записей').fill('4');
+    await openNetwork(page);
     await page.locator('.cache-node-button').click();
     const dialog=page.getByRole('dialog',{name:'OraCache Топология'});
     await dialog.getByLabel('RTT репликации в region-b',{exact:true}).fill('40');
     await dialog.getByLabel('RTT репликации в region-c',{exact:true}).fill('160');
     await dialog.getByRole('button',{name:'Закрыть топологию'}).click();
   }else{
-    await page.getByRole('button',{name:'Чтения профилей',exact:true}).click();
-    await page.locator('.cockpit-presets > summary').click();
-    await page.getByRole('button',{name:/Только БД \+60 мс/}).click();
-    await page.getByLabel('Запросов за этап').fill('120');
-    await page.getByLabel('Целевой RPS').fill('60');
+    await selectBenchmarkMode(page,'read');
+    await page.getByRole('combobox',{name:'Сценарий',exact:true}).selectOption('database_wan');
+    await openAdvanced(page);
+    await page.getByLabel('Запросов на каждый этап').fill('120');
+    await page.getByLabel('Чтение, запр./с').fill('60');
   }
   const pending=page.waitForResponse(r=>r.request().method()==='POST'&&r.url().endsWith('/api/v1/benchmark/runs'));
-  await page.getByRole('button',{name:regional?'Проверить репликацию':'Сравнить режимы',exact:true}).click();
+  await page.getByRole('button',{name:regional?'Проверить репликацию':'Запустить сравнение',exact:true}).click();
   const response=await pending;
   expect(response.status()).toBe(202);
   const started=await response.json() as Run;
@@ -43,7 +45,7 @@ test('records observed WAN boundaries and refuses misleading relative KPIs for i
   expect(run.network_checks?.every(c=>c.status==='matched'&&c.verified_proxies===(regional?7:3))).toBe(true);
   if(regional)expect(run.replication_results?.every(r=>r.delivered===4)).toBe(true);
   else expect(run.results?.every(r=>r.success===120&&r.errors===0)).toBe(true);
-  await page.locator('.cockpit-details-drawer > summary').click();
+  await openTechnicalReport(page);
   const summary=page.locator(regional?'.replication-topology-snapshot':'.instrument-config');
   await expect(summary).toContainText('WAN на границах проверена');
   await page.getByText('Методика прогона',{exact:true}).click();
@@ -64,7 +66,7 @@ test('records observed WAN boundaries and refuses misleading relative KPIs for i
     const fault:Run={...run,state:'error',error:'Synthetic browser-only network failure',network_checks:run.network_checks!.map(c=>c.stage==='before_cleanup'?{...c,status:'failed',verified_proxies:undefined,error:'synthetic observation mismatch'}:c)};
     await page.route('**/api/v1/benchmark/runs/current',route=>route.fulfill({status:200,json:fault}));
     await page.goto('/benchmark?scenario=read');
-    await page.locator('.cockpit-details-drawer > summary').click();
+    await openTechnicalReport(page);
     const instrument=page.locator('.instrument-comparison');
     await expect(instrument).toContainText('Сравнение не подтверждено; только абсолютные значения.');
     await expect(instrument.locator('[data-direction="lower"],[data-direction="higher"]')).toHaveCount(0);

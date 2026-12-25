@@ -22,7 +22,7 @@ test('switches and persists Russian across every console route', async ({page}) 
     ['/overview','Обзор кластера'], ['/topology','Топология кластера'], ['/regions','Регионы'], ['/nodes','Узлы хранения'],
     ['/shards','Raft-группы'], ['/replication','Межрегиональная репликация'], ['/containers','Инфраструктура'],
     ['/services','Сервисы и компоненты'], ['/operations','Операции и события'], ['/data','Данные кэша'],
-    ['/benchmark','Тестирование кэша'], ['/grpc','Обозреватель gRPC API'], ['/api-docs','Документация API'],
+    ['/benchmark','Демонстрация OraCache'], ['/grpc','Обозреватель gRPC API'], ['/api-docs','Документация API'],
     ['/grafana','Grafana'], ['/logs','Журналы контейнеров'], ['/profiles','Профили подключения'], ['/settings','Настройки'],
   ] as const;
   for(const [url,heading] of routes){

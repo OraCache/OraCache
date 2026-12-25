@@ -10,11 +10,11 @@ export interface WorkloadPlan {
   readonly hot_requests:number; readonly trace_sha256:string;
 }
 export function patternName(pattern:AccessPattern|undefined,t:Translate):string {
-  return ({hot:t('Hot set 80/20','Горячие 80/20'), uniform:t('Uniform','Равномерно'), distinct:t('Distinct IDs','Без повторов')})[pattern??'hot'];
+  return ({hot:t('Popular profiles','Популярные профили'), uniform:t('Uniform selection','Все профили поровну'), distinct:t('Distinct IDs','Без повторов')})[pattern??'hot'];
 }
 export function patternRule(pattern:AccessPattern|undefined,t:Translate):string {
-  return ({hot:t('80% of draws from 100 popular profiles, 20% from the remaining seeded profiles.','80% выборов из 100 горячих профилей; 20% из остальных профилей датасета.'),
-    uniform:t('Equal probability for all seeded profiles except the manual profile.','Равная вероятность для всех профилей датасета, кроме ручного профиля.'),
+  return ({hot:t('80% of draws from 100 popular profiles, 20% from the remaining seeded profiles.','80% запросов к 100 популярным профилям, 20% — к остальным.'),
+    uniform:t('Equal probability for all seeded profiles except the manual profile.','У каждого профиля одинаковый шанс, кроме отдельного профиля для ручной проверки.'),
     distinct:t('No repeated profile within a phase; every phase replays the same IDs.','Без повторов внутри этапа; каждый этап повторяет те же ID.')})[pattern??'hot'];
 }
 /** This describes planned profile IDs, not observed cache hits. */

@@ -1,3 +1,4 @@
+import {openAdvanced,openTechnicalReport,selectBenchmarkMode,setManualConcurrency} from './benchmark-controls';
 import {expect,test} from '@playwright/test';
 import {mkdir,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -37,7 +38,7 @@ test('native concurrent GET and PUT on actual Gateway, rate bounds and exact exp
   await expect(cockpit.locator('.cockpit-stages li[data-stage="finish"]')).toHaveAttribute('data-state','done');
   await expect(cockpit.locator('.cockpit-face[data-accent="teal"] .cockpit-dial-numbers strong')).toHaveAttribute('data-value',String(stats.read.success_rps));
   await expect(cockpit.locator('.cockpit-face[data-accent="amber"] .cockpit-dial-numbers strong')).toHaveAttribute('data-value',String(stats.write.success_rps));
-  const details=page.locator('.cockpit-details-drawer');await details.locator(':scope > summary').click();
+  const details=page.locator('.cockpit-details-drawer');await openTechnicalReport(page);
   const exact=details.locator('.stress-exact');await exact.locator('summary').click();
   expect(JSON.parse(await downloadRawRecord(page,exact)).id).toBe(run.id);
   await page.screenshot({path:join(capture,'stress-results.png'),fullPage:true});
@@ -48,5 +49,5 @@ test('native concurrent GET and PUT on actual Gateway, rate bounds and exact exp
   expect((await(await page.request.get('/api/v1/benchmark/runs/current')).json()).id).toBe(run.id);
   await page.setViewportSize({width:320,height:780});expect(await page.locator('body').evaluate(el=>el.scrollWidth)).toBeLessThanOrEqual(320);await page.screenshot({path:join(capture,'stress-mobile.png')});
   await page.getByRole('button',{name:'Переключить на английский'}).click();await page.getByRole('button',{name:'Cycle theme'}).click();await expect(page.getByRole('button',{name:'Start stress test',exact:true})).toBeVisible();expect(await page.locator('body').evaluate(el=>el.scrollWidth)).toBeLessThanOrEqual(320);
-  await page.setViewportSize({width:1480,height:940});await page.getByRole('button',{name:'Profile reads',exact:true}).click();await page.locator('input[name="rps"]').fill('10000');await page.locator('input[name="requests"]').fill('1000');await page.locator('input[name="concurrency"]').fill('8');await expect(page.getByRole('button',{name:'Compare modes',exact:true})).toBeEnabled();await page.screenshot({path:join(capture,'http-target-10000.png')});
+  await page.setViewportSize({width:1480,height:940});await selectBenchmarkMode(page,'read');await openAdvanced(page);await page.locator('input[name="rps"]').fill('10000');await page.locator('input[name="requests"]').fill('1000');await setManualConcurrency(page);await page.locator('input[name="concurrency"]').fill('8');await expect(page.getByRole('button',{name:'Compare modes',exact:true})).toBeEnabled();await page.screenshot({path:join(capture,'http-target-10000.png')});
 });

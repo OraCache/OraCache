@@ -1,3 +1,4 @@
+import {openAdvanced,openTechnicalReport,setManualConcurrency} from './benchmark-controls';
 import { expect, test } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -26,7 +27,9 @@ test('reads actual profiles and compares two reproducible workloads', async ({ p
   await expect(page.getByRole('heading', { name: 'Cache Benchmark' })).toBeVisible();
   const compare = page.getByRole('button', { name: 'Compare modes' });
   await expect(compare).toBeEnabled({ timeout: 30_000 });
+  await openAdvanced(page);
   await expect(page.getByRole('combobox', { name: 'Workload', exact: true })).toHaveValue('overview');
+  await openTechnicalReport(page);
   await page.getByText('Inspect a profile',{exact:true}).click();
   const read = page.getByRole('button', { name: 'Read profile' });
   const profile = page.locator('.benchmark-profile-result');
@@ -57,11 +60,12 @@ test('reads actual profiles and compares two reproducible workloads', async ({ p
   if (capture) await page.screenshot({ path: join(capture, 'profile-hit.png'), fullPage: true });
 
   const details=page.locator('.cockpit-details-drawer');
-  await details.locator(':scope > summary').click();
+  await openTechnicalReport(page);
   await expect(details).toHaveAttribute('open','');
-  await page.getByLabel('Requests / phase').fill('400');
+  await page.getByLabel('Requests per stage').fill('400');
+  await setManualConcurrency(page);
   await page.getByLabel('Concurrent requests').fill('8');
-  await page.getByLabel('Target RPS').fill('200');
+  await page.getByLabel('Read requests / sec').fill('200');
   for (const view of ['overview', 'basic'] as const) {
     await page.getByRole('combobox', { name: 'Workload', exact: true }).selectOption(view);
     const started = page.waitForResponse(response => response.url().endsWith('/api/v1/benchmark/runs') && response.request().method() === 'POST');
@@ -100,7 +104,7 @@ test('reads actual profiles and compares two reproducible workloads', async ({ p
     await expect(page.locator('.cockpit-face[data-accent="teal"] .cockpit-dial-numbers strong')).toHaveAttribute('data-value',String(warm!.rps));
     await expect(page.locator('.cockpit-face[data-accent="amber"] .cockpit-dial-numbers strong')).toHaveAttribute('data-value','0');
     await expect(details.locator('.instrument-comparison')).toContainText('−100.0%');
-    const methodology = page.locator('details').filter({has:page.getByText('Run methodology',{exact:true})});
+    const methodology = page.locator('.cockpit-details-drawer > details').filter({has:page.getByText('Run methodology',{exact:true})});
     if (!await methodology.getAttribute('open').then(value=>value!==null)) await methodology.locator('summary').click();
     await expect(methodology.getByText(view === 'overview' ? /Profile overview · 400 requests/ : /Basic profile · 400 requests/)).toBeVisible();
     expect(await page.locator('body').evaluate(body => body.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()?.width ?? 1366);

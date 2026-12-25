@@ -843,46 +843,39 @@ Control Plane, Prometheus, Grafana и региональные экземпля�
 См. [руководство и скриншоты](docs/console/README.md) и
 [архитектуру и HTTP API](docs/console/architecture.md).
 
-## Сравнение чтения из PostgreSQL с OraCache
+## Демо OraCache: PostgreSQL с кэшем и без кэша
+
+Для проверки после `git clone` нужен Docker (Compose 2.24.4+) и Python 3
+на macOS или Linux. Go, Node.js и PostgreSQL отдельно устанавливать не нужно.
+Запустите Docker Desktop или, на Mac с Colima, выполните `colima start`.
+
+Из корня репозитория запустите:
 
 ```bash
-docker compose -p oracache-profiles -f compose.cp.yaml -f compose.profiles.yaml up -d --build --wait
+python3 scripts/profile-stand-manager.py
+# Если Docker работает через отдельный контекст Colima:
+# python3 scripts/profile-stand-manager.py --context colima
 ```
 
-На Mac с Colima используйте `docker --context colima compose` вместо `docker compose`,
-если этот контекст не выбран по умолчанию.
+Откройте **[локальный стенд](http://127.0.0.1:4090/benchmark)**,
+нажмите **Apply and start** на странице первого запуска и дождитесь консоли.
+В ней можно переключить EN/RU, настроить топологию и базу прямо из схемы,
+сравнить задержку и нагрузку на БД в трёх этапах, выполнить смешанный
+тест чтения/записи, стресс-тест кэша или проверить репликацию.
+Это один стенд: никакие другие порты или отдельные Compose-проекты
+для защиты не требуются. Первый запуск скачивает и собирает образы.
 
-Откройте [Cache Benchmark](http://127.0.0.1:4088/benchmark), нажмите **Compare modes**.
-Русский интерфейс: Settings → Language → Русский, либо EN/RU в верхней панели.
-Задайте сетевые задержки в схеме связей (по умолчанию везде 0 мс).
-Стенд запускает отдельный однорегиональный кластер, PostgreSQL с 10 000
-синтетических профилей, сервис профилей, HTTP-нагрузчик, Toxiproxy и существующую консоль.
-Для короткого воспроизводимого показа выберите последовательно **Локальный замер**
-и **Только БД +60 мс** в быстрых экспериментах. Пресеты только заполняют форму:
-нажимайте «Сравнить режимы» самостоятельно. Оба используют один и тот же
-расширенный профиль, 300 запросов на этап, 8 параллельных запросов, 100 RPS,
-seed 42 и одинаковый hot 80/20 trace; во втором меняется лишь добавленная
-RTT линии профили → PostgreSQL. В журнале выберите два прогона для A/B,
-сохраните HTML-отчёт или полный JSON. Пресет «Индексный поиск» проверяет
-отдельный сценарий с базовым профилем, где локальная PostgreSQL может быть
-быстрее распределённого Raft-кэша.
+При повторном запуске менеджер использует прежнюю конфигурацию,
+если она согласуется с работающим стендом. Для остановки контейнеров
+используйте кнопку остановки стенда в интерфейсе, затем `Ctrl+C`
+в терминале менеджера. Том БД и журнал измерений сохраняются.
 
-Для демонстрации репликации в отдельных контейнерах:
+**EN:** Start Docker, run `python3 scripts/profile-stand-manager.py`
+(add `--context colima` when required), then open the
+[local demo](http://127.0.0.1:4090/benchmark) and click **Apply and start**.
+The browser provides database/cache comparison, workload and topology controls,
+native cache load and replication checks. Stop the stand in the UI before
+stopping the manager with `Ctrl+C`. No separate Go/Node/PostgreSQL install.
 
-```bash
-python3 scripts/profile-topology.py up --regions 3 --partitions 2 --replicas 1 --gateways 2
-# На Mac с Colima при необходимости добавьте --context colima
-```
-
-Откройте [региональный стенд](http://127.0.0.1:4089/benchmark) и нажмите на
-OraCache в сетевой схеме, чтобы увидеть реальные регионы, Gateway, шарды,
-лидеров и состав Raft. В эксперименте «Записи и репликация» можно задавать
-независимую добавленную RTT каждого slave и наблюдать подтверждение записи
-и последующую локальную доставку. Новая конфигурация разворачивается отдельно
-через CLI после остановки существующего регионального стенда; браузер не
-получает Docker socket. Поддерживаемые границы: 1–4 региона, 1/2/4 шарда,
-RF1/RF3, 1–2 Gateway/регион, не более 12 Storage Node. Это холодное
-развёртывание синтетического fixed-shard стенда, не динамическое изменение
-производственного кластера. Внутри-Raft RTT не эмулируется.
-
-См. [сценарий показа на защите](docs/console/demo-defense.md) и [методику, API и остановку стенда](docs/profile-benchmark.md).
+[Сценарий защиты / Defense walkthrough](docs/console/demo-defense.md) ·
+[Методика, параметры и API / Benchmark reference](docs/profile-benchmark.md).

@@ -1,3 +1,4 @@
+import {openNetwork} from './benchmark-controls';
 import {expect,test} from '@playwright/test';
 import {mkdir,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -9,7 +10,7 @@ const routes=[
   ['/regions','Regions','Регионы'],['/nodes','Storage Nodes','Узлы хранения'],['/shards','Raft Groups','Raft-группы'],
   ['/replication','Cross-region Replication','Межрегиональная репликация'],['/containers','Infrastructure Explorer','Инфраструктура'],
   ['/services','Services & Components','Сервисы и компоненты'],['/operations','Operations & Activity','Операции и события'],
-  ['/data','Data Explorer','Данные кэша'],['/benchmark?scenario=read','Cache Benchmark','Тестирование кэша'],
+  ['/data','Data Explorer','Данные кэша'],['/benchmark?scenario=read','Cache Benchmark','Демонстрация OraCache'],
   ['/grpc','gRPC API Explorer','Обозреватель gRPC API'],['/api-docs','API Documentation','Документация API'],
   ['/grafana','Grafana','Grafana'],['/logs','Container Logs','Журналы контейнеров'],['/profiles','Connection Profiles','Профили подключения'],
   ['/settings','Settings','Настройки'],
@@ -25,7 +26,7 @@ test('all real console routes render in both languages and mobile reflow without
   const baseURL=process.env.CONSOLE_TEST_URL!;
   const capture=process.env.CONSOLE_SCREENSHOTS??info.outputPath('audit');
   await mkdir(capture,{recursive:true});
-  const paths=regional?[...routes,['/benchmark?scenario=replication','Cache Benchmark','Тестирование кэша'] as const]:routes;
+  const paths=regional?[...routes,['/benchmark?scenario=replication','Cache Benchmark','Демонстрация OraCache'] as const]:routes;
   const report:unknown[]=[];
   for(const variant of variants){
     const context=await browser.newContext({baseURL,viewport:{width:variant.width,height:variant.height},reducedMotion:'reduce'});
@@ -51,6 +52,7 @@ test('all real console routes render in both languages and mobile reflow without
       await expect(page.locator('html')).toHaveAttribute('lang',variant.lang);
       await expect(page.locator('html')).toHaveAttribute('data-theme',variant.theme);
       if(path.startsWith('/benchmark')){
+        await openNetwork(page);
         await expect(page.locator('.cache-node-button')).toBeVisible();
         await expect(page.locator('.cache-node-region')).toHaveCount(regional?3:1);
         await expect(page.locator('.bench-instrument')).toBeVisible();

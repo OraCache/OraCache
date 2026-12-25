@@ -1,3 +1,4 @@
+import {openAdvanced,openNetwork,openTechnicalReport} from './benchmark-controls';
 import {expect,test} from '@playwright/test';
 import {mkdir,readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -14,15 +15,17 @@ test('renders exact measured latency shares, not synthesized percentiles',async(
   await page.goto('/settings');
   await page.getByRole('button',{name:'Русский',exact:true}).click();
   await page.goto('/benchmark?scenario=read');
-  await page.getByLabel('Запросов за этап').fill(regional?'100':'240');
+  await openAdvanced(page);
+  await page.getByLabel('Запросов на каждый этап').fill(regional?'100':'240');
   await page.getByLabel('Сценарий нагрузки').selectOption('overview');
   await page.getByLabel('Режим нагрузки').selectOption('fixed');
-  await page.getByLabel('Целевой RPS').fill('80');
+  await page.getByLabel('Чтение, запр./с').fill('80');
+  await openNetwork(page);
   await page.getByLabel('Сетевой сценарий').selectOption(regional?'local':'remote_db');
-  const start=page.getByRole('button',{name:'Сравнить режимы'});
+  const start=page.getByRole('button',{name:'Запустить сравнение'});
   await expect(start).toBeEnabled();
   await start.click();
-  await page.locator('.cockpit-details-drawer > summary').click();
+  await openTechnicalReport(page);
   const panel=page.locator('.latency-distribution');
   await expect(panel).toBeVisible({timeout:30000});
   if(capture){await panel.scrollIntoViewIfNeeded();await page.screenshot({path:join(capture,`distribution-live-${port}.png`)});}
