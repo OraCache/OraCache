@@ -128,3 +128,14 @@ it('prefills only a synthetic manual profile key and distinguishes verified loca
   expect(comparisonSummary([observed('a'),{...observed('b'),status:'GET_STATUS_MISS'}])).toMatchObject({state:'different',misses:1});
   expect(comparisonSummary([observed('a')])).toMatchObject({state:'single'});
 });
+
+
+it('never treats latest CAS revision metadata as a retained value',async()=>{
+  const {retainedVersions}=await import('./data');
+  expect(retainedVersions({status:'GET_STATUS_HIT',rev:'4',latest_rev:'5'})).toEqual(['4']);
+  expect(retainedVersions({status:'GET_STATUS_HIT',rev:'4',latest_rev:'5',retained_revs:['4','3']})).toEqual(['4','3']);
+  expect(retainedVersions({status:'GET_STATUS_MISS',rev:'0',latest_rev:'5',retained_revs:['4','3']})).toEqual(['4','3']);
+  expect(retainedVersions({status:'GET_STATUS_MISS',rev:'0',latest_rev:'5'})).toEqual([]);
+  expect(retainedVersions({status:'GET_STATUS_VERSION_NOT_FOUND',rev:'0',latest_rev:'5'})).toEqual([]);
+  expect(retainedVersions({status:'GET_STATUS_HIT',rev:'4',latest_rev:'5',retained_revs:[]})).toEqual([]);
+});

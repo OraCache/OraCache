@@ -83,6 +83,24 @@ func TestStateMachineMapsStoreResults(t *testing.T) {
 	if d, _ := sm.Delete(ctx, &pb.DeleteRequest{Key: "k", Rev: 2}); d.Status != pb.DeleteStatus_DELETE_STATUS_NOT_FOUND {
 		t.Fatalf("repeat delete: %v", d)
 	}
+	g, err = sm.Get(ctx, &pb.GetRequest{Key: "k"})
+	if err != nil || g.GetStatus() != pb.GetStatus_GET_STATUS_MISS || g.LatestRev != 2 {
+		t.Fatalf("missing latest: %v %v", g, err)
+	}
+	g, err = sm.Get(ctx, &pb.GetRequest{Key: "k", IncludeRetainedRevs: true})
+	if err != nil || g.GetStatus() != pb.GetStatus_GET_STATUS_MISS || g.LatestRev != 2 || len(g.GetRetainedRevs()) != 1 || g.GetRetainedRevs()[0] != 1 {
+		t.Fatalf("retained history of deleted latest: %v %v", g, err)
+	}
+	for _, stale := range []uint64{0, 1} {
+		p, err = sm.Put(ctx, &pb.PutRequest{Key: "k", ExpectedRev: &stale})
+		if err != nil || p.GetStatus() != pb.PutStatus_PUT_STATUS_CONFLICT || p.Rev != g.LatestRev {
+			t.Fatalf("CAS %d: %v %v", stale, p, err)
+		}
+	}
+	p, err = sm.Put(ctx, &pb.PutRequest{Key: "k", ExpectedRev: &g.LatestRev})
+	if err != nil || p.GetStatus() != pb.PutStatus_PUT_STATUS_OK || p.Rev != 3 {
+		t.Fatalf("refill: %v %v", p, err)
+	}
 	for _, call := range []func() error{
 		func() error { _, err := sm.Get(ctx, &pb.GetRequest{}); return err },
 		func() error { _, err := sm.Put(ctx, &pb.PutRequest{}); return err },
@@ -168,7 +186,7 @@ func newMemClusterWithOptions(t *testing.T, ttl time.Duration, wrap func(int, *n
 		inst, err := shardraft.NewInstance(shardraft.Config{
 			RegionID: "r", ShardID: 1, GroupID: "r/s1/test", PeerID: peers[i].ID, Peers: peers,
 			TickInterval: 10 * time.Millisecond, ElectionTicks: 15, HeartbeatTicks: 1,
-			RequestTimeout: 3 * time.Second, SendTimeout: 100 * time.Millisecond, SnapshotEntries: 8,
+			RequestTimeout: 3 * time.Second, SendTimeout: 100 * time.Millisecond, SnapshotEntries: 8, RetainEntries: new(uint64),
 			Logger: &raft.DefaultLogger{Logger: log.New(io.Discard, "", 0)},
 			TTL:    ttl,
 		}, wrap(i, sm), c.network)

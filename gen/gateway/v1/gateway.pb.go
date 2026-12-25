@@ -96,7 +96,7 @@ type GetStatus int32
 const (
 	GetStatus_GET_STATUS_UNSPECIFIED       GetStatus = 0
 	GetStatus_GET_STATUS_HIT               GetStatus = 1 // данные есть
-	GetStatus_GET_STATUS_MISS              GetStatus = 2 // ключа нет: идти в источник
+	GetStatus_GET_STATUS_MISS              GetStatus = 2 // нет актуального значения: идти в источник
 	GetStatus_GET_STATUS_VERSION_NOT_FOUND GetStatus = 3 // ключ есть, но запрошенной версии нет
 )
 
@@ -332,9 +332,8 @@ type GetRequest struct {
 	unknownFields protoimpl.UnknownFields
 
 	Key string `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"` // "profile:<user_id>"
-	// 0 = последняя версия. Иначе — конкретная версия (например, предыдущая).
-	// УТОЧНИТЬ: когда пользователю нужна предыдущая версия — только по явному
-	// запросу (как здесь) или кеш сам отдаёт её в каких-то случаях.
+	// 0 = актуальная версия. После её удаления — MISS без отката к истории.
+	// Ненулевой rev запрашивает конкретную версию.
 	Rev   uint64        `protobuf:"varint,2,opt,name=rev,proto3" json:"rev,omitempty"`
 	Hints *RoutingHints `protobuf:"bytes,3,opt,name=hints,proto3" json:"hints,omitempty"`
 	// On the regional Raft path, request the newest retained revisions for this key.
@@ -409,7 +408,7 @@ type GetResponse struct {
 	Status    GetStatus `protobuf:"varint,1,opt,name=status,proto3,enum=gateway.v1.GetStatus" json:"status,omitempty"`
 	Rev       uint64    `protobuf:"varint,2,opt,name=rev,proto3" json:"rev,omitempty"`                              // какая версия отдана
 	Data      []byte    `protobuf:"bytes,3,opt,name=data,proto3" json:"data,omitempty"`                             // упакованный Profile, только при HIT
-	LatestRev uint64    `protobuf:"varint,4,opt,name=latest_rev,json=latestRev,proto3" json:"latest_rev,omitempty"` // последняя версия ключа; rev < latest_rev = отдана не последняя
+	LatestRev uint64    `protobuf:"varint,4,opt,name=latest_rev,json=latestRev,proto3" json:"latest_rev,omitempty"` // ревизия для CAS, в том числе при MISS; 0, если нет ключа (даже метаданных)
 	// Срок жизни после этого чтения (TTL уже продлён) и потолок,
 	// после которого версия удалится в любом случае.
 	ExpiresAt     *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
@@ -514,13 +513,9 @@ type PutRequest struct {
 
 	Key  string `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
 	Data []byte `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"` // упакованный Profile, до 10 КБ
-	// ПРЕДЛОЖЕНИЕ, УТОЧНИТЬ: условная запись для защиты от отката.
-	// Раз версию назначает кеш, он не отличит свежие данные от опоздавших:
-	// медленный клиент со старыми данными получит самый новый номер.
-	// Решение — клиент указывает, от какой версии он отталкивался:
-	//   не задано — записать без проверки;
-	//   0         — записать, только если ключа ещё нет (заполнение после MISS);
-	//   N         — записать, только если последняя версия сейчас равна N.
+	// Без поля запись безусловна. Иначе expected_rev должен совпадать с latest_rev.
+	// Для заполнения после MISS передавайте latest_rev из ответа Get, включая 0.
+	// Удаление конкретной версии не меняет latest_rev, даже если версий больше нет.
 	ExpectedRev *uint64       `protobuf:"varint,3,opt,name=expected_rev,json=expectedRev,proto3,oneof" json:"expected_rev,omitempty"`
 	Hints       *RoutingHints `protobuf:"bytes,4,opt,name=hints,proto3" json:"hints,omitempty"`
 	// Use 1..128 UTF-8 bytes to identify one mutation in the master Partition's
@@ -602,7 +597,7 @@ type PutResponse struct {
 
 	Status PutStatus `protobuf:"varint,1,opt,name=status,proto3,enum=gateway.v1.PutStatus" json:"status,omitempty"`
 	Rev    uint64    `protobuf:"varint,2,opt,name=rev,proto3" json:"rev,omitempty"` // при OK — номер новой версии;
-	// при CONFLICT — текущая последняя версия
+	// при CONFLICT — текущий latest_rev
 	ServedBy *ServedBy `protobuf:"bytes,3,opt,name=served_by,json=servedBy,proto3" json:"served_by,omitempty"`
 }
 
@@ -666,7 +661,7 @@ type DeleteRequest struct {
 
 	Key string `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
 	// 0 = удалить все версии ключа. Иначе — одну версию.
-	// УТОЧНИТЬ: нужно ли удаление одной версии или только всего ключа.
+	// Удаление актуальной версии не делает предыдущую актуальной.
 	Rev   uint64        `protobuf:"varint,2,opt,name=rev,proto3" json:"rev,omitempty"`
 	Hints *RoutingHints `protobuf:"bytes,3,opt,name=hints,proto3" json:"hints,omitempty"`
 	// Same semantics as PutRequest.idempotency_key.

@@ -97,7 +97,7 @@ func TestOutboxCapacityAndOnlySuccessfulChanges(t *testing.T) {
 func TestExpireSkipsFullBucketAndRetriesAfterAck(t *testing.T) {
 	src, _ := streamPair(t, store.Config{}, 2)
 	// Either the Put or its Delete fits this stream, but not both.
-	blocked := strings.Repeat("x", outboxBytes/2)
+	blocked := strings.Repeat("x", DefaultBucketOutboxBytes/2)
 	other := keyIn((bucketID(blocked) + 1) % count)
 	for _, key := range []string{blocked, other} {
 		res, err := src.PutWithExpiration(&rpb.PutWithExpirationRequest{
@@ -129,11 +129,11 @@ func TestExpireSkipsFullBucketAndRetriesAfterAck(t *testing.T) {
 }
 
 func TestReplicatedKeyMustRemainDeletable(t *testing.T) {
-	src, _ := streamPair(t, store.Config{MaxBytes: outboxBytes + 128}, 0)
+	src, _ := streamPair(t, store.Config{MaxBytes: DefaultBucketOutboxBytes + 128}, 0)
 	// This Put fits with sequence 1, but a later Delete would not.
-	key := strings.Repeat("x", outboxBytes-24)
+	key := strings.Repeat("x", DefaultBucketOutboxBytes-24)
 	first := &spb.Event{Key: key, StreamId: src.streamID(bucketID(key)), Rev: 1, Retained: 1, Sequence: 1}
-	if proto.Size(&spb.Stream{Sequence: 1, Pending: []*spb.Event{first}}) > outboxBytes {
+	if proto.Size(&spb.Stream{Sequence: 1, Pending: []*spb.Event{first}}) > DefaultBucketOutboxBytes {
 		t.Fatal("test needs a Put that fits the empty outbox")
 	}
 	if _, err := src.Put(t.Context(), &pb.PutRequest{Key: key}); status.Code(err) != codes.ResourceExhausted ||
@@ -141,7 +141,7 @@ func TestReplicatedKeyMustRemainDeletable(t *testing.T) {
 		t.Fatal("accepted a key that could become impossible to delete", err)
 	}
 
-	key = key[:outboxBytes-48]
+	key = key[:DefaultBucketOutboxBytes-48]
 	rev := putEvent(t, src, key, nil)
 	acknowledge(t, src, key, 1, 1)
 	for _, seq := range []uint64{127, 16383, math.MaxUint64 - 1} {
@@ -153,7 +153,7 @@ func TestReplicatedKeyMustRemainDeletable(t *testing.T) {
 		} else if _, err := m.Delete(t.Context(), &pb.DeleteRequest{Key: key, Rev: rev}); err != nil {
 			t.Fatal(err)
 		}
-		if len(stream.Pending) != 1 || !stream.Pending[0].Delete || stream.Sequence != seq+1 || proto.Size(stream) > outboxBytes {
+		if len(stream.Pending) != 1 || !stream.Pending[0].Delete || stream.Sequence != seq+1 || proto.Size(stream) > DefaultBucketOutboxBytes {
 			t.Fatalf("missing or oversized deletion after sequence %d", seq)
 		}
 	}
@@ -290,5 +290,94 @@ func TestPendingBatchFreesSpaceAcrossKeys(t *testing.T) {
 	}
 	if dst.data.Stats().Keys != 2 || dst.data.Peek("1204", 0).LatestRev != 3 || dst.data.Peek("1450", 0).LatestRev != 4 {
 		t.Fatal("replica diverged")
+	}
+}
+
+func TestPendingExcludesBusyBucketsWithoutDiscardingEvents(t *testing.T) {
+	src, _ := streamPair(t, store.Config{}, 4)
+	a, b := keyIn(0), keyIn(1)
+	putEvent(t, src, a, nil)
+	putEvent(t, src, a, nil)
+	putEvent(t, src, b, nil)
+	q := &spb.Pending{Region: "b", Excluded: []byte{1}}
+	read := func() []*spb.Event {
+		t.Helper()
+		got, err := src.ReadBucket(&spb.Query{Request: &spb.Query_Pending{Pending: q}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got.GetPending().GetEvents()
+	}
+	if events := read(); len(events) != 1 || events[0].Key != b {
+		t.Fatal("did not advance past busy bucket", events)
+	}
+	acknowledge(t, src, b, 1, 1)
+	if events := read(); len(events) != 0 {
+		t.Fatal("busy bucket was returned on wrap-around", events)
+	}
+	q.Excluded = nil
+	if events := read(); len(events) != 2 || events[0].Key != a || events[0].Sequence != 1 || events[1].Sequence != 2 {
+		t.Fatal("busy bucket lost or reordered events", events)
+	}
+}
+
+func TestCheckpointWithoutOutboxAtOneByteLimit(t *testing.T) {
+	data, err := store.New(store.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewMachineWithBucketLimit(data, &spb.Group{GroupId: "a0", ShardId: "0", Region: "a", MasterRegion: "a"}, 0, 1, nil)
+	rev := putEvent(t, m, "k", []byte("value"))
+	m = roundTrip(t, m)
+	if got := m.data.Peek("k", 0); got.Status != store.GetHit || got.LatestRev != rev || string(got.Version.Data) != "value" {
+		t.Fatal("lost accepted write", got)
+	}
+	if s := m.slots[bucketID("k")].live.stream; s.Sequence != 1 || len(s.Pending) != 0 {
+		t.Fatal("lost sequence or created outbound events", s)
+	}
+}
+
+func TestBucketOutboxLimitAppliesToCheckpoint(t *testing.T) {
+	data := func() *store.Store {
+		t.Helper()
+		s, err := store.New(store.Config{MaxBytes: 2 << 20, MaxValueBytes: 1 << 20})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	info := &spb.Group{GroupId: "a0", ShardId: "0", Region: "a", MasterRegion: "a", TargetRegion: "b"}
+	defaultLimit := NewMachine(data(), info, 100000, nil)
+	configured := NewMachineWithBucketLimit(data(), info, 100000, 1<<20, nil)
+	if defaultLimit.RaftConfig() == configured.RaftConfig() {
+		t.Fatal("Raft peers could accept different admission limits")
+	}
+	const wire = 100 << 20
+	if err := defaultLimit.ValidateCheckpointBudget(wire); err != nil {
+		t.Fatal(err)
+	}
+	if err := configured.ValidateCheckpointBudget(wire); err == nil {
+		t.Fatal("larger outboxes did not raise the checkpoint budget")
+	}
+	value := make([]byte, 600<<10)
+	if _, err := defaultLimit.Put(t.Context(), &pb.PutRequest{Key: "k", Data: value}); status.Code(err) != codes.ResourceExhausted {
+		t.Fatal("shard event limit must not raise the default bucket byte limit", err)
+	}
+	putEvent(t, configured, "k", value)
+	checkpoint, err := configured.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := defaultLimit.Restore(checkpoint); err == nil {
+		t.Fatal("restored an oversized outbox")
+	}
+	restored := NewMachineWithBucketLimit(data(), info, 100000, 1<<20, nil)
+	if err := restored.Restore(checkpoint); err != nil || restored.pendingCount.Load() != 1 {
+		t.Fatal("larger outbox did not survive checkpoint restore", err)
+	}
+	_, receiver := streamPair(t, data().Config(), 100000)
+	batch := &spb.EventBatch{Events: restored.slots[bucketID("k")].live.stream.Pending}
+	if _, err := receiver.ApplyBucket(&spb.Command{Route: receiver.local("k"), Request: &spb.Command_Replicate{Replicate: batch}}); status.Code(err) != codes.InvalidArgument {
+		t.Fatal("receiver accepted an oversized WAN batch", err)
 	}
 }

@@ -205,7 +205,9 @@ func (n *Instance) isLearner(id uint64) bool {
 func (n *Instance) isVoter(id uint64) bool {
 	return slices.Contains(n.conf.Voters, id) || slices.Contains(n.conf.VotersOutgoing, id)
 }
-func (n *Instance) canServe() bool { return n.isVoter(n.cfg.PeerID) && !n.removed[n.cfg.PeerID] }
+func (n *Instance) canServe() bool {
+	return !n.recovering && n.isVoter(n.cfg.PeerID) && !n.removed[n.cfg.PeerID]
+}
 
 func (n *Instance) publishKnown() {
 	known := make(map[uint64]bool, len(n.peers))
@@ -228,7 +230,7 @@ func (n *Instance) installPeer(peer Peer) error {
 	}
 	n.peers[peer.ID] = peer
 	if peer.ID != n.cfg.PeerID && n.outbound[peer.ID] == nil {
-		queue := make(chan outgoing, 8)
+		queue := make(chan outgoing, n.cfg.peerQueueSize())
 		n.outbound[peer.ID] = queue
 		n.startSender(peer.ID, queue)
 	}

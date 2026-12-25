@@ -1,13 +1,10 @@
 package sharding
 
 import (
-	"maps"
-
 	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/internal/store"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -55,6 +52,7 @@ func (m *machine) finish(step spb.Control_Step) {
 	s := &m.slots[m.transfer.Bucket]
 	s.last, s.step = m.transfer.Id, step
 	m.transfer, m.export, m.staging = nil, nil, nil
+	m.pages, m.nextPage, m.totalPages = nil, 0, 0
 	m.changeBytes = 0
 	m.applied, m.ready = 0, false
 }
@@ -67,8 +65,16 @@ func (m *machine) tail(t *spb.Transfer) (*spb.Result, error) {
 	if s.last == t.Id && s.step == spb.Control_RESUME {
 		return nil, expired
 	}
+	num := t.Page
+	if num != 0 {
+		t = proto.Clone(t).(*spb.Transfer)
+		t.Page = 0
+	}
 	if m.export == nil || !proto.Equal(t, m.transfer) {
 		return nil, fenced
+	}
+	if num != 0 {
+		return m.page(num)
 	}
 	out := &spb.Journal{Position: m.export.Position}
 	size := 0
@@ -87,7 +93,7 @@ func (m *machine) tail(t *spb.Transfer) (*spb.Result, error) {
 
 func (m *machine) control(c *spb.Control) (*spb.Result, error) {
 	t := c.Transfer
-	if t.GetId() == 0 || t.Bucket >= count || t.From.GetEpoch() == 0 || t.To.GetEpoch() == 0 ||
+	if t.GetId() == 0 || t.Page != 0 || t.Bucket >= count || t.From.GetEpoch() == 0 || t.To.GetEpoch() == 0 ||
 		t.To.Epoch != t.From.Epoch+1 || t.From.GroupId == t.To.GroupId || t.From.ShardId == t.To.ShardId {
 		return nil, invalid
 	}
@@ -120,55 +126,28 @@ func (m *machine) control(c *spb.Control) (*spb.Result, error) {
 	return m.destinationStep(c, s)
 }
 
-// Compare the image now and after all pending events have been acknowledged.
-// Only the latter is a permanent size constraint.
-func (m *machine) exportImage(id uint32, b *bucket) (*spb.Image, error) {
-	available := imageBytes - protowire.SizeTag(1) - protowire.SizeVarint(imageBytes)
-	// Both limits include the nested Stream framing. The length prefix
-	// can shrink when the last pending events are acknowledged.
-	drained := streamHeaderSize(b.stream, b.stream.Sequence)
-	limit := available - protowire.SizeTag(2) - protowire.SizeBytes(drained)
-	now := available - protowire.SizeTag(2) - protowire.SizeBytes(drained+b.pendingBytes)
-	part, err := b.data.CaptureSubset(func(key string) bool { return bucketID(key) == id }, int64(limit))
-	if err == store.ErrNoSpace {
-		return nil, status.Error(codes.ResourceExhausted, "bucket image exceeds transfer limit")
-	}
-	if err != nil {
-		return nil, err
-	}
-	img := &spb.Image{Receipts: maps.Clone(b.receipts)}
-	size := part.Size + int64(proto.Size(img))
-	if size > int64(limit) {
-		return nil, waitForReceipts
-	}
-	if size > int64(now) {
-		return nil, waitForOutbox
-	}
-	img.Store, err = part.Bytes()
-	if err != nil {
-		return nil, err
-	}
-	img.Stream = proto.Clone(b.stream).(*spb.Stream)
-	return img, nil
-}
-
 func (m *machine) source(c *spb.Control, s *slot) (*spb.Result, error) {
 	j := m.export
 	if c.Step == spb.Control_BEGIN {
 		if j.GetPosition() != 0 || j.GetSealed() {
 			return nil, fenced
 		}
-		// The image belongs only to the response. A retry can rebuild it from
-		// the live bucket until TRIM. Keep the original journal and tell
-		// the destination how much is already included in this image.
-		img, err := m.exportImage(c.Transfer.Bucket, s.live)
+		// A retry must not mix a staged prefix with a new Store sequence.
+		// A restored source can rebuild page one at a newer journal position.
+		if j != nil && (m.pages != nil || j.Pages != 1) {
+			return m.page(1)
+		}
+		pages, err := capturePages(c.Transfer.Bucket, s.live)
 		if err != nil {
 			return nil, err
 		}
 		if j == nil {
-			m.transfer, m.export = c.Transfer, &spb.Journal{}
+			m.transfer, m.export = c.Transfer, &spb.Journal{Pages: uint32(len(pages))}
+		} else if len(pages) != 1 {
+			return nil, status.Error(codes.Aborted, "single-page export grew after restore; restart copy")
 		}
-		return &spb.Result{Journal: &spb.Journal{Snapshot: img, Position: uint64(len(m.export.Changes))}}, nil
+		m.pages, m.base = pages, uint64(len(m.export.Changes))
+		return m.page(1)
 	}
 	if j == nil && c.Step == spb.Control_RESUME {
 		// A lost BEGIN response leaves CP unsure whether export started.
@@ -218,25 +197,16 @@ func (m *machine) destinationStep(c *spb.Control, s *slot) (*spb.Result, error) 
 	case spb.Control_DISCARD:
 		_ = m.data.ReserveImport(nil, false)
 		// Fence in-flight imports even if the snapshot has not arrived yet.
-		s.last, s.step = c.Transfer.Id, c.Step
-		m.transfer, m.staging, m.applied, m.ready = nil, nil, 0, false
+		m.transfer = c.Transfer
+		m.finish(c.Step)
 	case spb.Control_IMPORT:
 		j := c.Journal
 		if j == nil {
 			return nil, invalid
 		}
 		if j.Snapshot != nil {
-			// This is an RPC limit. Staging can grow past it during catch-up
-			// and must still round-trip through a Raft checkpoint.
-			if j.Sealed || len(j.Changes) != 0 || proto.Size(j.Snapshot) > imageBytes {
-				return nil, invalid
-			}
-			if m.staging == nil {
-				b, err := m.restoreImage(c.Transfer.Bucket, j.Snapshot)
-				if err != nil {
-					return nil, status.Error(codes.InvalidArgument, err.Error())
-				}
-				m.transfer, m.staging, m.applied = c.Transfer, b, j.Position
+			if err := m.importPage(c.Transfer, j); err != nil {
+				return nil, err
 			}
 		} else if err := m.importTail(j); err != nil {
 			return nil, err
@@ -266,7 +236,7 @@ func (m *machine) destinationStep(c *spb.Control, s *slot) (*spb.Result, error) 
 }
 
 func (m *machine) importTail(j *spb.Journal) error {
-	if m.staging == nil || j.Position > m.applied || proto.Size(j) > journalBytes+64 {
+	if m.nextPage != 0 || j.Page != 0 || j.Pages != 0 || m.staging == nil || j.Position > m.applied || proto.Size(j) > journalBytes+64 {
 		return fenced
 	}
 	id := m.transfer.Bucket

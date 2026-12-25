@@ -111,7 +111,7 @@ func (n *Instance) applyCommand(op operation, payload []byte) (proto.Message, er
 			return nil, errors.New("invalid committed request")
 		}
 		if !HasIdempotencyKey(req) {
-			return n.execute(req)
+			return n.execute(req, false)
 		}
 	}
 	sm, ok := n.cache.(idempotencyStateMachine)

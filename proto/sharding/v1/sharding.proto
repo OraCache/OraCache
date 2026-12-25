@@ -89,6 +89,7 @@ message Query {
 message Pending {
   string region = 1;
   uint32 start_bucket = 2;
+  bytes excluded = 3; // Local scan: nonzero byte at bucket index skips the stream.
 }
 
 message Command {
@@ -139,6 +140,7 @@ message Transfer {
   uint32 bucket = 2;
   Route from = 3;
   Route to = 4;
+  uint32 page = 5; // Export only: zero reads the tail, BEGIN returns page 1.
 }
 
 message Control {
@@ -208,6 +210,8 @@ message Journal {
   uint64 position = 2;
   repeated Change changes = 3;
   bool sealed = 4;
+  uint32 page = 5; // One-based snapshot page; zero for changes.
+  uint32 pages = 6;
 }
 
 message BucketState {
@@ -233,6 +237,8 @@ message Checkpoint {
   string source_group_id = 13;
   string target_region = 14;
   uint64 logical_clock = 15;
+  uint32 next_page = 16; // Zero once staging can accept changes.
+  uint32 pages = 17;
 }
 
 // Contiguous effects from one bucket, applied atomically against the Store budget.

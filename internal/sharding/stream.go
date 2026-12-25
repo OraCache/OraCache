@@ -26,6 +26,9 @@ func (m *machine) pending(q *spb.Pending) (*spb.Result, error) {
 	}
 	for i := range count {
 		id := (q.StartBucket + i) % count
+		if int(id) < len(q.Excluded) && q.Excluded[id] != 0 {
+			continue
+		}
 		b, err := m.liveBucket(id)
 		if err != nil || len(b.stream.Pending) == 0 {
 			continue
@@ -105,16 +108,16 @@ func (m *machine) projectEvent(id uint32, p streamProjection, e *spb.Event) (str
 	// grows to ten bytes in both the event and the stream header.
 	if !e.Delete {
 		del := &spb.Event{StreamId: e.StreamId, Sequence: math.MaxUint64, Key: e.Key, Rev: e.Rev, Delete: true}
-		if pendingSize(del)+streamHeaderSize(b.stream, math.MaxUint64) > outboxBytes {
+		if pendingSize(del)+streamHeaderSize(b.stream, math.MaxUint64) > m.bucketBytes {
 			return p, status.Error(codes.ResourceExhausted, "key too large for replicated deletion")
 		}
 	}
 	p.bytes += pendingSize(e)
 	size := p.bytes + streamHeaderSize(b.stream, p.sequence)
-	if size > outboxBytes {
+	if size > m.bucketBytes {
 		return p, status.Error(codes.ResourceExhausted, "event batch exceeds bucket outbox limit")
 	}
-	if size+b.pendingBytes > outboxBytes {
+	if size+b.pendingBytes > m.bucketBytes {
 		return p, waitForOutbox
 	}
 	return p, nil
@@ -126,20 +129,30 @@ func (m *machine) admit(events []*spb.Event) error {
 	if m.target != "" && m.limit > 0 && len(events) > m.limit {
 		return status.Error(codes.ResourceExhausted, "event batch exceeds replication outbox limit")
 	}
-	full := len(events) > m.outboxSpace()
+	eventsFull, bytesFull := len(events) > m.outboxSpace(), false
 	projected := make(map[uint32]streamProjection)
 	for _, e := range events {
 		id := bucketID(e.Key)
 		p, err := m.projectEvent(id, projected[id], e)
 		if err == waitForOutbox {
 			// A later event may make the batch too large even after ACKs.
-			full = true
+			bytesFull = true
 		} else if err != nil {
 			return err
 		}
 		projected[id] = p
 	}
-	if full {
+	if eventsFull || bytesFull {
+		if m.rejectOutbox != nil {
+			switch {
+			case eventsFull && bytesFull:
+				m.rejectOutbox("both")
+			case eventsFull:
+				m.rejectOutbox("events")
+			default:
+				m.rejectOutbox("bucket_bytes")
+			}
+		}
 		return waitForOutbox
 	}
 	return nil

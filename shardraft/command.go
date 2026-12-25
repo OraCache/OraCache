@@ -1,6 +1,7 @@
 package shardraft
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -45,6 +46,7 @@ const (
 	opExpireIdempotency
 	opBucketQuery
 	opBucketCommand
+	opBucketGet
 )
 
 // A versioned 18-byte header precedes the unmodified protobuf request:
@@ -57,10 +59,16 @@ type requestID [16]byte
 
 func encodeCommand(op operation, id requestID, data []byte) []byte {
 	out := make([]byte, commandHeader+len(data))
-	out[0], out[1] = 1, byte(op)
-	copy(out[2:commandHeader], id[:])
 	copy(out[commandHeader:], data)
+	putCommandHeader(out, op, id)
 	return out
+}
+
+// putCommandHeader fills the reserved first commandHeader bytes of a frame whose
+// body was marshalled in place, so the body is never copied behind a header.
+func putCommandHeader(frame []byte, op operation, id requestID) {
+	frame[0], frame[1] = 1, byte(op)
+	copy(frame[2:commandHeader], id[:])
 }
 
 func decodeCommand(data []byte) (operation, requestID, []byte, error) {
@@ -142,17 +150,36 @@ func decodeRequest(op operation, data []byte) (proto.Message, error) {
 		message = &spb.TouchBatchRequest{}
 	case opExpire:
 		message = &spb.ExpireRequest{}
-	case opBucketQuery:
+	case opBucketQuery, opBucketGet:
 		message = &bpb.Query{}
 	case opBucketCommand:
-		message = &bpb.Command{}
+		return decodeBucketCommand(data)
 	default:
 		return nil, fmt.Errorf("unknown operation")
 	}
 	if err := proto.Unmarshal(data, message); err != nil {
 		return nil, err
 	}
+	if op == opBucketGet && message.(*bpb.Query).GetGet() == nil {
+		return nil, status.Error(codes.InvalidArgument, "expected bucket Get")
+	}
 	return message, validateRequest(message)
+}
+
+func decodeBucketCommand(data []byte) (proto.Message, error) {
+	cmd := new(bpb.Command)
+	if err := proto.Unmarshal(data, cmd); err != nil {
+		return nil, err
+	}
+	// Immutable committed entries may outlive compaction as Store segments.
+	// Borrow only a dominant page, never pin a large envelope for a tiny field.
+	img := cmd.GetControl().GetJournal().GetSnapshot()
+	if n := len(img.GetStore()); n > 0 && n >= len(data)/2 {
+		if i := bytes.Index(data, img.Store); i >= 0 {
+			img.Store = data[i : i+n : i+n]
+		}
+	}
+	return cmd, validateRequest(cmd)
 }
 
 func validateRequest(message proto.Message) error {
@@ -297,7 +324,10 @@ func validateIdempotencyKey(key *string) error {
 // execute is called only by the owner loop, never by transport or client goroutines.
 // Returned status errors must be deterministic application outcomes. Unexpected
 // backend failures stop the instance rather than silently skipping a command.
-func (n *Instance) execute(message proto.Message) (response proto.Message, err error) {
+//
+// borrow applies to a single Get only: when the state machine implements
+// BorrowingStateMachine the payload is not copied. BatchGet always copies.
+func (n *Instance) execute(message proto.Message, borrow bool) (response proto.Message, err error) {
 	defer func() {
 		if err == nil && (response == nil || !response.ProtoReflect().IsValid()) {
 			response, err = nil, fmt.Errorf("cache returned a nil response without an error")
@@ -346,6 +376,9 @@ func (n *Instance) execute(message proto.Message) (response proto.Message, err e
 		}
 		return nil, status.Error(codes.FailedPrecondition, "replication is not configured")
 	case *pb.GetRequest:
+		if bc, ok := n.cache.(BorrowingStateMachine); ok && borrow {
+			return bc.GetBorrowed(ctx, r)
+		}
 		return n.cache.Get(ctx, r)
 	case *pb.PutRequest:
 		return n.cache.Put(ctx, r)

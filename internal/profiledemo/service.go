@@ -347,6 +347,8 @@ func (s *service) read(ctx context.Context, id int, mode, ns string, v view) ([]
 	default:
 		return nil, "", 0, fmt.Errorf("unexpected cache get status %s", hit.GetStatus())
 	}
+	// A MISS can retain a CAS revision after the newest value was explicitly deleted.
+	expectedRev := hit.GetLatestRev()
 	// Pulse readers already hold the outer read lock against invalidation.
 	// Serialize only misses for the same key; recheck after acquiring because
 	// another fill can finish between the initial MISS and our reservation.
@@ -368,6 +370,7 @@ func (s *service) read(ctx context.Context, id int, mode, ns string, v view) ([]
 			}
 			return current.GetData(), "hit", 0, nil
 		case pb.GetStatus_GET_STATUS_MISS:
+			expectedRev = current.GetLatestRev()
 		default:
 			return nil, "", 0, fmt.Errorf("unexpected cache recheck status %s", current.GetStatus())
 		}
@@ -380,7 +383,7 @@ func (s *service) read(ctx context.Context, id int, mode, ns string, v view) ([]
 		m.Select++
 	} // A concurrent fill can win between the MISS and this conditional PUT.
 	// Re-read the winning value; never overwrite it with an unconditional PUT.
-	written, err := s.cache.Put(ctx, &pb.PutRequest{Key: key, Data: data, ExpectedRev: proto.Uint64(0)})
+	written, err := s.cache.Put(ctx, &pb.PutRequest{Key: key, Data: data, ExpectedRev: proto.Uint64(expectedRev)})
 	if err != nil {
 		return nil, "", 1, fmt.Errorf("cache put: %w", err)
 	}

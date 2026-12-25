@@ -41,7 +41,7 @@ func TestHTTPMembershipReplacesLostStore(t *testing.T) {
 		peers = append(peers, peer)
 		configs = append(configs, node.Config{
 			NodeID: peer.NodeID, PeerID: peer.ID, Region: "region-a", GroupID: "membership-http",
-			GRPCListener: g, RaftListener: r, TickInterval: 10 * time.Millisecond, ElectionTicks: 20, SnapshotEntries: 8,
+			GRPCListener: g, RaftListener: r, TickInterval: 10 * time.Millisecond, ElectionTicks: 20, SnapshotEntries: 8, RetainEntries: new(uint64),
 			Store: store.Config{MaxBytes: 16 << 20}, MaxRaftWireBytes: 64 << 20,
 			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		})

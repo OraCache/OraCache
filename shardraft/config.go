@@ -22,6 +22,9 @@ const (
 	Linearizable ReadMode = iota
 	// Local reads use this replica's state and may be arbitrarily stale.
 	Local
+	// LeaderLocal reads the leader's applied state without a quorum round trip.
+	// In bucket groups only routed Get opts out; an isolated leader may miss a move.
+	LeaderLocal
 )
 
 type Peer struct {
@@ -45,6 +48,8 @@ const (
 
 // Observer observes execution without changing Raft decisions. Methods must
 // return promptly and be safe to call on the owner loop or transport workers.
+// An observer may also implement RecordSnapshotSendError() for the subset of
+// send errors that occurred while sending snapshots.
 type Observer interface {
 	ObserveDuration(TimingStage, time.Duration)
 	RecordSendError()
@@ -72,10 +77,13 @@ type Config struct {
 	HeartbeatTicks int
 	RequestTimeout time.Duration
 	SendTimeout    time.Duration
-	// SnapshotSendTimeout bounds outgoing MsgSnap transfers. Zero uses SendTimeout.
+	// SnapshotSendTimeout bounds outgoing MsgSnap transfers (zero uses SendTimeout)
+	// and can extend the incoming stream budget beyond 60*SendTimeout.
 	SnapshotSendTimeout time.Duration
 	MaxPending          int
-	MaxCommandBytes     int
+	// BoundedReplication limits outstanding appends and leaves queue space for heartbeats.
+	BoundedReplication bool
+	MaxCommandBytes    int
 	// MaxWireBytes bounds an incoming Raft message, including snapshots. Zero selects the default.
 	MaxWireBytes int64
 	// IdempotencyPolicy identifies the opt-in v1 settings shared by all members.
@@ -84,8 +92,13 @@ type Config struct {
 	// PartitionCount optionally validates the keys of protected proposals.
 	// Zero delegates validation to the caller, which can use dynamic routing.
 	PartitionCount uint32
+	// StreamRecovery allows early arena release. RF3 may retain both arenas
+	// until installation if another voter has not reported sufficient progress.
+	// Requires a streaming transport and a machine supporting ReleaseForRestore.
+	StreamRecovery bool
 	// SnapshotEntries triggers an in-memory checkpoint and log compaction.
-	// Zero selects the default (1000 applied entries).
+	// If both snapshot triggers are zero, the default is 10000 applied entries.
+	// Normal checkpoints retain up to 500 preceding log entries for follower catch-up by default.
 	SnapshotEntries uint64
 	// SnapshotOnBootstrap checkpoints a prepared state machine before the first
 	// learner joins a fresh, single-voter group.
@@ -93,13 +106,33 @@ type Config struct {
 	Logger              raft.Logger
 	Observer            Observer
 	TTL                 time.Duration
+	// CompactEntries replaces the interval with a threshold including retained applied entries.
+	CompactEntries uint64
+	// RetainEntries is copied on construction; nil uses DefaultRetainEntries, zero keeps no tail.
+	RetainEntries *uint64
+}
+
+const DefaultRetainEntries uint64 = 500
+
+func (c Config) retained() uint64 {
+	if c.RetainEntries != nil {
+		return *c.RetainEntries
+	}
+	return DefaultRetainEntries
+}
+
+func (c Config) peerQueueSize() int {
+	if c.BoundedReplication {
+		return 32
+	}
+	return 8
 }
 
 func (c Config) normalized() (Config, error) {
 	if c.RegionID == "" || c.GroupID == "" || c.PeerID == 0 || len(c.Peers) == 0 {
 		return c, fmt.Errorf("region, group, nonzero peer ID and peers are required")
 	}
-	if c.ReadMode != Linearizable && c.ReadMode != Local {
+	if c.ReadMode > LeaderLocal {
 		return c, fmt.Errorf("unknown read mode %d", c.ReadMode)
 	}
 	seen := make(map[uint64]bool)
@@ -148,8 +181,14 @@ func (c Config) normalized() (Config, error) {
 	if c.MaxCommandBytes == 0 {
 		c.MaxCommandBytes = 16 << 20
 	}
-	if c.SnapshotEntries == 0 {
-		c.SnapshotEntries = 1000
+	if c.RetainEntries != nil {
+		c.RetainEntries = new(*c.RetainEntries)
+	}
+	if c.CompactEntries != 0 && (c.CompactEntries <= c.retained() || c.SnapshotEntries != 0) {
+		return c, fmt.Errorf("compact-entries must exceed retain-entries and cannot be combined with snapshot-entries")
+	}
+	if c.SnapshotEntries == 0 && c.CompactEntries == 0 {
+		c.SnapshotEntries = 10000
 	}
 	if c.MaxWireBytes == 0 {
 		c.MaxWireBytes = DefaultMaxWireBytes
@@ -257,6 +296,8 @@ type LearnerChecker interface {
 }
 
 // CheckpointStats describes the last successfully published local checkpoint.
+// Bytes is the encoded size of a Checkpoint-path snapshot; a streamed image is
+// not encoded at publication, so it is 0 there.
 type CheckpointStats struct {
 	Index                      uint64
 	Bytes                      int
@@ -279,7 +320,9 @@ type Status struct {
 	LastIndex      uint64
 	IsLearner      bool
 	Member         bool
-	// Ready means initialized and applied through a known committed position.
+	Recovering     bool `json:",omitempty"`
+	leaderUntil    time.Time
+	// Ready requires a fresh leader commit observation on followers.
 	// It is not a promise of freshness or current quorum availability.
 	Ready              bool
 	Running            bool

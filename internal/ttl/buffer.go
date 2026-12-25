@@ -15,11 +15,19 @@ type ReadEvent struct {
 // Buffer contains local, uncommitted observations.
 // It is not part of replicated state or checkpoints.
 type Buffer struct {
-	mu       sync.Mutex
-	capacity int
-	byKey    map[string]*list.Element
-	order    *list.List        // first pending observation first
-	canDrain func(string) bool // eligibility at the last drain, nil if unrestricted
+	mu               sync.Mutex
+	capacity         int
+	dropped, refused uint64
+	byKey            map[string]*list.Element
+	order            *list.List        // first pending observation first
+	canDrain         func(string) bool // eligibility at the last drain, nil if unrestricted
+}
+
+// ObservationStats returns pending distinct keys, dropped observations and refused batches.
+func (b *Buffer) ObservationStats() (keys int, dropped, refused uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.order.Len(), b.dropped, b.refused
 }
 
 func NewBuffer(capacity int) *Buffer {
@@ -50,6 +58,7 @@ func (b *Buffer) Record(key string, observedRev uint64) bool {
 	if b.order.Len() >= b.capacity {
 		// If the head can drain, the next batch will free space. Otherwise
 		// let a ready owner displace it without scanning the queue on Get.
+		b.dropped++
 		head := b.order.Front()
 		oldest := head.Value.(ReadEvent)
 		if b.canDrain == nil || !b.canDrain(key) || b.canDrain(oldest.Key) {
@@ -111,6 +120,7 @@ func (b *Buffer) RecordBatch(events []ReadEvent) bool {
 	}
 
 	if len(newKeys) > b.capacity-b.order.Len() {
+		b.refused++
 		return false
 	}
 

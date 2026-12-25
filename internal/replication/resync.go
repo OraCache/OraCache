@@ -101,7 +101,12 @@ func (s *State) updateLag() {
 		}
 		previous := s.data.Sync[target]
 		progress := previous
-		if next-cursor > uint64(cfg.OutboxLimit) || s.outboxExceedsByteLimit(cursor) {
+		// Legacy references read the live store, so they cannot safely precede a newer mutation.
+		outbox := s.data.Outbox
+		staleLegacy := len(outbox) > 0 && cursor < next &&
+			outbox[cursor+1-outbox[0].ID].Mutation == pb.Mutation_MUTATION_UNSPECIFIED &&
+			outbox[len(outbox)-1].Mutation != pb.Mutation_MUTATION_UNSPECIFIED
+		if staleLegacy || next-cursor > uint64(cfg.OutboxLimit) || s.outboxExceedsByteLimit(cursor) {
 			progress.Phase, progress.ReadPaused = needsSnapshot, true
 		}
 		if next-ack >= uint64(cfg.ReadLagLimit) {

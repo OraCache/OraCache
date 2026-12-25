@@ -1,5 +1,10 @@
 package store
 
+import (
+	"fmt"
+	"slices"
+)
+
 type Write struct {
 	Key         string
 	Data        []byte
@@ -9,41 +14,44 @@ type Write struct {
 // PutBatchPlanned applies a protected batch in request order. The admission
 // callback sees the complete outbox and the final LRU projection in one go.
 // Until admission succeeds, retain only the entries replaced or evicted by
-// this batch. Reversing the changes also handles repeated keys and CAS.
+// this batch. Save only the first pre-batch state of each key.
 func (s *Store) PutBatchPlanned(items []Write, deadline int64, admit func([]PutPlan, []string) error) ([]PutResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	type change struct {
-		key           string // set for insertions
-		old, previous *entry
+	if deadline < 0 {
+		return nil, fmt.Errorf("store: invalid expiration deadline")
 	}
-	var undo []change
+	start, clock := s.seq, s.clock
+	undo := make(map[string]*entry)
 	save := func(e *entry) {
-		c := change{old: e}
-		if prev := e.elem.Prev(); prev != nil {
-			c.previous = prev.Value.(*entry)
+		if _, seen := undo[e.key]; !seen {
+			old := *e
+			undo[e.key] = &old
 		}
-		undo = append(undo, c)
 	}
-	start := s.seq
 	rollback := func() {
-		for i := len(undo) - 1; i >= 0; i-- {
-			c := undo[i]
-			if c.old == nil {
-				s.remove(s.entries[c.key])
+		for key, old := range undo {
+			if e := s.entries[key]; e != nil {
+				s.remove(e)
+			}
+			if old == nil {
 				continue
 			}
-			e := c.old
-			if c.previous == nil {
-				e.elem = s.lru.PushFront(e)
-			} else {
-				e.elem = s.lru.InsertAfter(e, c.previous.elem)
+			// Dropped records remain readable, but their segments may have been reclaimed.
+			old.versions = slices.Clone(old.versions)
+			for i, v := range old.versions {
+				old.versions[i].ref = s.arena.addRaw(v.ref.record())
 			}
-			s.entries[e.key] = e
-			s.used += e.size
+			s.entries[key] = old
+			s.used += old.size
+			s.orderBytes += 4 + int64(len(key))
+			s.order.ReplaceOrInsert(recency{old.rec, key, old.expiresAt, old.latestRev})
 		}
-		s.seq = start
+		s.seq, s.clock = start, clock
+		s.deadlines = nil
+		s.order.Ascend(func(it recency) bool { s.indexDeadline(s.entries[it.key]); return true })
+		s.reclaim()
 	}
 	plans := make([]PutPlan, len(items))
 	results := make([]PutResult, len(items))
@@ -57,11 +65,13 @@ func (s *Store) PutBatchPlanned(items []Write, deadline int64, admit func([]PutP
 			return nil, err
 		}
 		if result.Status == PutOK {
-			undo = append(undo, change{key: w.Key})
+			if _, seen := undo[w.Key]; !seen {
+				undo[w.Key] = nil
+			}
 		}
 		results[i] = result
 	}
-	if err := admit(plans, s.importVictims(s.used, s.lru.Back(), lruChange{})); err != nil {
+	if err := admit(plans, s.importVictims(s.used, recency{}, lruChange{})); err != nil {
 		rollback()
 		return nil, err
 	}

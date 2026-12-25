@@ -87,6 +87,25 @@ func TestApplyReplicaBatchPreservesRevisions(t *testing.T) {
 	}
 }
 
+func TestReplicatedDeleteLatest(t *testing.T) {
+	s := newStore(t, Config{})
+	for _, rev := range []uint64{12, 40} {
+		if err := s.PutReplicated("k", Version{Rev: rev}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Delete("k", 40)
+	if got := s.Peek("k", 0); got.Status != GetMiss || got.LatestRev != 40 {
+		t.Fatalf("replicated delete: %+v", got)
+	}
+	if err := s.PutReplicated("k", Version{Rev: 42}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Peek("k", 0); got.Status != GetHit || got.Version.Rev != 42 || got.LatestRev != 42 {
+		t.Fatalf("replicated refill: %+v", got)
+	}
+}
+
 func TestReplaceVersionsPreservesRevisionsAndRejectsInvalidState(t *testing.T) {
 	s, err := New(Config{})
 	if err != nil {
@@ -123,4 +142,26 @@ func TestReplaceVersionsPreservesRevisionsAndRejectsInvalidState(t *testing.T) {
 	if err := s.Restore(data); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestReplicaRecreationClearsDeadline(t *testing.T) {
+	s := newStore(t, Config{})
+	if _, err := s.PutWithExpiration("old", []byte("old"), nil, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyReplicaBatch([]ReplicaChange{
+		{Key: "old", Delete: true, Version: Version{Rev: 1}},
+		{Key: "other", Version: Version{Rev: 2}, Retained: 1},
+		{Key: "old", Version: Version{Rev: 3, Data: []byte("new")}, Retained: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Expire(1, 1); err != nil || len(got) != 0 {
+		t.Fatal(got, err)
+	}
+	if got := dumpOf(s); got.Keys[0] != "old" || string(got.Vers["old"][0].Data) != "new" {
+		t.Fatal(got)
+	}
+	checkArena(t, s)
+
 }

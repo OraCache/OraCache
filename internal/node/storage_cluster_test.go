@@ -35,6 +35,7 @@ func storageListen(t *testing.T) net.Listener {
 
 func TestStandaloneStorageCluster(t *testing.T) {
 	t.Run("linearizable", func(t *testing.T) { testStandaloneStorageCluster(t, shardraft.Linearizable) })
+	t.Run("leader-local", func(t *testing.T) { testStandaloneStorageCluster(t, shardraft.LeaderLocal) })
 	t.Run("local", func(t *testing.T) { testStandaloneStorageCluster(t, shardraft.Local) })
 }
 
@@ -141,7 +142,7 @@ func testStandaloneStorageCluster(t *testing.T, mode shardraft.ReadMode) {
 		_, err := client.Put(ctx, &pb.PutRequest{Key: "k", Data: []byte("must not write")})
 		assertHint(err, peers[first].ClientAddr)
 		got, err := client.Get(ctx, &pb.GetRequest{Key: "k"})
-		if mode == shardraft.Linearizable {
+		if mode != shardraft.Local {
 			assertHint(err, peers[first].ClientAddr)
 			_, err = client.BatchGet(ctx, &pb.BatchGetRequest{Items: []*pb.GetRequest{{Key: "k"}}})
 			assertHint(err, peers[first].ClientAddr)

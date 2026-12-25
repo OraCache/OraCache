@@ -1,0 +1,29 @@
+syntax = "proto3";
+
+package oracache.internal.bidi.v1;
+option go_package = "github.com/OraCache/oracache/internal/bidi";
+
+import "cache/gateway.proto";
+import "google/protobuf/any.proto";
+
+// Один запрос на сообщение; ответы могут приходить в другом порядке.
+service Pipe {
+  rpc Run(stream Request) returns (stream Reply);
+}
+
+message Request {
+  uint64 id = 1;
+  bytes route = 2;
+  int64 timeout_ns = 3; // остаток времени попытки перед отправкой
+  gateway.v1.GetRequest get = 4;
+  gateway.v1.PutRequest put = 5;
+}
+
+message Reply {
+  uint64 id = 1;
+  int32 code = 2;
+  string message = 3;
+  gateway.v1.GetResponse get = 4;
+  gateway.v1.PutResponse put = 5;
+  repeated google.protobuf.Any details = 6;
+}

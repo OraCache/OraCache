@@ -19,6 +19,7 @@ import (
 	"github.com/OraCache/oracache/internal/gateway"
 	"github.com/OraCache/oracache/internal/node"
 	"github.com/OraCache/oracache/internal/statestore"
+	"github.com/OraCache/oracache/shardraft"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -28,6 +29,13 @@ import (
 // Exercise the executable's client endpoint, actual CP heartbeats and Raft
 // over independent loopback listeners. No synthetic leader statuses.
 func TestGatewayRoutesRealRaftThroughLeaderAndControlPlaneLoss(t *testing.T) {
+	for name, mode := range map[string]shardraft.ReadMode{"linearizable": shardraft.Linearizable, "leader-local": shardraft.LeaderLocal} {
+		t.Run(name+"/unary", func(t *testing.T) { testGatewayRaftFailover(t, mode, false) })
+		t.Run(name+"/bidi", func(t *testing.T) { testGatewayRaftFailover(t, mode, true) })
+	}
+}
+
+func testGatewayRaftFailover(t *testing.T, mode shardraft.ReadMode, bidi bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	t.Cleanup(cancel)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -70,10 +78,10 @@ func TestGatewayRoutesRealRaftThroughLeaderAndControlPlaneLoss(t *testing.T) {
 	stopMember := make(map[string]func(), len(peers))
 	for i, peer := range peers {
 		member, err := node.New(node.Config{
-			NodeID: peer.NodeID, Region: region, GroupID: "integration/group", PeerID: peer.ID, Peers: peers,
+			Bidi: bidi, NodeID: peer.NodeID, Region: region, GroupID: "integration/group", PeerID: peer.ID, Peers: peers,
 			GRPCListener: clientListeners[i], RaftListener: raftListeners[i], CPAddr: cpListener.Addr().String(),
 			HeartbeatInterval: time.Second, ConfigPullInterval: time.Second, TickInterval: 25 * time.Millisecond,
-			ElectionTicks: 10, Logger: logger,
+			ElectionTicks: 10, Logger: logger, ReadMode: mode,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -96,7 +104,7 @@ func TestGatewayRoutesRealRaftThroughLeaderAndControlPlaneLoss(t *testing.T) {
 	poller := gateway.NewPoller(controlplanev1.NewControlPlaneAPIClient(cpConn), router, "test-gateway")
 	poller.Logger, poller.RPCTimeout = logger, 300*time.Millisecond
 	listener := raftTestListener(t)
-	_, stopGateway := serveGateway(listener, poller, cpmetrics.NewRegistry(), logger)
+	_, stopGateway := serveGateway(listener, poller, cpmetrics.NewRegistry(), logger, bidi, 0)
 	t.Cleanup(stopGateway)
 	client := gatewayv1.NewCacheGatewayClient(raftTestClient(t, listener))
 
@@ -117,13 +125,13 @@ func TestGatewayRoutesRealRaftThroughLeaderAndControlPlaneLoss(t *testing.T) {
 	}
 
 	cpUnavailable.Store(true)
-	oldTerm := members[oldLeader].Status().Term
+	oldStatus := members[oldLeader].Status()
 	stopMember[oldLeader]()
 	var newLeader string
-	waitRaftScenario(t, ctx, "Raft elects a new leader without Control Plane", func() bool {
+	waitRaftScenario(t, ctx, "Raft elects a new leader and applies the seed without Control Plane", func() bool {
 		for id, member := range members {
 			current := member.Status()
-			if id != oldLeader && current.Ready && current.Role == "StateLeader" && current.Term > oldTerm {
+			if id != oldLeader && current.Ready && current.Role == "StateLeader" && current.Term > oldStatus.Term && current.AppliedIndex >= oldStatus.AppliedIndex {
 				newLeader = id
 				return true
 			}
@@ -141,7 +149,7 @@ func TestGatewayRoutesRealRaftThroughLeaderAndControlPlaneLoss(t *testing.T) {
 	}
 	read, err := client.Get(ctx, &gatewayv1.GetRequest{Key: key})
 	if err != nil || string(read.GetData()) != "before" || read.GetServedBy().GetInstance() != newLeader {
-		t.Fatalf("strict read after failover: %v, %v; want %s", read, err, newLeader)
+		t.Fatalf("read after failover: %v, %v; want %s", read, err, newLeader)
 	}
 	next, err := client.Put(ctx, &gatewayv1.PutRequest{Key: key, Data: []byte("after"), ExpectedRev: &seed.Rev})
 	if err != nil || next.GetStatus() != gatewayv1.PutStatus_PUT_STATUS_OK || next.GetRev() <= seed.GetRev() || next.GetServedBy().GetInstance() != newLeader {

@@ -36,6 +36,11 @@ export interface Comparison {
 }
 const statusLabel = (status: string | undefined) => status?.replace(/^(GET|PUT|DELETE)_STATUS_/, '') ?? 'UNSPECIFIED';
 const isHit = (result: Result | undefined) => statusLabel(result?.status) === 'HIT';
+// latest_rev is a CAS token, not proof that this version still exists.
+export function retainedVersions(result:Result):readonly string[] {
+  if(result.retained_revs!==undefined)return result.retained_revs;
+  return isHit(result)&&result.rev&&result.rev!=='0'?[result.rev]:[];
+}
 const formats: readonly Format[] = ['JSON', 'Text', 'Base64', 'Hex', 'Profile'];
 export function comparisonSummary(items:readonly Comparison[]) {
   const local=(item:Comparison)=>!item.error&&item.served_by?.region===item.region&&!item.served_by.failover;
@@ -130,9 +135,7 @@ export function DataPage({ config }: ClusterProps) {
     const next = await invoke('get', { key: normalized, rev: revision(selectedRev || '0'), include_retained_revs: true });
     const response = next.result;
     remember(normalized); setCall(next); setResult(response);
-    if (response.retained_revs) setVersions(response.retained_revs);
-    else if (statusLabel(response.status) === 'MISS') setVersions([]);
-    else setVersions([...(new Set([response.latest_rev, response.rev].filter((item): item is string => item !== undefined)))]);
+    setVersions(retainedVersions(response));
     if (isHit(response)) await choose(detect(response.data ?? ''), response.data ?? '');
     else setValue('');
   };
@@ -199,7 +202,7 @@ export function DataPage({ config }: ClusterProps) {
         <button type="button" className={write?'primary':undefined} disabled={busy || !write} onClick={() => { clear(); setKey(''); setActive(''); setValue(''); setExpected('0'); setRev(''); setEdit(true); setTab('Value'); input.current?.focus(); }}><Plus size={17} />{t("Create Key", "Создать ключ")}</button>
         <button type="submit" className={!write?'primary':undefined} disabled={busy || !region || !key}><Play size={15} />GET</button>
         <button type="button" disabled={busy || !write || !key} onClick={() => {
-          if (!edit) { setEdit(true); setTab('Value'); }
+          if (!edit) { setExpected(active===key?result?.latest_rev??'':''); setEdit(true); setTab('Value'); }
           else void withAction(put);
         }}><Pencil size={15} />PUT</button>
         <button type="button" className="danger" disabled={busy || !write || !key} onClick={() => {
@@ -228,7 +231,7 @@ export function DataPage({ config }: ClusterProps) {
         action={call && <Badge label={status} />} className="value-panel">
         <div className="value-meta">
           <span><MapPin size={14} />{result?.served_by?.region ?? region ?? '—'}</span>
-          <span><Layers3 size={14} />{t('Version', 'Версия')} {result?.rev ?? '—'}</span>
+          <span><Layers3 size={14} />{t('Version', 'Версия')} {isHit(result)?result?.rev??'—':'—'}</span>{result&&!isHit(result)&&result.latest_rev!==undefined&&<span>{t('CAS revision','Ревизия CAS')} {result.latest_rev}</span>}
           <span><FileCode2 size={14} />{bytes(size, locale)}</span>
           {call?.result.rev && call.result.rev !== result?.rev && <span>{t('RPC revision', 'Ревизия RPC')} {call.result.rev}</span>}
           {call && <span>{call.transport} · {call.duration_ms} {t('ms', 'мс')}</span>}
@@ -257,7 +260,7 @@ export function DataPage({ config }: ClusterProps) {
               {(format === 'JSON' || format === 'Profile') && <button disabled={!value || busy} onClick={() => void withAction(async () => { setValue(formatJSON(value)); })}><Braces size={15} />{t("Format JSON", "Форматировать JSON")}</button>}</div>
           </> : isHit(result) ? <CodeValue value={value} json={format === 'JSON' || format === 'Profile'} /> : <div className="editor-empty">
             <Braces size={29} /><strong>{result ? statusText(statusLabel(result.status), lang) : t("No key selected", "Ключ не выбран")}</strong>
-            <span>{result ? t("Gateway returned no value for this lookup.", "Шлюз не вернул значение по этому запросу.") : t("Enter a cache key and run GET to inspect its value.", "Введите ключ и нажмите GET, чтобы увидеть значение.")}</span></div>)}
+            <span>{result ? statusLabel(result.status)==='MISS'&&versions.length>0?t('No current value. Select a retained revision to inspect its history.','Актуального значения нет. Выберите сохранённую ревизию для просмотра истории.'):t("Gateway returned no value for this lookup.", "Шлюз не вернул значение по этому запросу.") : t("Enter a cache key and run GET to inspect its value.", "Введите ключ и нажмите GET, чтобы увидеть значение.")}</span></div>)}
         </div>
         <div className="value-footer row">
           {edit ? <><button className="subtle" disabled={busy || !write || !key} onClick={() => void withAction(put)}><Pencil size={15} />{t("Save value", "Сохранить")}</button>

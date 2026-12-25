@@ -5,15 +5,18 @@ import (
 	"time"
 
 	"github.com/OraCache/oracache/internal/cpmetrics"
+	"github.com/OraCache/oracache/internal/ttl"
 	"github.com/OraCache/oracache/shardraft"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
 type raftMetrics struct {
-	replica    *Node
-	gauges     []*prometheus.Desc
-	stages     map[shardraft.TimingStage]prometheus.Observer
-	sendErrors prometheus.Counter
+	snapshotSendErrors            prometheus.Counter
+	replica                       *Node
+	gauges                        []*prometheus.Desc
+	stages                        map[shardraft.TimingStage]prometheus.Observer
+	sendErrors                    prometheus.Counter
+	queueDrops, queueDroppedBytes prometheus.Counter
 }
 
 func newRaftMetrics(reg prometheus.Registerer, n *Node) *raftMetrics {
@@ -38,8 +41,17 @@ func newRaftMetrics(reg prometheus.Registerer, n *Node) *raftMetrics {
 			prometheus.NewDesc("oracache_storage_accounted_bytes", "Bytes charged to the local Store memory budget.", nil, labels),
 			prometheus.NewDesc("oracache_storage_budget_bytes", "Configured Store byte budget shared by replicas in a Raft group.", nil, labels),
 		},
+		queueDrops: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "oracache_raft_transport_queue_drops_total", Help: "Outbound Raft messages dropped because the local peer queue was full.", ConstLabels: labels,
+		}),
+		queueDroppedBytes: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "oracache_raft_transport_queue_dropped_bytes_total", Help: "Encoded Raft bytes dropped at full peer queues, excluding streamed snapshot images.", ConstLabels: labels,
+		}),
 		sendErrors: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "oracache_raft_transport_send_errors_total", Help: "Failed outbound Raft transport sends.", ConstLabels: labels,
+		}),
+		snapshotSendErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "oracache_raft_transport_snapshot_send_errors_total", Help: "Failed outbound Raft snapshot transport sends.", ConstLabels: labels,
 		}),
 	}
 	durations := cpmetrics.NewDuration(prometheus.WrapRegistererWith(labels, reg),
@@ -50,7 +62,7 @@ func newRaftMetrics(reg prometheus.Registerer, n *Node) *raftMetrics {
 		shardraft.StageCheckpoint: durations.WithLabelValues("checkpoint"),
 		shardraft.StageRestore:    durations.WithLabelValues("restore"),
 	}
-	reg.MustRegister(m, m.sendErrors)
+	reg.MustRegister(m, m.sendErrors, m.snapshotSendErrors, m.queueDrops, m.queueDroppedBytes)
 	return m
 }
 
@@ -88,7 +100,12 @@ func (m *raftMetrics) ObserveDuration(stage shardraft.TimingStage, duration time
 	m.stages[stage].Observe(duration.Seconds())
 }
 
-func (m *raftMetrics) RecordSendError() { m.sendErrors.Inc() }
+func (m *raftMetrics) RecordSendError()         { m.sendErrors.Inc() }
+func (m *raftMetrics) RecordSnapshotSendError() { m.snapshotSendErrors.Inc() }
+func (m *raftMetrics) RecordQueueDrop(size int) {
+	m.queueDrops.Inc()
+	m.queueDroppedBytes.Add(float64(size))
+}
 
 func registerIdempotencyMetrics(reg prometheus.Registerer) func(string) {
 	counter := prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -102,7 +119,21 @@ func registerIdempotencyMetrics(reg prometheus.Registerer) func(string) {
 	return func(outcome string) { counter.WithLabelValues(outcome).Inc() }
 }
 
-func registerOutboxMetrics(reg prometheus.Registerer, n *Node) {
+func registerTTLBufferMetrics(reg prometheus.Registerer, b *ttl.Buffer) {
+	reg.MustRegister(
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "oracache_ttl_buffer_keys", Help: "Pending distinct read observations.",
+		}, func() float64 { v, _, _ := b.ObservationStats(); return float64(v) }),
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name: "oracache_ttl_buffer_dropped_total", Help: "Single read observations discarded or displaced at capacity.",
+		}, func() float64 { _, v, _ := b.ObservationStats(); return float64(v) }),
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name: "oracache_ttl_buffer_refused_batches_total", Help: "Incoming read observation batches refused at capacity.",
+		}, func() float64 { _, _, v := b.ObservationStats(); return float64(v) }),
+	)
+}
+
+func registerOutboxMetrics(reg prometheus.Registerer, n *Node) func(string) {
 	cfg := n.cfg
 	for _, target := range cfg.Replication.TargetRegions {
 		labels := prometheus.Labels{
@@ -122,5 +153,27 @@ func registerOutboxMetrics(reg prometheus.Registerer, n *Node) {
 				Name: "oracache_replication_outbox_limit", Help: "Maximum pending replication entries on this source replica.", ConstLabels: labels,
 			}, func() float64 { return float64(cfg.Replication.OutboxLimit) }),
 		)
+		if cfg.BucketRouting { // Bucket routing supports at most one target.
+			bucketReg := prometheus.WrapRegistererWith(labels, reg)
+			rejected := prometheus.NewCounterVec(prometheus.CounterOpts{
+				Name: "oracache_replication_outbox_rejections_total",
+				Help: "Retryable write or transfer event batches refused during Raft apply on this replica. Counts each batch once by reason; excludes TTL scans and oversized batches.",
+			}, []string{"reason"})
+			bucketReg.MustRegister(rejected)
+			for _, reason := range []string{"events", "bucket_bytes", "both"} {
+				rejected.WithLabelValues(reason)
+			}
+			durations := cpmetrics.NewDuration(bucketReg, "oracache_replication_bucket_duration_seconds",
+				"Source time per bucket delivery RPC or local Raft ACK call. RPC failures and insufficient applied IDs are delivery errors; retries are separate attempts.", "stage", "outcome")
+			n.observeBucket = func(stage string, d time.Duration, ok bool) {
+				outcome := "ok"
+				if !ok {
+					outcome = "error"
+				}
+				durations.WithLabelValues(stage, outcome).Observe(d.Seconds())
+			}
+			return func(reason string) { rejected.WithLabelValues(reason).Inc() }
+		}
 	}
+	return nil
 }

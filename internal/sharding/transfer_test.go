@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"runtime"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -451,6 +452,9 @@ func TestSealChecksOwnershipFieldsOnly(t *testing.T) {
 	if _, err := src.ReadBucket(&spb.Query{Route: route, Request: &spb.Query_Get{Get: &pb.GetRequest{Key: keyIn(0)}}}); !errors.Is(err, switching) {
 		t.Fatalf("read passed seal: %v", err)
 	}
+	if _, err := src.GetBorrowed(t.Context(), &pb.GetRequest{Key: keyIn(0)}); !errors.Is(err, switching) {
+		t.Fatalf("borrowed read passed seal: %v", err)
+	}
 	after, err := src.Checkpoint()
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatalf("sealed state changed: %v", err)
@@ -524,17 +528,35 @@ func TestBucketOutboxByteLimit(t *testing.T) {
 	}
 	s := src.slots[0].live.stream
 	overhead := pendingSize(s.Pending[0]) - len(s.Pending[0].Data)
-	available := outboxBytes - proto.Size(s) - overhead
+	available := DefaultBucketOutboxBytes - proto.Size(s) - overhead
 	if _, err := src.ApplyBucket(write(tr.From, make([]byte, available+1))); !errors.Is(err, waitForOutbox) || s.Sequence != 51 {
 		t.Fatalf("over limit: sequence=%d err=%v", s.Sequence, err)
 	}
 	apply(t, src, write(tr.From, make([]byte, available)))
-	if proto.Size(s) != outboxBytes {
+	if proto.Size(s) != DefaultBucketOutboxBytes {
 		t.Fatal("expected a full bucket outbox")
 	}
 	acknowledge(t, src, keyIn(0), 1, s.Sequence)
 	if len(s.Pending) != 0 || src.slots[0].live.pendingBytes != 0 {
 		t.Fatal("batch ACK did not release all bytes")
+	}
+}
+
+func TestImportTailRespectsDestinationOutboxBudget(t *testing.T) {
+	src, dst, tr := testMachines(t)
+	dst.bucketBytes = 128
+	step(t, dst, tr, spb.Control_IMPORT, step(t, src, tr, spb.Control_BEGIN, nil).Journal)
+	for range 2 {
+		apply(t, src, write(tr.From, make([]byte, dst.bucketBytes/2)))
+	}
+	batch, err := src.tail(tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = dst.ApplyBucket(controlCommand(tr, spb.Control_IMPORT, batch.Journal, 0))
+	dst = roundTrip(t, dst)
+	if status.Code(err) != codes.ResourceExhausted || dst.applied != 1 {
+		t.Fatalf("expected only the fitting prefix to apply, position=%d: %v", dst.applied, err)
 	}
 }
 
@@ -579,47 +601,206 @@ func TestDeletedRevisionSurvivesTransfer(t *testing.T) {
 }
 
 func TestStagingCheckpointAfterJournalGrowth(t *testing.T) {
-	src, dst, tr := testMachines(t)
-	// Fill the bucket with ordinary 10 KiB values. Its base64-encoded Store
-	// fits in the initial RPC, but the final writes push it over the limit.
-	data := make([]byte, store.DefaultMaxValueBytes)
-	for i, n := 0, 0; n < 1147; i++ {
+	src, dst, tr := transferPair(t, store.Config{}, 100000)
+	// The initial payload alone exceeds the old RPC limit. Leave the WAN
+	// suffix outstanding, ACK it and add three more writes during copy.
+	// Keep each batch below the default 512 KiB per-bucket outbox budget.
+	const batch = 50
+	const keys = 2100
+	data := make([]byte, 10000)
+	for i, n := 0, 0; n < keys; i++ {
 		key := strconv.Itoa(i)
 		if bucketID(key) != tr.Bucket {
 			continue
 		}
-		cmd := &spb.Command{Route: tr.From, Request: &spb.Command_Put{Put: &pb.PutRequest{Key: key, Data: data}}}
-		apply(t, src, cmd)
 		n++
-		if n%40 == 0 {
-			acknowledge(t, src, key, uint64(n-39), uint64(n))
+		apply(t, src, &spb.Command{Route: tr.From, Request: &spb.Command_Put{Put: &pb.PutRequest{Key: key, Data: data}}})
+		if n%batch == 0 && n < keys {
+			acknowledge(t, src, key, uint64(n-batch+1), uint64(n))
 		}
-		if n == 1144 {
-			// Only the pending events put this image over the limit. A retry
-			// after the ACK must work without creating an export on refusal.
-			if _, err := src.ApplyBucket(controlCommand(tr, spb.Control_BEGIN, nil, 0)); err != waitForOutbox || src.transfer != nil {
-				t.Fatalf("BEGIN with pending events: %v", err)
+		if n != keys-3 {
+			continue
+		}
+		var before, frozen runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		first := step(t, src, tr, spb.Control_BEGIN, nil).Journal
+		runtime.GC()
+		runtime.ReadMemStats(&frozen)
+		if first.Pages < 3 || first.Page != 1 {
+			t.Fatal("missing page manifest")
+		}
+		acknowledge(t, src, key, keys-batch+1, uint64(n))
+		largest, total := 0, 0
+		for num := uint32(1); num <= first.Pages; num++ {
+			j := first
+			if num != 1 {
+				j = readPage(t, src, tr, num)
 			}
-			acknowledge(t, src, key, 1121, uint64(n))
-			snapshot := step(t, src, tr, spb.Control_BEGIN, nil).Journal
-			step(t, dst, tr, spb.Control_IMPORT, snapshot)
+			total += len(j.Snapshot.Store)
+			largest = max(largest, shardraft.BucketCommandSize(controlCommand(tr, spb.Control_IMPORT, j, 0)))
+			step(t, dst, tr, spb.Control_IMPORT, j)
+			if num == 3 {
+				if dst.data.Stats().Keys != 0 || len(dst.staging.stream.Pending) != batch-3 {
+					t.Fatal("partial staging visible or missing WAN suffix")
+				}
+				image := imageBytesOf(t, dst.CaptureImage())
+				if err := dst.Restore(image); err != nil {
+					t.Fatal(err)
+				}
+				step(t, dst, tr, spb.Control_IMPORT, j)
+			}
+		}
+		t.Logf("pages=%d arena=%d maxRaftCommand=%d captureHeapDelta=%d", first.Pages, total, largest, int64(frozen.HeapAlloc)-int64(before.HeapAlloc))
+		if total <= imageBytes || largest > pageBytes+256 {
+			t.Fatal("unexpected transfer size")
 		}
 	}
 	final := step(t, src, tr, spb.Control_SEAL, nil).Journal
 	step(t, dst, tr, spb.Control_IMPORT, final)
-	data, err := dst.staging.data.Checkpoint()
-	if err != nil || len(data) <= imageBytes {
-		t.Fatalf("expected staging above initial RPC limit: %d bytes, %v", len(data), err)
-	}
 	dst = roundTrip(t, dst)
 	step(t, dst, tr, spb.Control_ACTIVATE, nil)
-	if dst.data.Stats().Keys != 1147 {
-		t.Fatal("lost keys after restoring staging")
+	if dst.data.Stats().Keys != keys || !proto.Equal(dst.slots[0].live.stream, src.slots[0].live.stream) {
+		t.Fatal("lost keys or outbox after staging restore")
 	}
-	if _, err := dst.ApplyBucket(controlCommand(&spb.Transfer{
-		Id: 2, Bucket: tr.Bucket, From: tr.To, To: &spb.Route{GroupId: "a3", ShardId: "3", Epoch: 3},
-	}, spb.Control_BEGIN, nil, 0)); status.Code(err) != codes.ResourceExhausted || errors.Is(err, waitForOutbox) || dst.transfer != nil {
-		t.Fatalf("oversized BEGIN should be permanently rejected even with pending events: %v", err)
+	next := &spb.Transfer{Id: 2, Bucket: tr.Bucket, From: tr.To, To: &spb.Route{GroupId: "a3", ShardId: "3", Epoch: 3}}
+	if step(t, dst, next, spb.Control_BEGIN, nil).Journal.Pages < 2 {
+		t.Fatal("oversized bucket was not paged on re-export")
+	}
+}
+
+func readPage(t *testing.T, src *machine, tr *spb.Transfer, num uint32) *spb.Journal {
+	t.Helper()
+	q := proto.Clone(tr).(*spb.Transfer)
+	q.Page = num
+	out, err := src.ReadBucket(&spb.Query{Request: &spb.Query_Export{Export: q}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out.Journal
+}
+
+func TestPagedReceipts(t *testing.T) {
+	src, dst, tr := testMachines(t)
+	src.receiptLimit, dst.receiptLimit = 4<<20, 4<<20
+	seed := write(tr.From, []byte("seed"))
+	seed.GetPut().IdempotencyKey = new("seed")
+	first, err := src.ApplyIdempotent(seed, 0, src.receiptLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 5000 {
+		conflict := &pb.PutRequest{Key: seed.GetPut().Key, ExpectedRev: new(uint64(0)), IdempotencyKey: new(strconv.Itoa(i))}
+		if _, err := src.ApplyIdempotent(conflict, 0, src.receiptLimit); err != nil {
+			t.Fatal(err)
+		}
+	}
+	j := step(t, src, tr, spb.Control_BEGIN, nil).Journal
+	if j.Pages < 2 {
+		t.Fatal("expected multiple receipt pages")
+	}
+	step(t, dst, tr, spb.Control_IMPORT, j)
+	dst = roundTrip(t, dst)
+	for num := uint32(2); num <= j.Pages; num++ {
+		step(t, dst, tr, spb.Control_IMPORT, readPage(t, src, tr, num))
+	}
+	step(t, dst, tr, spb.Control_IMPORT, step(t, src, tr, spb.Control_SEAL, nil).Journal)
+	step(t, dst, tr, spb.Control_ACTIVATE, nil)
+	seed.Route = tr.To
+	replay, err := dst.ApplyIdempotent(seed, 0, dst.receiptLimit)
+	if err != nil || !proto.Equal(replay, first) || dst.receiptBytes != src.receiptBytes || len(dst.slots[0].live.receipts) != 5001 {
+		t.Fatal("receipt loss", err)
+	}
+}
+
+func TestRestoredBeginCannotExpandToMultiplePages(t *testing.T) {
+	src, _, tr := transferPair(t, store.Config{MaxValueBytes: 200 << 10}, 0)
+	// Each pending write also has a copy in the Store. Only the first pair fits.
+	value := make([]byte, 160<<10)
+	apply(t, src, write(tr.From, value))
+	if first := step(t, src, tr, spb.Control_BEGIN, nil).Journal; first.Pages != 1 {
+		t.Fatalf("expected a single page, got %d", first.Pages)
+	}
+	apply(t, src, write(tr.From, value))
+	src = roundTrip(t, src)
+	if _, err := src.ApplyBucket(controlCommand(tr, spb.Control_BEGIN, nil, 0)); status.Code(err) != codes.Aborted {
+		t.Fatalf("changed page count after restore: %v", err)
+	}
+}
+
+func TestPageFencesAndDiscard(t *testing.T) {
+	src, dst, tr := testMachines(t)
+	for i, n := 0, 0; n < 130; i++ {
+		k := strconv.Itoa(i)
+		if bucketID(k) != 0 {
+			continue
+		}
+		if _, err := src.data.Put(k, make([]byte, 10000), nil); err != nil {
+			t.Fatal(err)
+		}
+		n++
+	}
+	other := keyIn(1)
+	if _, err := dst.data.Put(other, []byte("live"), nil); err != nil {
+		t.Fatal(err)
+	}
+	first := step(t, src, tr, spb.Control_BEGIN, nil).Journal
+	second := readPage(t, src, tr, 2)
+	reject := func(j *spb.Journal) {
+		t.Helper()
+		if _, err := dst.ApplyBucket(controlCommand(tr, spb.Control_IMPORT, j, 0)); err == nil {
+			t.Fatal("unfenced import")
+		}
+	}
+	reject(second)
+	step(t, dst, tr, spb.Control_IMPORT, first)
+	dst = roundTrip(t, dst)
+	// A write to another bucket advances the shared Store sequence without
+	// advancing this transfer's journal. A retry must reuse the original view.
+	src.slots[1] = slot{epoch: 1, live: src.emptyBucket()}
+	put := write(tr.From, []byte("other"))
+	put.GetPut().Key = other
+	apply(t, src, put)
+	retry := step(t, src, tr, spb.Control_BEGIN, nil).Journal
+	if !proto.Equal(retry, first) || !proto.Equal(readPage(t, src, tr, 2), second) {
+		t.Fatal("repeated BEGIN changed a partially imported snapshot")
+	}
+	step(t, dst, tr, spb.Control_IMPORT, retry)
+	reject(readPage(t, src, tr, 3))
+	reject(&spb.Journal{Sealed: true})
+	corrupt := proto.Clone(second).(*spb.Journal)
+	corrupt.Snapshot.Store = corrupt.Snapshot.Store[:30]
+	reject(corrupt)
+	if _, err := dst.ApplyBucket(controlCommand(tr, spb.Control_ACTIVATE, nil, 0)); !errors.Is(err, fenced) {
+		t.Fatal(err)
+	}
+	step(t, dst, tr, spb.Control_IMPORT, readPage(t, src, tr, 2))
+	src = roundTrip(t, src)
+	if _, err := src.ApplyBucket(controlCommand(tr, spb.Control_BEGIN, nil, 0)); status.Code(err) != codes.Aborted {
+		t.Fatalf("rebuilt a lost multi-page view: %v", err)
+	}
+	q := proto.Clone(tr).(*spb.Transfer)
+	q.Page = 2
+	if _, err := src.tail(q); status.Code(err) != codes.Aborted {
+		t.Fatalf("lost view: %v", err)
+	}
+	step(t, src, tr, spb.Control_RESUME, nil)
+	step(t, dst, tr, spb.Control_DISCARD, nil)
+	reject(second)
+	if dst.staging != nil || dst.data.Stats().Keys != 1 || string(dst.data.Peek(other, 0).Version.Data) != "live" {
+		t.Fatal("abort changed live destination")
+	}
+	tr = proto.Clone(tr).(*spb.Transfer)
+	tr.Id++
+	first = step(t, src, tr, spb.Control_BEGIN, nil).Journal
+	step(t, dst, tr, spb.Control_IMPORT, first)
+	for num := uint32(2); num <= first.Pages; num++ {
+		step(t, dst, tr, spb.Control_IMPORT, readPage(t, src, tr, num))
+	}
+	step(t, dst, tr, spb.Control_IMPORT, step(t, src, tr, spb.Control_SEAL, nil).Journal)
+	step(t, dst, tr, spb.Control_ACTIVATE, nil)
+	if dst.data.Stats().Keys != 131 || string(dst.data.Peek(other, 0).Version.Data) != "live" {
+		t.Fatal("retry lost destination keys")
 	}
 }
 
@@ -836,7 +1017,7 @@ func TestDeleteDuringStagedImport(t *testing.T) {
 		wantKeys int
 	}{
 		{"entire victim", []int{6000}, 0, 1},
-		{"last version", []int{6000}, 1, 1},
+		{"last version", []int{6000}, 1, 2},
 		{"remaining version fits", []int{3000, 3000}, 1, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

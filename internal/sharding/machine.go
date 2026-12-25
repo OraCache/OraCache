@@ -20,8 +20,10 @@ import (
 )
 
 const (
-	count       = partition.DefaultCount
-	outboxBytes = 512 << 10
+	count                    = partition.DefaultCount
+	DefaultBucketOutboxBytes = 512 << 10
+	// Leave room for framing below the 16 MiB replication RPC and Raft command caps.
+	MaxBucketOutboxBytes = 12 << 20
 )
 
 var (
@@ -52,11 +54,12 @@ type machineConfig struct {
 	data                         *store.Store
 	pendingCount                 *atomic.Int64
 	reads                        *ttl.Buffer
-	observe                      func(string)
+	observe, rejectOutbox        func(string)
 	ttlMillis                    int64
 	initial                      uint32
 	receiptLimit                 int64
 	limit                        int
+	bucketBytes                  int
 	group, shard, region, master string
 	sourceGroupID                string
 	target                       string
@@ -75,6 +78,11 @@ type machine struct {
 	staging      *bucket
 	applied      uint64
 	ready        bool
+
+	// A lost source view aborts reads, never a committed state transition.
+	pages                []exportPage
+	base                 uint64
+	nextPage, totalPages uint32
 }
 
 // StoreConfig reports effective limits, including defaults resolved by Store.
@@ -86,20 +94,32 @@ func StoreConfig(c store.Config) *spb.StoreConfig {
 // after an election, including while a bucket transfer waits for evictions.
 func (m *machine) RaftConfig() string {
 	c := m.data.Config()
-	return fmt.Sprintf("sharding/v5 %q %q %q %q %q %d %d %d %d %d %d %d",
+	config := fmt.Sprintf("sharding/v6 %q %q %q %q %q %d %d %d %d %d %d %d",
 		m.shard, m.region, m.master, m.target, m.sourceGroupID, c.MaxBytes, c.MaxVersions, c.MaxValueBytes, m.limit, m.ttlMillis, m.receiptLimit, m.initial)
+	if m.bucketBytes != DefaultBucketOutboxBytes {
+		config += fmt.Sprintf(" bucket-outbox-bytes=%d", m.bucketBytes)
+	}
+	return config
 }
 
 // NewMachine binds the bucket protocol to the storage node's existing Store.
 // All live buckets share the node's memory budget, LRU and revision sequence.
 func NewMachine(data *store.Store, identity *spb.Group, limit int, pending *atomic.Int64) *machine {
+	return NewMachineWithBucketLimit(data, identity, limit, 0, pending)
+}
+
+// NewMachineWithBucketLimit sets the replicated byte budget per bucket. Zero selects the default.
+func NewMachineWithBucketLimit(data *store.Store, identity *spb.Group, limit, bucketBytes int, pending *atomic.Int64) *machine {
 	if pending == nil {
 		pending = new(atomic.Int64)
+	}
+	if bucketBytes == 0 {
+		bucketBytes = DefaultBucketOutboxBytes
 	}
 	m := &machine{machineConfig: machineConfig{
 		data: data, group: identity.GroupId, shard: identity.ShardId, region: identity.Region,
 		master: identity.MasterRegion, sourceGroupID: identity.SourceGroupId, target: identity.TargetRegion,
-		limit: limit, pendingCount: pending, ttlMillis: identity.TtlMs, receiptLimit: identity.IdempotencyBytes, initial: max(1, identity.InitialShards),
+		limit: limit, bucketBytes: bucketBytes, pendingCount: pending, ttlMillis: identity.TtlMs, receiptLimit: identity.IdempotencyBytes, initial: max(1, identity.InitialShards),
 	}}
 	for id := range count {
 		if m.shard == strconv.Itoa(int(id%m.initial)) {
@@ -110,8 +130,8 @@ func NewMachine(data *store.Store, identity *spb.Group, limit int, pending *atom
 }
 
 // Bind attaches node-local telemetry and the read buffer before Raft starts.
-func (m *machine) Bind(reads *ttl.Buffer, observe func(string)) {
-	m.reads, m.observe = reads, observe
+func (m *machine) Bind(reads *ttl.Buffer, observe, rejectOutbox func(string)) {
+	m.reads, m.observe, m.rejectOutbox = reads, observe, rejectOutbox
 }
 
 func (m *machine) emptyBucket() *bucket {
@@ -158,9 +178,38 @@ func (m *machine) liveBucket(id uint32) (*bucket, error) {
 
 // Direct node RPCs and batch entries are fenced by the same live slots.
 func (m *machine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOption) (*pb.GetResponse, error) {
-	out, err := m.ReadBucket(&spb.Query{Route: m.local(r.GetKey()), Request: &spb.Query_Get{Get: r}})
-	return out.GetGet(), err
+	return m.get(m.local(r.GetKey()), r, false)
 }
+
+// GetBorrowed returns immutable arena bytes for the node's gRPC encoder only.
+func (m *machine) GetBorrowed(_ context.Context, r *pb.GetRequest) (*pb.GetResponse, error) {
+	return m.get(m.local(r.GetKey()), r, true)
+}
+
+func (m *machine) get(route *spb.Route, r *pb.GetRequest, borrow bool) (*pb.GetResponse, error) {
+	if r.GetKey() == "" {
+		return nil, invalid
+	}
+	b, err := m.lookup(bucketID(r.Key), route)
+	if err != nil {
+		return nil, err
+	}
+	peek := b.data.Peek
+	if borrow {
+		peek = b.data.PeekBorrowed
+	}
+	v := peek(r.Key, r.Rev)
+	res := &pb.GetResponse{Rev: v.Version.Rev, Data: v.Version.Data, LatestRev: v.LatestRev, Status: pb.GetStatus_GET_STATUS_MISS}
+	switch v.Status {
+	case store.GetHit:
+		m.reads.Record(r.Key, v.Version.Rev)
+		res.Status = pb.GetStatus_GET_STATUS_HIT
+	case store.GetVersionNotFound:
+		res.Status = pb.GetStatus_GET_STATUS_VERSION_NOT_FOUND
+	}
+	return res, nil
+}
+
 func (m *machine) Put(_ context.Context, r *pb.PutRequest, _ ...grpc.CallOption) (*pb.PutResponse, error) {
 	out, err := m.ApplyBucket(&spb.Command{Route: m.local(r.GetKey()), Request: &spb.Command_Put{Put: r}})
 	return out.GetPut(), err
@@ -182,21 +231,9 @@ func (m *machine) CheckBatch(req *pb.BatchPutRequest) error {
 func (m *machine) ReadBucket(q *spb.Query) (*spb.Result, error) {
 	switch r := q.Request.(type) {
 	case *spb.Query_Get:
-		if r.Get.GetKey() == "" {
-			return nil, invalid
-		}
-		b, err := m.lookup(bucketID(r.Get.Key), q.Route)
+		res, err := m.get(q.Route, r.Get, false)
 		if err != nil {
 			return nil, err
-		}
-		v := b.data.Peek(r.Get.Key, r.Get.Rev)
-		res := &pb.GetResponse{Rev: v.Version.Rev, Data: v.Version.Data, LatestRev: v.LatestRev, Status: pb.GetStatus_GET_STATUS_MISS}
-		switch v.Status {
-		case store.GetHit:
-			m.reads.Record(r.Get.Key, v.Version.Rev)
-			res.Status = pb.GetStatus_GET_STATUS_HIT
-		case store.GetVersionNotFound:
-			res.Status = pb.GetStatus_GET_STATUS_VERSION_NOT_FOUND
 		}
 		return &spb.Result{Get: res}, nil
 	case *spb.Query_Pending:
@@ -245,7 +282,7 @@ func (m *machine) ApplyBucket(c *spb.Command) (*spb.Result, error) {
 		return nil, err
 	}
 	if batch := c.GetReplicate(); batch != nil {
-		if m.region == m.master || proto.Size(batch) > outboxBytes {
+		if m.region == m.master || proto.Size(batch) > m.bucketBytes {
 			return nil, invalid
 		}
 		applied, err := m.replay(b, id, batch)
@@ -356,10 +393,15 @@ func (m *machine) replay(b *bucket, id uint32, batch *spb.EventBatch) ([]*spb.Ev
 			return nil, status.Error(codes.FailedPrecondition, "unexpected stream or sequence gap")
 		}
 	}
-	if events[len(events)-1].Sequence <= b.stream.Sequence {
+	last := events[len(events)-1].Sequence
+	if last <= b.stream.Sequence {
 		return nil, nil
 	}
 	events = events[b.stream.Sequence-(first-1):]
+	// A transfer can replay into an outbound stream with a smaller budget.
+	if m.target != "" && b.pendingBytes+pendingSize(events...)+streamHeaderSize(b.stream, last) > m.bucketBytes {
+		return nil, status.Error(codes.ResourceExhausted, "bucket outbox exceeds limit")
+	}
 	changes := make([]store.ReplicaChange, len(events))
 	for i, e := range events {
 		changes[i] = store.ReplicaChange{

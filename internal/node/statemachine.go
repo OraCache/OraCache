@@ -51,6 +51,10 @@ var _ shardraft.StateMachine = (*StateMachine)(nil)
 
 // NewStateMachine wraps s. The store must be private to the Raft instance.
 func NewStateMachine(s *store.Store, replication *replication.State) *StateMachine {
+	return newStateMachine(s, replication, ttl.NewBuffer(ttl.DefaultBufferCapacity))
+}
+
+func newStateMachine(s *store.Store, replication *replication.State, reads *ttl.Buffer) *StateMachine {
 	pending := make(map[string]*atomic.Uint64)
 	paused := make(map[string]*atomic.Bool)
 	for _, target := range replication.Config().TargetRegions {
@@ -62,10 +66,18 @@ func NewStateMachine(s *store.Store, replication *replication.State) *StateMachi
 	return &StateMachine{s: s, replication: replication, outboxPending: pending, readPaused: paused,
 		readChanged: make(chan struct{}, 1),
 		snapshots:   make(map[string]preparedSnapshot), snapshotLimit: uint64(shardraft.DefaultMaxWireBytes),
-		reads: ttl.NewBuffer(ttl.DefaultBufferCapacity), observeIdempotency: func(string) {}}
+		reads: reads, observeIdempotency: func(string) {}}
 }
 
 func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOption) (*pb.GetResponse, error) {
+	return m.get(r, m.s.Peek)
+}
+
+func (m *StateMachine) GetBorrowed(_ context.Context, r *pb.GetRequest) (*pb.GetResponse, error) {
+	return m.get(r, m.s.PeekBorrowed)
+}
+
+func (m *StateMachine) get(r *pb.GetRequest, peek func(string, uint64) store.GetResult) (*pb.GetResponse, error) {
 	if m.importing != nil {
 		return nil, status.Error(codes.Unavailable, "replica is installing a replication snapshot")
 	}
@@ -76,7 +88,7 @@ func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOp
 	if r.GetIncludeRetainedRevs() {
 		res = m.s.PeekWithRetainedRevisions(r.Key, r.Rev)
 	} else {
-		res = m.s.Peek(r.Key, r.Rev)
+		res = peek(r.Key, r.Rev)
 	}
 	switch res.Status {
 	case store.GetHit:
@@ -85,7 +97,7 @@ func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOp
 	case store.GetVersionNotFound:
 		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_VERSION_NOT_FOUND, LatestRev: res.LatestRev, RetainedRevs: res.RetainedRevs}, nil
 	default:
-		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_MISS}, nil
+		return &pb.GetResponse{Status: pb.GetStatus_GET_STATUS_MISS, LatestRev: res.LatestRev, RetainedRevs: res.RetainedRevs}, nil
 	}
 }
 
@@ -235,7 +247,8 @@ func (m *StateMachine) Restore(data []byte) error {
 	if err := json.Unmarshal(data, &c); err != nil {
 		return err
 	}
-	if len(c.Store) == 0 && (c.Format == 1 || c.Format == 2) {
+	bare := len(c.Store) == 0
+	if bare && (c.Format == 1 || c.Format == 2 || c.Format == 4) {
 		// Store checkpoints are bare; only V1 was supported for a legacy
 		// upgrade into a replication-configured group.
 		if !m.replication.Configured() || c.Format == 1 {
@@ -244,7 +257,7 @@ func (m *StateMachine) Restore(data []byte) error {
 	} else if c.Format == 1 {
 		return fmt.Errorf("node: unsupported replication checkpoint format %d", c.Format)
 	}
-	if len(c.Store) == 0 || c.Format < 1 || c.Format > 3 {
+	if len(c.Store) == 0 || c.Format < 1 || (!bare && c.Format > 3) {
 		return fmt.Errorf("node: invalid checkpoint format %d", c.Format)
 	}
 	restored := m.replication

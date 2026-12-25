@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"strconv"
+	"time"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	rpb "github.com/OraCache/oracache/gen/replication/v1"
@@ -40,7 +41,10 @@ type cacheServer struct {
 	n *Node
 }
 
-func getRoute(ctx context.Context) (*spb.Route, error) {
+func (s *cacheServer) getRoute(ctx context.Context) (*spb.Route, error) {
+	if !s.n.cfg.BucketRouting {
+		return nil, nil
+	}
 	values := metadata.ValueFromIncomingContext(ctx, "oracache-route-bin")
 	if len(values) == 0 {
 		return nil, nil
@@ -53,18 +57,18 @@ func getRoute(ctx context.Context) (*spb.Route, error) {
 }
 
 func (s *cacheServer) Get(ctx context.Context, r *pb.GetRequest) (*pb.GetResponse, error) {
-	route, err := getRoute(ctx)
+	route, err := s.getRoute(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if route == nil {
-		return s.CacheGatewayServer.Get(ctx, r)
+		return s.n.inst.GetBorrowed(ctx, r)
 	}
 	res, err := s.n.inst.ReadBucket(ctx, &spb.Query{Route: route, Request: &spb.Query_Get{Get: r}})
 	return res.GetGet(), err
 }
 func (s *cacheServer) Put(ctx context.Context, r *pb.PutRequest) (*pb.PutResponse, error) {
-	route, err := getRoute(ctx)
+	route, err := s.getRoute(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -75,7 +79,7 @@ func (s *cacheServer) Put(ctx context.Context, r *pb.PutRequest) (*pb.PutRespons
 	return res.GetPut(), err
 }
 func (s *cacheServer) Delete(ctx context.Context, r *pb.DeleteRequest) (*pb.DeleteResponse, error) {
-	route, err := getRoute(ctx)
+	route, err := s.getRoute(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -108,7 +112,7 @@ func (s *transferServer) Apply(ctx context.Context, c *spb.Control) (*spb.Result
 	return s.n.inst.ApplyBucket(ctx, &spb.Command{Request: &spb.Command_Control{Control: c}})
 }
 
-// The sender is single-threaded. Advance the scan even on a failed delivery
+// One dispatcher owns the cursor. Advance the scan even on a failed delivery
 // so a paused bucket cannot stall the other streams.
 type bucketSource struct {
 	*Node
@@ -116,9 +120,9 @@ type bucketSource struct {
 }
 
 func (s *bucketSource) Refresh() { s.agent.Refresh() }
-func (s *bucketSource) Next(ctx context.Context) (*rpb.ReplicateRequest, []string, func(context.Context) error, error) {
+func (s *bucketSource) Next(ctx context.Context, skip [partition.DefaultCount]byte) (*rpb.ReplicateRequest, []string, func(context.Context) error, error) {
 	target := s.cfg.Replication.TargetRegions[0]
-	pending, err := s.inst.ReadBucket(ctx, &spb.Query{Request: &spb.Query_Pending{Pending: &spb.Pending{Region: target, StartBucket: s.cursor}}})
+	pending, err := s.inst.ReadBucket(ctx, &spb.Query{Request: &spb.Query_Pending{Pending: &spb.Pending{Region: target, StartBucket: s.cursor, Excluded: skip[:]}}})
 	if err != nil || pending.Pending == nil {
 		return nil, nil, nil, err
 	}
@@ -143,7 +147,9 @@ func (s *bucketSource) Next(ctx context.Context) (*rpb.ReplicateRequest, []strin
 	req := &rpb.ReplicateRequest{SourceRegion: s.cfg.Region, TargetRegion: target, ShardId: s.cfg.ShardID, StreamId: s.cfg.GroupID, Batch: pending.Pending, Destination: route}
 	ack := func(ctx context.Context) error {
 		a := &spb.Ack{Bucket: id, Region: target, FirstSequence: first.Sequence, Sequence: last.Sequence}
+		start := time.Now()
 		_, err := s.inst.ApplyBucket(ctx, &spb.Command{Route: pending.Source, Request: &spb.Command_Ack{Ack: a}})
+		s.observeBucket("ack", time.Since(start), err == nil)
 		return err
 	}
 	return req, s.replicationTargets(target, dest), ack, nil

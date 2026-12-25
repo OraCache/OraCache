@@ -28,6 +28,7 @@ import (
 	replicationv1 "github.com/OraCache/oracache/gen/replication/v1"
 	bpb "github.com/OraCache/oracache/gen/sharding/v1"
 	spb "github.com/OraCache/oracache/gen/shardraft/v1"
+	"github.com/OraCache/oracache/internal/bidi"
 	"github.com/OraCache/oracache/internal/cpagent"
 	"github.com/OraCache/oracache/internal/cpconfig"
 	"github.com/OraCache/oracache/internal/cpmetrics"
@@ -55,6 +56,7 @@ type Peer struct {
 }
 
 type Config struct {
+	Bidi     bool // expose the internal Gateway stream on the storage listener
 	NodeID   string
 	Region   string
 	ShardID  uint32
@@ -63,6 +65,8 @@ type Config struct {
 	Peers    []Peer
 	Join     bool               // Peers are seeds; start empty and wait for AddLearner.
 	ReadMode shardraft.ReadMode // zero value: Linearizable
+
+	BoundedReplication bool
 
 	// Listen addresses; ignored when the matching Listener is supplied.
 	GRPCAddr     string
@@ -80,6 +84,9 @@ type Config struct {
 	Store       store.Config
 	Replication replication.Config
 	Idempotency IdempotencyConfig
+	// Bucket routing only. Zero selects serial sending and the default byte limit.
+	ReplicationParallelism int
+	BucketOutboxBytesLimit int
 	// An operator-pinned Store checkpoint for the sole voter of a new group.
 	BootstrapSnapshot       string
 	BootstrapSnapshotSHA256 string
@@ -87,12 +94,17 @@ type Config struct {
 	BootstrapManifest   string
 	BootstrapGeneration string
 	TTL                 time.Duration
+	TTLBufferCapacity   int // distinct read observations; zero uses ttl.DefaultBufferCapacity
 
 	// Zero values select shardraft defaults.
 	TickInterval        time.Duration
 	ElectionTicks       int
 	RequestTimeout      time.Duration
+	MaxPending          int
 	SnapshotEntries     uint64
+	CompactEntries      uint64
+	RetainEntries       *uint64
+	StreamRecovery      bool
 	MaxRaftWireBytes    int64
 	SnapshotSendTimeout time.Duration
 
@@ -119,6 +131,7 @@ type Node struct {
 		Close()
 	}
 	bucketPending           atomic.Int64
+	observeBucket           func(string, time.Duration, bool)
 	ttlBatcher              *ttl.Batcher
 	ttlExpirer              *ttl.Expirer
 	reads                   *ttl.Buffer
@@ -128,14 +141,26 @@ type Node struct {
 // New validates the configuration, binds the listeners and builds the store and
 // the Raft instance. It starts no goroutines; call Run.
 func New(cfg Config) (*Node, error) {
+	if cfg.ReplicationParallelism < 0 || cfg.ReplicationParallelism > int(partition.DefaultCount) {
+		return nil, fmt.Errorf("node: replication parallelism must be between 0 and %d", partition.DefaultCount)
+	}
+	if cfg.BucketOutboxBytesLimit < 0 || cfg.BucketOutboxBytesLimit > sharding.MaxBucketOutboxBytes {
+		return nil, fmt.Errorf("node: bucket outbox byte limit must be between 0 and %d", sharding.MaxBucketOutboxBytes)
+	}
+	if cfg.TTLBufferCapacity < 0 {
+		return nil, errors.New("node: TTL buffer capacity must be nonnegative")
+	}
+	if cfg.TTLBufferCapacity == 0 {
+		cfg.TTLBufferCapacity = ttl.DefaultBufferCapacity
+	}
 	if cfg.NodeID == "" || cfg.Region == "" || cfg.GroupID == "" {
 		return nil, errors.New("node: node ID, region and group ID are required")
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	if cfg.CPAddr != "" && cfg.ReadMode != shardraft.Linearizable {
-		return nil, errors.New("node: Control Plane integration requires linearizable reads")
+	if cfg.CPAddr != "" && cfg.ReadMode != shardraft.Linearizable && cfg.ReadMode != shardraft.LeaderLocal {
+		return nil, errors.New("node: Control Plane integration requires leader reads")
 	}
 	if len(cfg.Replication.TargetRegions) != 0 && cfg.CPAddr == "" {
 		return nil, errors.New("node: outgoing replication requires Control Plane discovery")
@@ -222,7 +247,7 @@ func New(cfg Config) (*Node, error) {
 			return nil, fmt.Errorf("node: restore bootstrap snapshot: %w", err)
 		}
 	}
-	n.httpCli = &http.Client{Timeout: max(2*time.Second, cfg.SnapshotSendTimeout)}
+	n.httpCli = &http.Client{Timeout: 2 * time.Second}
 	transport, err := shardraft.NewHTTPTransport(addrs, n.httpCli)
 	if err != nil {
 		return nil, err
@@ -231,27 +256,32 @@ func New(cfg Config) (*Node, error) {
 	metrics.RegisterProcessCollectors()
 	raftMetrics := newRaftMetrics(metrics.Prometheus(), n)
 	observe := registerIdempotencyMetrics(metrics.Prometheus())
+	n.reads = ttl.NewBuffer(cfg.TTLBufferCapacity)
+	registerTTLBufferMetrics(metrics.Prometheus(), n.reads)
 	var machine shardraft.StateMachine
 	if cfg.BucketRouting {
 		n.cfg.Idempotency.MaxBytes = registryBytes
-		n.reads = ttl.NewBuffer(ttl.DefaultBufferCapacity)
-		buckets := sharding.NewMachine(n.store, n.identity(), rc.OutboxLimit, &n.bucketPending)
-		buckets.Bind(n.reads, observe)
+		buckets := sharding.NewMachineWithBucketLimit(n.store, n.identity(), rc.OutboxLimit, cfg.BucketOutboxBytesLimit, &n.bucketPending)
+		buckets.Bind(n.reads, observe, registerOutboxMetrics(metrics.Prometheus(), n))
 		machine = buckets
 	} else {
-		n.fixed = NewStateMachine(n.store, replState)
+		n.fixed = newStateMachine(n.store, replState, n.reads)
 		n.fixed.observeIdempotency = observe
 		if cfg.MaxRaftWireBytes > 0 {
 			n.fixed.snapshotLimit = uint64(cfg.MaxRaftWireBytes)
 		}
-		n.reads, machine = n.fixed.reads, n.fixed
+		machine = n.fixed
+		registerOutboxMetrics(metrics.Prometheus(), n)
 	}
-	registerOutboxMetrics(metrics.Prometheus(), n)
 	n.inst, err = shardraft.NewInstance(shardraft.Config{
-		RegionID: cfg.Region, ShardID: cfg.ShardID, GroupID: cfg.GroupID,
+		BoundedReplication: cfg.BoundedReplication,
+		RegionID:           cfg.Region, ShardID: cfg.ShardID, GroupID: cfg.GroupID,
 		PeerID: cfg.PeerID, Peers: raftPeers, Join: cfg.Join, ReadMode: cfg.ReadMode,
+		MaxPending:   cfg.MaxPending,
 		TickInterval: cfg.TickInterval, ElectionTicks: cfg.ElectionTicks,
-		RequestTimeout: cfg.RequestTimeout, SnapshotEntries: cfg.SnapshotEntries, MaxWireBytes: cfg.MaxRaftWireBytes,
+		RequestTimeout: cfg.RequestTimeout, SnapshotEntries: cfg.SnapshotEntries,
+		CompactEntries: cfg.CompactEntries, RetainEntries: cfg.RetainEntries, StreamRecovery: cfg.StreamRecovery,
+		MaxWireBytes:      cfg.MaxRaftWireBytes,
 		IdempotencyPolicy: policy, IdempotencyBytes: registryBytes,
 		SnapshotOnBootstrap: bootstrap,
 		SnapshotSendTimeout: cfg.SnapshotSendTimeout,
@@ -348,15 +378,19 @@ func New(cfg Config) (*Node, error) {
 		}{n.inst.Status(), n.cfg.NodeID, n.store.Config(), n.cfg.Replication})
 	})
 	n.httpSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	cacheMetrics := cpmetrics.CacheRPCInterceptor(metrics.Prometheus())
 	n.grpcSrv = grpc.NewServer(grpc.MaxRecvMsgSize(16<<20), grpc.ChainUnaryInterceptor(
-		cpmetrics.CacheRPCInterceptor(metrics.Prometheus()), n.requireCacheRoute, n.identifyProtectedResult,
+		cacheMetrics, n.requireCacheRoute, n.identifyProtectedResult,
 	))
-	gateway := shardraft.GatewayServer(n.inst)
+	// Direct GET borrows immutable bytes until gRPC marshals the response.
+	gateway := &cacheServer{CacheGatewayServer: shardraft.GatewayServer(n.inst), n: n}
 	if cfg.BucketRouting {
 		bpb.RegisterBucketTransferServer(n.grpcSrv, &transferServer{n: n})
-		gateway = &cacheServer{CacheGatewayServer: gateway, n: n}
 	}
 	pb.RegisterCacheGatewayServer(n.grpcSrv, gateway)
+	if cfg.Bidi {
+		bidi.RegisterPipeServer(n.grpcSrv, &pipeServer{cache: gateway, intercept: n.cacheInterceptor(cacheMetrics)})
+	}
 	membershipv1.RegisterMembershipAdminServer(n.grpcSrv, &membershipServer{n: n})
 	spb.RegisterReadBatchServiceServer(n.grpcSrv, ttlReceiver)
 	if rc.SourceRegion != "" {
@@ -368,7 +402,10 @@ func New(cfg Config) (*Node, error) {
 	}
 	for _, target := range rc.TargetRegions {
 		if cfg.BucketRouting {
-			n.senders = append(n.senders, replication.NewBucketSender(&bucketSource{Node: n}, n.log))
+			sender := replication.NewBucketSender(&bucketSource{Node: n}, n.log)
+			sender.Parallelism = cfg.ReplicationParallelism
+			sender.ObserveDelivery = func(d time.Duration, ok bool) { n.observeBucket("delivery", d, ok) }
+			n.senders = append(n.senders, sender)
 			continue
 		}
 		sender, err := replication.NewSender(
