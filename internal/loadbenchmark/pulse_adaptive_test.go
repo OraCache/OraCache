@@ -12,8 +12,11 @@ func adaptiveSample(c *pulseCapacityController, successes, errors int, latency f
 
 func TestPulseAdaptiveRampsAndRespectsCeiling(t *testing.T) {
 	c := pulseCapacityController{limit: 8, ceiling: 64}
-	for _, n := range []int{100, 150, 225, 330, 490, 700} {
+	for _, n := range []int{100, 150, 225, 330, 490, 700, 1000} {
 		before := c.limit
+		if limit, _ := c.next(adaptiveSample(&c, n, 0, 10)); limit != before {
+			t.Fatalf("probe changed cap before two windows: %d → %d", before, limit)
+		}
 		limit, _ := c.next(adaptiveSample(&c, n, 0, 10))
 		if limit < before || limit > 64 {
 			t.Fatalf("invalid ramp %d → %d", before, limit)
@@ -33,36 +36,61 @@ func TestPulseAdaptiveFailureAndNoProgress(t *testing.T) {
 		t.Fatal("immediate rebound")
 	}
 	c = pulseCapacityController{limit: 32, ceiling: 128}
-	if n, _ := c.next(adaptiveSample(&c, 0, 0, 0)); n != 32 {
-		t.Fatal("one no-progress sample should not reduce")
+	for range 3 {
+		if n, _ := c.next(adaptiveSample(&c, 0, 0, 0)); n != 32 {
+			t.Fatal("brief no-progress sample should not reduce")
+		}
 	}
 	if n, r := c.next(adaptiveSample(&c, 0, 0, 0)); n != 16 || r != "backoff_no_progress" {
 		t.Fatalf("stalled feedback %d %q", n, r)
 	}
 }
 
-func TestPulseAdaptiveLatencyNeedsRepeatedPressure(t *testing.T) {
-	c := pulseCapacityController{limit: 32, ceiling: 192, previousRPS: 200, previousLatency: 10, haveBaseline: true}
-	if n, r := c.next(adaptiveSample(&c, 100, 0, 50)); n != 32 || r != "hold_latency_check" {
-		t.Fatalf("reacted to single spike %d %q", n, r)
+func TestPulseAdaptiveProbeRollbackDoesNotCascadeOnGlobalSpike(t *testing.T) {
+	// Stable 8 slots: 200 successes/s. Probe 12 slots: sustained lower
+	// goodput and much higher latency. Restore exactly 8, not 6 or 1.
+	c := pulseCapacityController{limit: 8, ceiling: 192}
+	c.next(adaptiveSample(&c, 100, 0, 10))
+	if n, r := c.next(adaptiveSample(&c, 100, 0, 10)); n != 12 || r != "probe_up" {
+		t.Fatalf("missing probe %d %q", n, r)
 	}
-	// Recovery should clear the pressure and permit throughput probing.
-	if n, r := c.next(adaptiveSample(&c, 160, 0, 10)); n != 48 || r != "probe_up" {
-		t.Fatalf("did not recover %d %q", n, r)
+	if n, r := c.next(adaptiveSample(&c, 50, 0, 60)); n != 12 || r != "hold_sampling" {
+		t.Fatalf("reacted to one window %d %q", n, r)
 	}
-	if n, _ := c.next(adaptiveSample(&c, 100, 0, 60)); n != 48 {
-		t.Fatal("reduced after single spike")
+	if n, r := c.next(adaptiveSample(&c, 50, 0, 60)); n != 8 || r != "rollback_probe" {
+		t.Fatalf("did not rollback to prior stable cap %d %q", n, r)
 	}
-	if n, r := c.next(adaptiveSample(&c, 100, 0, 60)); n != 24 || r != "backoff_latency" {
-		t.Fatalf("sustained spike not reduced %d %q", n, r)
-	}
-	for range 3 {
-		if n, _ := c.next(adaptiveSample(&c, 130, 0, 10)); n != 24 {
-			t.Fatal("oscillated immediately")
+	// Shared infrastructure continues to slow down at the same cap. This
+	// cannot establish a capacity regression, even with very high latency.
+	for i := range 10 {
+		n, r := c.next(adaptiveSample(&c, max(1, 50-i*5), 0, float64(100+i*100)))
+		if n < 8 {
+			t.Fatalf("global spike throttled below starting floor %d %q", n, r)
 		}
 	}
-	if n, r := c.next(adaptiveSample(&c, 120, 0, 10)); n != 36 || r != "probe_up" {
-		t.Fatalf("no re-probe following cooldown %d %q", n, r)
+}
+
+func TestPulseAdaptiveProbeKeepsThroughputGainAndReprobesPlateau(t *testing.T) {
+	c := pulseCapacityController{limit: 8, ceiling: 32}
+	c.next(adaptiveSample(&c, 100, 0, 10))
+	c.next(adaptiveSample(&c, 100, 0, 10))
+	// Latency rose greatly, but throughput also gained: no rollback.
+	c.next(adaptiveSample(&c, 150, 0, 90))
+	if n, r := c.next(adaptiveSample(&c, 150, 0, 90)); n != 18 || r != "probe_up" {
+		t.Fatalf("throttled productive capacity %d %q", n, r)
+	}
+	c.next(adaptiveSample(&c, 150, 0, 100))
+	if n, r := c.next(adaptiveSample(&c, 150, 0, 100)); n != 18 || r != "hold_plateau" {
+		t.Fatalf("plateau handling %d %q", n, r)
+	}
+	for range 2 {
+		if n, _ := c.next(adaptiveSample(&c, 150, 0, 100)); n != 18 {
+			t.Fatal("no plateau hold")
+		}
+	}
+	c.next(adaptiveSample(&c, 150, 0, 100))
+	if n, r := c.next(adaptiveSample(&c, 150, 0, 100)); n != 27 || r != "probe_up" {
+		t.Fatalf("permanent plateau cap %d %q", n, r)
 	}
 }
 
@@ -78,8 +106,17 @@ func TestPulseAdaptiveLaneBoundedCancellationAndMeasuredCounts(t *testing.T) {
 	}
 	l.release(10*time.Millisecond, false)
 	w := l.tick(500 * time.Millisecond)
-	if w.Success != 1 || w.Errors != 0 || w.PeakInFlight != 1 || w.InFlight != 0 || w.Limit != 1 || w.NextLimit != 2 || w.MeanLatencyMS != 10 {
+	if w.Success != 1 || w.Errors != 0 || w.PeakInFlight != 1 || w.InFlight != 0 || w.Limit != 1 || w.NextLimit != 1 || w.MeanLatencyMS != 10 {
 		t.Fatalf("wrong observations %#v", w)
+	}
+	// A second independent sample is required before increasing admission.
+	if !l.acquire(context.Background()) {
+		t.Fatal("first slot unavailable")
+	}
+	l.release(10*time.Millisecond, false)
+	w = l.tick(time.Second)
+	if w.NextLimit != 2 {
+		t.Fatalf("raised limit not observed %#v", w)
 	}
 	if !l.acquire(context.Background()) || !l.acquire(context.Background()) {
 		t.Fatal("raised capacity not usable")
@@ -99,7 +136,7 @@ func TestPulseAdaptiveLaneBoundedCancellationAndMeasuredCounts(t *testing.T) {
 	}
 	l.abandon()
 	l.release(30*time.Millisecond, true)
-	w = l.finish(time.Second)
+	w = l.finish(1500 * time.Millisecond)
 	if w.Success != 0 || w.Errors != 1 || w.InFlight != 0 || w.PeakInFlight != 2 || w.Limit != 2 || w.NextLimit != 2 || w.Reason != "drain" {
 		t.Fatalf("wrong drain %#v", w)
 	}

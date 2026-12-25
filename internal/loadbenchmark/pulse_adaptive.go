@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-const pulseAdaptivePolicy = "adaptive-capacity-v1"
+const pulseAdaptivePolicy = "adaptive-capacity-v2"
 
 // PulseAdaptiveWindow records a measured controller interval, including ramping
 // and the next admission limit. No offered RPS or omitted requests are inferred.
@@ -29,10 +29,27 @@ type PulseAdaptiveWindow struct {
 // not a nominal RPS target. Latency and no-progress observations guard against
 // queue inflation. A reduction never cancels admitted work.
 type pulseCapacityController struct {
-	limit, ceiling                         int
-	previousRPS, previousLatency           float64
-	cooldown, idleWindows, pressureWindows int
-	haveBaseline                           bool
+	limit, ceiling                            int
+	probeBase                                 int
+	baseRPS, baseLatency                      float64
+	cooldown                                  int
+	idleSeconds                               float64
+	sampleWindows, sampleSuccess              int
+	sampleSeconds, busySeconds, sampleLatency float64
+}
+
+func (c *pulseCapacityController) resetSample() {
+	c.sampleWindows, c.sampleSuccess = 0, 0
+	c.sampleSeconds, c.busySeconds, c.sampleLatency = 0, 0, 0
+}
+
+func (c *pulseCapacityController) backoff(reason string) (int, string) {
+	// Only explicit error pressure or sustained absence of completion can
+	// reduce below the known preceding probe cap. No request is canceled.
+	c.limit = max(1, c.limit/2)
+	c.probeBase, c.cooldown, c.idleSeconds = 0, 3, 0
+	c.resetSample()
+	return c.limit, reason
 }
 
 func (c *pulseCapacityController) next(w PulseAdaptiveWindow) (int, string) {
@@ -43,80 +60,66 @@ func (c *pulseCapacityController) next(w PulseAdaptiveWindow) (int, string) {
 	if seconds <= 0 {
 		return c.limit, "hold"
 	}
-	rps := float64(w.Success) / seconds
 	completed := w.Success + w.Errors
 	busy := w.MeanInFlight >= 0.65*float64(c.limit) || w.PeakInFlight >= c.limit
 	if completed == 0 && busy {
-		c.idleWindows++
+		c.idleSeconds += seconds
 	} else {
-		c.idleWindows = 0
+		c.idleSeconds = 0
 	}
-	priorRPS, priorLatency, baseline := c.previousRPS, c.previousLatency, c.haveBaseline
-	// Back off on actual failures, sustained lack of completions, or latency
-	// inflation without corresponding goodput. The absolute allowance avoids
-	// reacting to microsecond-scale jitter on local services.
-	failure := w.Errors > 0 && (float64(w.Errors)/float64(completed) >= 0.1 || w.Errors >= 2 && float64(w.Errors)/float64(completed) >= 0.01)
-	stalled := c.idleWindows >= 2
-	inflated := baseline && busy && w.Success > 0 && w.MeanLatencyMS > priorLatency*1.6+10 && rps < priorRPS*1.15
-	plateauPressure := baseline && busy && w.Success > 0 && rps < priorRPS*1.05 && w.MeanLatencyMS > priorLatency*1.15+3
-	if inflated || plateauPressure {
-		c.pressureWindows++
-	} else {
-		c.pressureWindows = 0
-		if w.Success > 0 {
-			c.previousRPS, c.previousLatency, c.haveBaseline = rps, w.MeanLatencyMS, true
-		}
+	if w.Errors > 0 && (float64(w.Errors)/float64(completed) >= 0.1 || w.Errors >= 2 && float64(w.Errors)/float64(completed) >= 0.01) {
+		return c.backoff("backoff_errors")
 	}
-	if failure || stalled || inflated && c.pressureWindows >= 2 {
-		c.limit = max(1, c.limit/2)
-		c.cooldown = 3
-		c.idleWindows = 0
-		c.pressureWindows = 0
-		c.haveBaseline = false
-		switch {
-		case failure:
-			return c.limit, "backoff_errors"
-		case stalled:
-			return c.limit, "backoff_no_progress"
-		default:
-			return c.limit, "backoff_latency"
-		}
-	}
-	if (inflated || plateauPressure) && c.pressureWindows == 1 {
-		return c.limit, "hold_latency_check"
+	if c.idleSeconds >= 2 {
+		return c.backoff("backoff_no_progress")
 	}
 	if c.cooldown > 0 {
 		c.cooldown--
-		if c.cooldown == 0 {
-			c.haveBaseline = false
-		}
 		return c.limit, "hold_after_backoff"
 	}
-	if w.Success == 0 || !busy {
+
+	// Compare at least two measured windows at one admission cap. A global
+	// latency change while the cap is unchanged is not evidence that reducing
+	// concurrency will help. Only a deliberate capacity probe can roll back.
+	c.sampleWindows++
+	c.sampleSeconds += seconds
+	c.sampleSuccess += w.Success
+	c.sampleLatency += float64(w.Success) * w.MeanLatencyMS
+	if busy {
+		c.busySeconds += seconds
+	}
+	if c.sampleWindows < 2 {
+		return c.limit, "hold_sampling"
+	}
+	if c.sampleSuccess == 0 || c.busySeconds < 0.5*c.sampleSeconds {
+		c.resetSample()
 		return c.limit, "hold_observing"
 	}
-	// A flat/declining goodput interval at busy slots suggests a throughput
-	// knee. Reduce moderately if latency rose; otherwise hold, then re-probe.
-	if baseline && rps < priorRPS*1.05 {
-		if plateauPressure && c.pressureWindows >= 2 {
-			c.limit = max(1, c.limit-max(1, c.limit/5))
-			c.cooldown = 3
-			c.pressureWindows = 0
-			c.haveBaseline = false
-			return c.limit, "backoff_plateau"
+	rps := float64(c.sampleSuccess) / c.sampleSeconds
+	latency := c.sampleLatency / float64(c.sampleSuccess)
+	c.resetSample()
+	if c.probeBase > 0 {
+		// An actual increase must substantially reduce successful goodput and
+		// inflate latency before it is rejected. Return to the preceding cap,
+		// never blindly halve from the current cap. Unrelated later jitter at
+		// that unchanged cap cannot trigger a second rollback.
+		if rps < c.baseRPS*0.85 && latency > c.baseLatency*1.6+10 {
+			c.limit = c.probeBase
+			c.probeBase = 0
+			c.cooldown = 2
+			return c.limit, "rollback_probe"
 		}
-		if c.limit == c.ceiling {
-			return c.limit, "at_ceiling"
+		plateau := rps < c.baseRPS*1.05
+		c.probeBase = 0
+		if plateau && c.limit < c.ceiling {
+			c.cooldown = 2
+			return c.limit, "hold_plateau"
 		}
-		// A finite hold is preferable to treating one flat sample as a permanent
-		// capacity limit. The next interval has no baseline and re-probes.
-		c.cooldown = 2
-		c.haveBaseline = false
-		return c.limit, "hold_plateau"
 	}
 	if c.limit == c.ceiling {
 		return c.limit, "at_ceiling"
 	}
+	c.probeBase, c.baseRPS, c.baseLatency = c.limit, rps, latency
 	c.limit = min(c.ceiling, c.limit+max(1, c.limit/2))
 	return c.limit, "probe_up"
 }

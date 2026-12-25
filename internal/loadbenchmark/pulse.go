@@ -540,10 +540,10 @@ func (s *Service) executePulse(ctx context.Context, cfg Settings, ids, uids []in
 			defer finishOffer()
 			if cfg.Pulse.Auto {
 				if readSlots > 0 {
-					readLane = newPulseAdaptiveLane(readSlots, 8)
+					readLane = newPulseAdaptiveLane(readSlots, 16)
 				}
 				if writeSlots > 0 {
-					writeLane = newPulseAdaptiveLane(writeSlots, 4)
+					writeLane = newPulseAdaptiveLane(writeSlots, 8)
 				}
 				s.mu.Lock()
 				rec.adaptive = &PulseAdaptiveResult{Policy: pulseAdaptivePolicy}

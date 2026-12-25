@@ -587,7 +587,7 @@ func TestAutomaticSaturationAdaptiveTelemetryReconciles(t *testing.T) {
 			windows        []PulseAdaptiveWindow
 			op             PulseOp
 			first, ceiling int
-		}{{p.Adaptive.Read, p.Read, 8, 192}, {p.Adaptive.Write, p.Write, 4, 64}} {
+		}{{p.Adaptive.Read, p.Read, 16, 192}, {p.Adaptive.Write, p.Write, 8, 64}} {
 			if len(lane.windows) < 2 || lane.windows[0].Limit != lane.first {
 				t.Fatalf("invalid initial lane %+v", lane.windows)
 			}
