@@ -191,6 +191,25 @@ func TestRegisterCapturedIndexAndCompactOnlyAfterSuccess(t *testing.T) {
 	}
 }
 
+func TestSnapshotIntervalConfig(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		interval uint64
+		want     uint64
+	}{
+		{"default", 0, 10000},
+		{"explicit interval", 1000, 1000},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{RegionID: "r", GroupID: "g", PeerID: 1, Peers: []Peer{{ID: 1}}, SnapshotEntries: tt.interval}
+			normalized, err := cfg.normalized()
+			if err != nil || normalized.SnapshotEntries != tt.want {
+				t.Fatalf("snapshot interval = %d, want %d, err=%v", normalized.SnapshotEntries, tt.want, err)
+			}
+		})
+	}
+}
+
 func TestCompactionConfig(t *testing.T) {
 	cfg := Config{RegionID: "r", GroupID: "g", PeerID: 1, Peers: []Peer{{ID: 1}}, CompactEntries: DefaultRetainEntries}
 	if _, err := cfg.normalized(); err == nil {
@@ -202,7 +221,7 @@ func TestCompactionConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	*cfg.RetainEntries = 1
-	if normalized.retained() != 0 || normalized.SnapshotEntries != 0 {
+	if normalized.retained() != 0 || normalized.SnapshotEntries != 0 || normalized.CompactEntries != cfg.CompactEntries {
 		t.Fatal("explicit zero retention or threshold mode lost")
 	}
 	cfg.SnapshotEntries = 1

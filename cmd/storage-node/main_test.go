@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"net"
 	"testing"
 
@@ -10,6 +11,28 @@ import (
 	"github.com/OraCache/oracache/internal/statestore"
 	"google.golang.org/grpc"
 )
+
+func TestReplicationParallelismFlag(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		args []string
+		want int
+	}{
+		{"default", nil, 8},
+		{"explicit zero", []string{"--replication-parallelism=0"}, 0},
+		{"explicit one", []string{"--replication-parallelism=1"}, 1},
+		{"explicit parallelism", []string{"--replication-parallelism=4"}, 4},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fs := flag.NewFlagSet("storage-node", flag.ContinueOnError)
+			var parallelism int
+			registerReplicationParallelism(fs, &parallelism)
+			if err := fs.Parse(tt.args); err != nil || parallelism != tt.want {
+				t.Fatalf("parallelism = %d, want %d, err=%v", parallelism, tt.want, err)
+			}
+		})
+	}
+}
 
 func startRoutingCP(t *testing.T, store statestore.Store) (*cpapi.Server, string) {
 	t.Helper()
