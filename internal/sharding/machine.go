@@ -99,7 +99,12 @@ func (m *machine) RaftConfig() string {
 
 // NewMachine binds the bucket protocol to the storage node's existing Store.
 // All live buckets share the node's memory budget, LRU and revision sequence.
-func NewMachine(data *store.Store, identity *spb.Group, limit, bucketBytes int, pending *atomic.Int64) *machine {
+func NewMachine(data *store.Store, identity *spb.Group, limit int, pending *atomic.Int64) *machine {
+	return NewMachineWithBucketLimit(data, identity, limit, 0, pending)
+}
+
+// NewMachineWithBucketLimit sets the replicated byte budget per bucket. Zero selects the default.
+func NewMachineWithBucketLimit(data *store.Store, identity *spb.Group, limit, bucketBytes int, pending *atomic.Int64) *machine {
 	if pending == nil {
 		pending = new(atomic.Int64)
 	}

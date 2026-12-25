@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/OraCache/oracache/internal/cpmetrics"
+	"github.com/OraCache/oracache/internal/ttl"
 	"github.com/OraCache/oracache/shardraft"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -99,6 +100,20 @@ func registerIdempotencyMetrics(reg prometheus.Registerer) func(string) {
 		counter.WithLabelValues(outcome)
 	}
 	return func(outcome string) { counter.WithLabelValues(outcome).Inc() }
+}
+
+func registerTTLBufferMetrics(reg prometheus.Registerer, b *ttl.Buffer) {
+	reg.MustRegister(
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "oracache_ttl_buffer_keys", Help: "Pending distinct read observations.",
+		}, func() float64 { v, _, _ := b.ObservationStats(); return float64(v) }),
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name: "oracache_ttl_buffer_dropped_total", Help: "Single read observations discarded or displaced at capacity.",
+		}, func() float64 { _, v, _ := b.ObservationStats(); return float64(v) }),
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Name: "oracache_ttl_buffer_refused_batches_total", Help: "Incoming read observation batches refused at capacity.",
+		}, func() float64 { _, _, v := b.ObservationStats(); return float64(v) }),
+	)
 }
 
 func registerOutboxMetrics(reg prometheus.Registerer, n *Node) func(string) {

@@ -51,6 +51,10 @@ var _ shardraft.StateMachine = (*StateMachine)(nil)
 
 // NewStateMachine wraps s. The store must be private to the Raft instance.
 func NewStateMachine(s *store.Store, replication *replication.State) *StateMachine {
+	return newStateMachine(s, replication, ttl.NewBuffer(ttl.DefaultBufferCapacity))
+}
+
+func newStateMachine(s *store.Store, replication *replication.State, reads *ttl.Buffer) *StateMachine {
 	pending := make(map[string]*atomic.Uint64)
 	paused := make(map[string]*atomic.Bool)
 	for _, target := range replication.Config().TargetRegions {
@@ -62,7 +66,7 @@ func NewStateMachine(s *store.Store, replication *replication.State) *StateMachi
 	return &StateMachine{s: s, replication: replication, outboxPending: pending, readPaused: paused,
 		readChanged: make(chan struct{}, 1),
 		snapshots:   make(map[string]preparedSnapshot), snapshotLimit: uint64(shardraft.DefaultMaxWireBytes),
-		reads: ttl.NewBuffer(ttl.DefaultBufferCapacity), observeIdempotency: func(string) {}}
+		reads: reads, observeIdempotency: func(string) {}}
 }
 
 func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOption) (*pb.GetResponse, error) {

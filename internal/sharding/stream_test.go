@@ -26,7 +26,7 @@ func streamPair(t *testing.T, cfg store.Config, limit int) (*machine, *machine) 
 		return NewMachine(data, &spb.Group{
 			GroupId: region + "0", ShardId: "0", Region: region, MasterRegion: "a",
 			TargetRegion: target, SourceGroupId: source,
-		}, limit, 0, nil)
+		}, limit, nil)
 	}
 	return newGroup("a", "b", ""), newGroup("b", "", "a0")
 }
@@ -326,7 +326,7 @@ func TestCheckpointWithoutOutboxAtOneByteLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := NewMachine(data, &spb.Group{GroupId: "a0", ShardId: "0", Region: "a", MasterRegion: "a"}, 0, 1, nil)
+	m := NewMachineWithBucketLimit(data, &spb.Group{GroupId: "a0", ShardId: "0", Region: "a", MasterRegion: "a"}, 0, 1, nil)
 	rev := putEvent(t, m, "k", []byte("value"))
 	m = roundTrip(t, m)
 	if got := m.data.Peek("k", 0); got.Status != store.GetHit || got.LatestRev != rev || string(got.Version.Data) != "value" {
@@ -347,8 +347,8 @@ func TestBucketOutboxLimitAppliesToCheckpoint(t *testing.T) {
 		return s
 	}
 	info := &spb.Group{GroupId: "a0", ShardId: "0", Region: "a", MasterRegion: "a", TargetRegion: "b"}
-	defaultLimit := NewMachine(data(), info, 100000, 0, nil)
-	configured := NewMachine(data(), info, 100000, 1<<20, nil)
+	defaultLimit := NewMachine(data(), info, 100000, nil)
+	configured := NewMachineWithBucketLimit(data(), info, 100000, 1<<20, nil)
 	if defaultLimit.RaftConfig() == configured.RaftConfig() {
 		t.Fatal("Raft peers could accept different admission limits")
 	}
@@ -371,7 +371,7 @@ func TestBucketOutboxLimitAppliesToCheckpoint(t *testing.T) {
 	if err := defaultLimit.Restore(checkpoint); err == nil {
 		t.Fatal("restored an oversized outbox")
 	}
-	restored := NewMachine(data(), info, 100000, 1<<20, nil)
+	restored := NewMachineWithBucketLimit(data(), info, 100000, 1<<20, nil)
 	if err := restored.Restore(checkpoint); err != nil || restored.pendingCount.Load() != 1 {
 		t.Fatal("larger outbox did not survive checkpoint restore", err)
 	}

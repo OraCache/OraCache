@@ -109,7 +109,7 @@ func startWithLimits(parent context.Context, cfg Config, storage store.Config, o
 			} else {
 				info.TargetRegion = secondary
 			}
-			m := NewMachine(data, info, outboxLimit, 0, nil)
+			m := NewMachine(data, info, outboxLimit, nil)
 			n, err := shardraft.NewInstance(shardraft.Config{
 				GroupID: group, RegionID: region, ShardID: uint32(id), PeerID: 1,
 				Peers: []shardraft.Peer{{ID: 1}}, TickInterval: 5 * time.Millisecond, Logger: logger,

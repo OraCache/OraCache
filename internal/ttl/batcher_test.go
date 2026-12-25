@@ -201,6 +201,9 @@ func TestBatcherFullBufferStillAdmitsReadsForReadyOwners(t *testing.T) {
 	if !buf.Record("busy-next", 5) || !buf.Record("ready", 6) {
 		t.Fatal("full buffer rejected a newer observation of an existing key")
 	}
+	if keys, dropped, refused := buf.ObservationStats(); keys != 2 || dropped != 2 || refused != 0 {
+		t.Fatalf("after rejecting one observation and displacing another: keys=%d dropped=%d refused=%d", keys, dropped, refused)
+	}
 
 	// Once resolved, the same group may still be busy with its first RPC.
 	pending := map[uint32]*delivery{0: {}}

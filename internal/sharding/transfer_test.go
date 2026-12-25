@@ -32,7 +32,7 @@ func transferPair(t *testing.T, cfg store.Config, limit int) (*machine, *machine
 		if err != nil {
 			t.Fatal(err)
 		}
-		return NewMachine(data, &spb.Group{GroupId: "a" + shard, ShardId: shard, Region: "a", MasterRegion: "a", TargetRegion: "b"}, limit, 0, nil)
+		return NewMachine(data, &spb.Group{GroupId: "a" + shard, ShardId: shard, Region: "a", MasterRegion: "a", TargetRegion: "b"}, limit, nil)
 	}
 	src, dst := group("1"), group("2")
 	src.slots[0] = slot{epoch: 1, live: src.emptyBucket()}
@@ -108,7 +108,7 @@ func TestMemoryNetworkRejectsIncompatibleVoters(t *testing.T) {
 		}
 		n, err := shardraft.NewInstance(shardraft.Config{
 			RegionID: "a", GroupID: identity.GroupId, PeerID: id, Peers: []shardraft.Peer{{ID: 1}, {ID: 2}}, MaxWireBytes: wire,
-		}, NewMachine(data, identity, outbox, 0, nil), network)
+		}, NewMachine(data, identity, outbox, nil), network)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -668,7 +668,7 @@ func TestCheckpointCapacityCheckedBeforeBootstrap(t *testing.T) {
 			}
 			n, err := shardraft.NewInstance(shardraft.Config{
 				RegionID: "a", GroupID: "a0", PeerID: 1, Peers: []shardraft.Peer{{ID: 1}}, MaxWireBytes: tc.wire,
-			}, NewMachine(data, info, 121, 0, nil), shardraft.NewMemoryNetwork())
+			}, NewMachine(data, info, 121, nil), shardraft.NewMemoryNetwork())
 			if n != nil {
 				n.Close()
 			}
