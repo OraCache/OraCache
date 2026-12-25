@@ -9,6 +9,7 @@ import (
 	"time"
 
 	pb "github.com/OraCache/oracache/gen/replication/v1"
+	"github.com/OraCache/oracache/internal/partition"
 	"github.com/OraCache/oracache/shardraft"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -17,14 +18,17 @@ import (
 )
 
 // BucketSource reads a contiguous batch through Raft and returns its
-// owner-fenced ACK. Destination addresses come from the target region's map.
+// owner-fenced ACK. Next excludes nonzero bucket indices before copying events.
 type BucketSource interface {
 	Status() shardraft.Status
-	Next(context.Context) (*pb.ReplicateRequest, []string, func(context.Context) error, error)
+	Next(context.Context, [partition.DefaultCount]byte) (*pb.ReplicateRequest, []string, func(context.Context) error, error)
 	Refresh()
 }
 
 type BucketSender struct {
+	Parallelism     int // Zero preserves serial delivery.
+	ObserveDelivery func(time.Duration, bool)
+
 	source  BucketSource
 	logger  *slog.Logger
 	mu      sync.Mutex
@@ -102,24 +106,22 @@ func (s *BucketSender) active() bool {
 	return st.Running && st.Ready && st.Role == "StateLeader"
 }
 
-func (s *BucketSender) deliver(ctx context.Context, req *pb.ReplicateRequest, addresses []string) bool {
+func (s *BucketSender) deliver(ctx context.Context, req *pb.ReplicateRequest, clients []pb.ReplicationServiceClient) bool {
 	events := req.Batch.GetEvents()
-	if len(events) == 0 {
-		return false
-	}
 	id := events[len(events)-1].Sequence
-	clients, err := s.clientsFor(req.Destination.GetGroupId(), addresses)
-	if err != nil {
-		return false
-	}
 	for _, client := range clients {
 		if !s.active() || ctx.Err() != nil {
 			return false
 		}
 		attempt, cancel := context.WithTimeout(ctx, time.Second)
+		start := time.Now()
 		response, err := client.Replicate(attempt, req)
 		cancel()
-		if err == nil && response.GetAppliedId() >= id {
+		ok := err == nil && response.GetAppliedId() >= id
+		if s.ObserveDelivery != nil {
+			s.ObserveDelivery(time.Since(start), ok)
+		}
+		if ok {
 			return true
 		}
 		if status.Code(err) == codes.FailedPrecondition && status.Convert(err).Message() == "STALE_ROUTE" {
@@ -134,22 +136,60 @@ func (s *BucketSender) deliver(ctx context.Context, req *pb.ReplicateRequest, ad
 }
 
 func (s *BucketSender) Run(ctx context.Context) {
+	limit := max(1, s.Parallelism)
+	type completion struct {
+		id uint32
+		ok bool
+	}
+	done := make(chan completion, limit)
+	var skip [partition.DefaultCount]byte
+	const busy, retry = 1, 2
+	var workers sync.WaitGroup
+	defer workers.Wait()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
+	active := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			for id, state := range skip {
+				if state == retry {
+					skip[id] = 0
+				}
+			}
+		case result := <-done:
+			active--
+			skip[result.id] = 0
+			if !result.ok {
+				skip[result.id] = retry
+			}
 		}
-		for s.active() && ctx.Err() == nil {
-			req, addresses, ack, err := s.source.Next(ctx)
-			if err != nil || req == nil || !s.deliver(ctx, req, addresses) {
+		for active < limit && ctx.Err() == nil && s.active() {
+			req, addresses, ack, err := s.source.Next(ctx, skip)
+			if err != nil || req == nil || len(req.Batch.GetEvents()) == 0 {
 				break
 			}
-			if err := ack(ctx); err != nil {
+			id := partition.Of(req.Batch.Events[0].Key, partition.DefaultCount)
+			if skip[id] != 0 {
 				break
 			}
+			clients, err := s.clientsFor(req.Destination.GetGroupId(), addresses)
+			if err != nil {
+				break
+			}
+			send := func() bool { return s.deliver(ctx, req, clients) && ack(ctx) == nil }
+			if limit == 1 {
+				if !send() {
+					break
+				}
+				continue
+			}
+			// Reserve the bucket through the source Raft ACK, not just delivery.
+			skip[id] = busy
+			active++
+			workers.Go(func() { done <- completion{id, send()} })
 		}
 	}
 }

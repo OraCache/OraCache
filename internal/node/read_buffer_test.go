@@ -2,13 +2,82 @@ package node
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	spb "github.com/OraCache/oracache/gen/shardraft/v1"
 	"github.com/OraCache/oracache/internal/ttl"
 )
+
+func TestConfiguredReadBufferMetrics(t *testing.T) {
+	for name, buckets := range map[string]bool{"fixed": false, "buckets": true} {
+		t.Run(name, func(t *testing.T) {
+			n, err := New(Config{
+				NodeID: "a-1", Region: "a", GroupID: "a/0/1", PeerID: 1,
+				Peers:    []Peer{{ID: 1, NodeID: "a-1", ClientAddr: "127.0.0.1:8001", RaftURL: "http://127.0.0.1:8002/raft"}},
+				GRPCAddr: "127.0.0.1:0", RaftAddr: "127.0.0.1:0", BucketRouting: buckets,
+				TTLBufferCapacity: 1, MaxPending: 2,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(n.Close)
+			if !n.reads.Record("a", 1) || !n.reads.Record("a", 2) || n.reads.Record("b", 1) {
+				t.Fatal("expected one distinct key and one dropped observation")
+			}
+			if n.reads.RecordBatch([]ttl.ReadEvent{{Key: "a", ObservedRev: 3}, {Key: "b", ObservedRev: 1}}) {
+				t.Fatal("full buffer accepted a batch containing a new key")
+			}
+			scrape := func(wantKeys string) {
+				t.Helper()
+				r := httptest.NewRecorder()
+				n.httpSrv.Handler.ServeHTTP(r, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+				if r.Code != http.StatusOK {
+					t.Fatalf("scrape: %d %s", r.Code, r.Body)
+				}
+				body := r.Body.String()
+				for _, want := range []string{"oracache_ttl_buffer_keys " + wantKeys, "oracache_ttl_buffer_dropped_total 1", "oracache_ttl_buffer_refused_batches_total 1"} {
+					if !strings.Contains(body, "\n"+want+"\n") {
+						t.Errorf("missing metric %q", want)
+					}
+				}
+			}
+			scrape("1")
+			if got := n.reads.Drain(2); !reflect.DeepEqual(got, []ttl.ReadEvent{{Key: "a", ObservedRev: 2}}) {
+				t.Fatalf("refused batch changed the buffer: %+v", got)
+			}
+			scrape("0")
+		})
+	}
+}
+
+func TestNodeRejectsNegativeLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  func(*Config)
+	}{
+		{"ttl-buffer-capacity", func(c *Config) { c.TTLBufferCapacity = -1 }},
+		{"raft-max-pending", func(c *Config) { c.MaxPending = -1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{
+				NodeID: "a-1", Region: "a", GroupID: "a/0/1", PeerID: 1,
+				Peers:    []Peer{{ID: 1, NodeID: "a-1", ClientAddr: "127.0.0.1:8001", RaftURL: "http://127.0.0.1:8002/raft"}},
+				GRPCAddr: "127.0.0.1:0", RaftAddr: "127.0.0.1:0",
+			}
+			tc.set(&cfg)
+			n, err := New(cfg)
+			if err == nil {
+				n.Close()
+				t.Fatalf("accepted negative %s", tc.name)
+			}
+		})
+	}
+}
 
 func TestDelayedReadReportPreservesRecreatedKeyTouch(t *testing.T) {
 	ctx := context.Background()

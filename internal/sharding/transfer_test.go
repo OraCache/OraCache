@@ -527,17 +527,35 @@ func TestBucketOutboxByteLimit(t *testing.T) {
 	}
 	s := src.slots[0].live.stream
 	overhead := pendingSize(s.Pending[0]) - len(s.Pending[0].Data)
-	available := outboxBytes - proto.Size(s) - overhead
+	available := DefaultBucketOutboxBytes - proto.Size(s) - overhead
 	if _, err := src.ApplyBucket(write(tr.From, make([]byte, available+1))); !errors.Is(err, waitForOutbox) || s.Sequence != 51 {
 		t.Fatalf("over limit: sequence=%d err=%v", s.Sequence, err)
 	}
 	apply(t, src, write(tr.From, make([]byte, available)))
-	if proto.Size(s) != outboxBytes {
+	if proto.Size(s) != DefaultBucketOutboxBytes {
 		t.Fatal("expected a full bucket outbox")
 	}
 	acknowledge(t, src, keyIn(0), 1, s.Sequence)
 	if len(s.Pending) != 0 || src.slots[0].live.pendingBytes != 0 {
 		t.Fatal("batch ACK did not release all bytes")
+	}
+}
+
+func TestImportTailRespectsDestinationOutboxBudget(t *testing.T) {
+	src, dst, tr := testMachines(t)
+	dst.bucketBytes = 128
+	step(t, dst, tr, spb.Control_IMPORT, step(t, src, tr, spb.Control_BEGIN, nil).Journal)
+	for range 2 {
+		apply(t, src, write(tr.From, make([]byte, dst.bucketBytes/2)))
+	}
+	batch, err := src.tail(tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = dst.ApplyBucket(controlCommand(tr, spb.Control_IMPORT, batch.Journal, 0))
+	dst = roundTrip(t, dst)
+	if status.Code(err) != codes.ResourceExhausted || dst.applied != 1 {
+		t.Fatalf("expected only the fitting prefix to apply, position=%d: %v", dst.applied, err)
 	}
 }
 

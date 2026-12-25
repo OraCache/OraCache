@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"strconv"
+	"time"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
 	rpb "github.com/OraCache/oracache/gen/replication/v1"
@@ -111,7 +112,7 @@ func (s *transferServer) Apply(ctx context.Context, c *spb.Control) (*spb.Result
 	return s.n.inst.ApplyBucket(ctx, &spb.Command{Request: &spb.Command_Control{Control: c}})
 }
 
-// The sender is single-threaded. Advance the scan even on a failed delivery
+// One dispatcher owns the cursor. Advance the scan even on a failed delivery
 // so a paused bucket cannot stall the other streams.
 type bucketSource struct {
 	*Node
@@ -119,9 +120,9 @@ type bucketSource struct {
 }
 
 func (s *bucketSource) Refresh() { s.agent.Refresh() }
-func (s *bucketSource) Next(ctx context.Context) (*rpb.ReplicateRequest, []string, func(context.Context) error, error) {
+func (s *bucketSource) Next(ctx context.Context, skip [partition.DefaultCount]byte) (*rpb.ReplicateRequest, []string, func(context.Context) error, error) {
 	target := s.cfg.Replication.TargetRegions[0]
-	pending, err := s.inst.ReadBucket(ctx, &spb.Query{Request: &spb.Query_Pending{Pending: &spb.Pending{Region: target, StartBucket: s.cursor}}})
+	pending, err := s.inst.ReadBucket(ctx, &spb.Query{Request: &spb.Query_Pending{Pending: &spb.Pending{Region: target, StartBucket: s.cursor, Excluded: skip[:]}}})
 	if err != nil || pending.Pending == nil {
 		return nil, nil, nil, err
 	}
@@ -146,7 +147,9 @@ func (s *bucketSource) Next(ctx context.Context) (*rpb.ReplicateRequest, []strin
 	req := &rpb.ReplicateRequest{SourceRegion: s.cfg.Region, TargetRegion: target, ShardId: s.cfg.ShardID, StreamId: s.cfg.GroupID, Batch: pending.Pending, Destination: route}
 	ack := func(ctx context.Context) error {
 		a := &spb.Ack{Bucket: id, Region: target, FirstSequence: first.Sequence, Sequence: last.Sequence}
+		start := time.Now()
 		_, err := s.inst.ApplyBucket(ctx, &spb.Command{Route: pending.Source, Request: &spb.Command_Ack{Ack: a}})
+		s.observeBucket("ack", time.Since(start), err == nil)
 		return err
 	}
 	return req, s.replicationTargets(target, dest), ack, nil
