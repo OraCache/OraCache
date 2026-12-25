@@ -63,13 +63,16 @@ export function expectedConsoleFixture():ExpectedTopology {
 
 // Local offline fixtures read the same checked-in default sources. The live
 // suite instead uses docker compose config's resolved environment projection.
+export function storageAnchorFlags(compose:string):string[][] {
+  const storage=(compose.split(/^services:/m)[0]??'').split(/(?=^x-[\w-]+:)/m).filter(block=>/^[ \t]+- \/storage-node[ \t]*$/m.test(block));
+  return storage.map(block=>[...block.matchAll(/^[ \t]+- (--(?:region|replication-target-region|replication-source-region)=[\w.-]+)[ \t]*$/gm)].map(m=>m[1]!));
+}
 export function defaultFixtureProjection():FixtureProjection {
   const overlay=readFileSync(new URL('../../compose.console.yaml',import.meta.url),'utf8');
   const endpointsText=overlay.match(/^\s+CONSOLE_REGIONS:\s*'\$\{ORACACHE_CONSOLE_REGIONS:-(\[.*\])\}'\s*$/m)?.[1];
   assert(endpointsText,'default console endpoint list could not be located');
   const compose=readFileSync(new URL('../../compose.replication.yaml',import.meta.url),'utf8');
-  const storage=(compose.split(/^services:/m)[0]??'').split(/(?=^x-[\w-]+:)/m).filter(block=>/^[ \t]+- \/storage-node[ \t]*$/m.test(block));
-  const storageFlags=storage.map(block=>[...block.matchAll(/^[ \t]+- (--(?:region|replication-target-region|replication-source-region)=[\w.-]+)[ \t]*$/gm)].map(m=>m[1]!));
+  const storageFlags=storageAnchorFlags(compose);
   return {configPath:fileURLToPath(new URL('../../configs/cp-replication-compose.json',import.meta.url)),endpoints:JSON.parse(endpointsText!),storageFlags};
 }
 

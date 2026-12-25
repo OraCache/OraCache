@@ -1,6 +1,7 @@
 import {expect,test} from '@playwright/test';
 import {fileURLToPath} from 'node:url';
-import {defaultFixtureProjection,deriveExpectedTopology,expectFixtureMap,expectFixtureOutbox,inspectMap,readCP,topologyProblems,type MapObservation,type ExpectedTopology} from './console-topology-fixture';
+import {readFileSync} from 'node:fs';
+import {defaultFixtureProjection,deriveExpectedTopology,expectFixtureMap,expectFixtureOutbox,inspectMap,readCP,storageAnchorFlags,topologyProblems,type MapObservation,type ExpectedTopology} from './console-topology-fixture';
 
 const projection=defaultFixtureProjection();
 const cp=readCP(projection.configPath);
@@ -47,8 +48,11 @@ test('independent expectation rejects missing/extra/duplicate regions, duplicate
 
 test('variant expectations support two-region sharding and three mapped regions without changing region identities',()=>{
   const sharding=readCP(fileURLToPath(new URL('../../configs/cp-sharding-compose.json',import.meta.url)));
-  // Two-region sharding inherits A/B replication but has two partitions and no C.
-  const shardingProjection={endpoints:projection.endpoints,storageFlags:projection.storageFlags.filter(f=>!f.includes('--region=region-c')).map(f=>f.filter(flag=>flag!=='--replication-target-region=region-c'))};
+  // The actual sharding overlay replaces the A senders, adds shard-1 B
+  // receivers, keeps the shard-0 B receiver and disables the C services.
+  const overlay=readFileSync(new URL('../../compose.sharding.yaml',import.meta.url),'utf8');
+  for(const service of ['api-gateway-c','c-1','c-2','c-3'])expect(overlay).toContain(`${service}: {profiles: [unused]}`);
+  const shardingProjection={endpoints:projection.endpoints,storageFlags:[...storageAnchorFlags(overlay),...projection.storageFlags.filter(f=>f.includes('--region=region-b'))]};
   const two=deriveExpectedTopology(sharding,shardingProjection);
   expect(two.mapped).toEqual(['region-a','region-b']);expect(two.unmapped).toEqual([]);
   expect(two.outboxPaths).toEqual(['region-a → region-b · P0','region-a → region-b · P1']);
