@@ -1,10 +1,38 @@
 import {test, expect, type Page, type TestInfo} from '@playwright/test';
 import type {Run} from '../src/benchmark';
-import {writeFile,mkdir} from 'node:fs/promises';
+import {writeFile,mkdir,mkdtemp} from 'node:fs/promises';
+import {fileURLToPath} from 'node:url';
 import {join} from 'node:path';
 
 const enabled=process.env.CONSOLE_MANAGED_DEFENSE==='1';
 const capture=process.env.CONSOLE_DEFENSE_OUTPUT;
+// A real walkthrough appends up to four runs to an eight-record ring. Save
+// each existing full record, not the summary list, before the first POST.
+async function preserveJournal(page:Page,info:TestInfo) {
+  const list=async()=>{
+    const response=await page.request.get('/api/v1/benchmark/runs/history');
+    expect(response.ok()).toBe(true);
+    const records=await response.json() as {id:string}[];
+    const ids=records.map(record=>record.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    for(const id of ids)expect(id).toMatch(/^[a-f0-9]{32}$/);
+    return ids;
+  };
+  const ids=await list(); if(!ids.length)return;
+  const parent=fileURLToPath(new URL('../../.console-state/profile-stand-manager/exports/',import.meta.url));
+  await mkdir(parent,{recursive:true,mode:0o700});
+  const folder=await mkdtemp(join(parent,'before-defense-'));
+  for(const id of ids){
+    const response=await page.request.get('/api/v1/benchmark/runs/'+id);
+    expect(response.ok()).toBe(true);
+    const raw=await response.body(),record=JSON.parse(raw.toString('utf8')) as Run;
+    expect(record.id).toBe(id); expect(['done','cancelled','error']).toContain(record.state);
+    await writeFile(join(folder,id+'.json'),raw,{mode:0o600,flag:'wx'});
+  }
+  expect(await list()).toEqual(ids);
+  await writeFile(join(folder,'index.json'),JSON.stringify({ids},null,2),{mode:0o600,flag:'wx'});
+  info.annotations.push({type:'preserved-journal',description:`${ids.length} complete records: ${folder}`});
+}
 async function shot(page:Page,name:string) {
   if(!capture) return;
   await mkdir(capture,{recursive:true});
@@ -40,6 +68,7 @@ test('defense walkthrough: compare a profile, configure nodes, stress the cache 
   test.setTimeout(180000);
   const status=await (await page.request.get('/api/v1/demo-stand/status')).json();
   expect(status.state).toBe('running');expect(status.busy).toBe(false);expect(status.run_active).toBe(false);
+  await preserveJournal(page,info);
   await page.addInitScript(()=>{localStorage.setItem('oracache-language','ru');localStorage.setItem('oracache-theme','dark')});
   await page.goto('/benchmark');
   const mode=page.getByRole('combobox',{name:'Что тестируем',exact:true});
