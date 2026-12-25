@@ -14,7 +14,10 @@ import (
 	"time"
 
 	pb "github.com/OraCache/oracache/gen/gateway/v1"
+	spb "github.com/OraCache/oracache/gen/sharding/v1"
 	"github.com/OraCache/oracache/internal/cache"
+	"github.com/OraCache/oracache/internal/sharding"
+	"github.com/OraCache/oracache/internal/store"
 	"github.com/OraCache/oracache/shardraft"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
@@ -75,6 +78,7 @@ func newCluster(t *testing.T, mode shardraft.ReadMode) *cluster {
 	c := &cluster{network: shardraft.NewMemoryNetwork()}
 	for i := 0; i < 3; i++ {
 		cfg := testConfig(uint64(i+1), 3)
+		cfg.RetainEntries = new(uint64)
 		cfg.ReadMode = mode
 		backend := &observedCache{Server: cache.New()}
 		n, err := shardraft.NewInstance(cfg, shardraft.AdaptCache(backend), c.network)
@@ -200,6 +204,49 @@ func TestClusterPutGetAndFailover(t *testing.T) {
 	g, _ = c.caches[leader.Status().PeerID-1].Get(context.Background(), &pb.GetRequest{Key: "no-quorum"})
 	if g.Status != pb.GetStatus_GET_STATUS_MISS {
 		t.Fatal("uncommitted proposal changed cache")
+	}
+}
+
+func TestRepeatedLongKeyFallsBackToInlineCheckpoint(t *testing.T) {
+	c := &cluster{network: shardraft.NewMemoryNetwork()}
+	for id := uint64(1); id <= 3; id++ {
+		cfg := testConfig(id, 3)
+		cfg.MaxCommandBytes, cfg.MaxWireBytes, cfg.SnapshotEntries = 1<<20, 8<<20, 512
+		cfg.ReadMode = shardraft.Local
+		data, err := store.New(store.Config{MaxVersions: 16, MaxBytes: 1 << 20, MaxValueBytes: 1024})
+		if err != nil {
+			t.Fatal(err)
+		}
+		machine := sharding.NewMachine(data, &spb.Group{GroupId: cfg.GroupID, ShardId: "0", Region: "test", MasterRegion: "test"}, 0, nil)
+		n, err := shardraft.NewInstance(cfg, machine, c.network)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.network.Register(n); err != nil {
+			t.Fatal(err)
+		}
+		c.nodes = append(c.nodes, n)
+	}
+	runNode(t, c.nodes[0])
+	runNode(t, c.nodes[1])
+	leader := c.leader(t, 0)
+	// The arena repeats the key per version; the inline checkpoint stores it once.
+	key := strings.Repeat("k", 512<<10)
+	for i := range 16 {
+		put(t, leader, key, fmt.Sprint(i))
+	}
+	for range 500 { // force peer 3 beyond the retained log tail
+		put(t, leader, "tail", "v")
+	}
+	eventually(t, "inline checkpoint", func() bool { return leader.Status().LastCheckpoint.Bytes > 0 })
+	late := c.nodes[2]
+	runNode(t, late)
+	eventually(t, "inline restore", func() bool { return late.Status().SnapshotIndex >= 512 && late.Status().Ready })
+	for rev := uint64(1); rev <= 16; rev++ {
+		got, err := late.Get(t.Context(), &pb.GetRequest{Key: key, Rev: rev})
+		if err != nil || string(got.GetData()) != fmt.Sprint(rev-1) {
+			t.Fatalf("restored revision %d: %v, %v", rev, got, err)
+		}
 	}
 }
 

@@ -68,6 +68,9 @@ func TestCheckpointSubsetExactSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !bytes.Contains(whole, []byte(`"data":null`)) {
+		t.Fatal("empty value lost its format-2 null encoding")
+	}
 	all := func(string) bool { return true }
 	if _, err := s.CaptureSubset(all, int64(len(whole)-1)); !errors.Is(err, ErrNoSpace) {
 		t.Fatalf("over-limit image: %v", err)

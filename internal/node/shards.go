@@ -40,7 +40,10 @@ type cacheServer struct {
 	n *Node
 }
 
-func getRoute(ctx context.Context) (*spb.Route, error) {
+func (s *cacheServer) getRoute(ctx context.Context) (*spb.Route, error) {
+	if !s.n.cfg.BucketRouting {
+		return nil, nil
+	}
 	values := metadata.ValueFromIncomingContext(ctx, "oracache-route-bin")
 	if len(values) == 0 {
 		return nil, nil
@@ -53,18 +56,18 @@ func getRoute(ctx context.Context) (*spb.Route, error) {
 }
 
 func (s *cacheServer) Get(ctx context.Context, r *pb.GetRequest) (*pb.GetResponse, error) {
-	route, err := getRoute(ctx)
+	route, err := s.getRoute(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if route == nil {
-		return s.CacheGatewayServer.Get(ctx, r)
+		return s.n.inst.GetBorrowed(ctx, r)
 	}
 	res, err := s.n.inst.ReadBucket(ctx, &spb.Query{Route: route, Request: &spb.Query_Get{Get: r}})
 	return res.GetGet(), err
 }
 func (s *cacheServer) Put(ctx context.Context, r *pb.PutRequest) (*pb.PutResponse, error) {
-	route, err := getRoute(ctx)
+	route, err := s.getRoute(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -75,7 +78,7 @@ func (s *cacheServer) Put(ctx context.Context, r *pb.PutRequest) (*pb.PutRespons
 	return res.GetPut(), err
 }
 func (s *cacheServer) Delete(ctx context.Context, r *pb.DeleteRequest) (*pb.DeleteResponse, error) {
-	route, err := getRoute(ctx)
+	route, err := s.getRoute(ctx)
 	if err != nil {
 		return nil, err
 	}

@@ -21,7 +21,7 @@ func (m *machine) ValidateCheckpointBudget(limit int64) error {
 	header := m.checkpointHeader()
 	// 128 bytes per bucket covers epoch, fence, step, sequence and all
 	// nested protobuf tags and length prefixes, even with 64-bit counters.
-	metadata := int64(8+proto.Size(header)+11+int(count)*128) + m.receiptLimit
+	metadata := int64(imageHeader+proto.Size(header)+11+int(count)*128) + m.receiptLimit
 	var outbox int64
 	if m.target != "" {
 		outbox = int64(count) * outboxBytes
@@ -32,7 +32,7 @@ func (m *machine) ValidateCheckpointBudget(limit int64) error {
 	return nil
 }
 
-func (m *machine) restoreImage(id uint32, img *spb.Image) (*bucket, error) {
+func (m *machine) restoreImage(id uint32, img *spb.Image, arena *store.Image) (*bucket, error) {
 	b, err := m.restoreBucket(id, img)
 	if err != nil {
 		return nil, err
@@ -41,7 +41,12 @@ func (m *machine) restoreImage(id uint32, img *spb.Image) (*bucket, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := b.data.Restore(img.Store); err != nil {
+	if arena != nil {
+		err = b.data.RestoreImage(arena)
+	} else {
+		err = b.data.Restore(img.Store)
+	}
+	if err != nil {
 		return nil, err
 	}
 	return b, nil
@@ -110,7 +115,6 @@ func (m *machine) CaptureCheckpoint() func(context.Context, io.Writer) error {
 	p := m.freezeMetadata()
 	var staging func(context.Context, io.Writer) error
 	if m.staging != nil {
-		p.Staging = m.staging.freezeMetadata()
 		staging = m.staging.data.CaptureBucketCheckpoint()
 	}
 	return func(ctx context.Context, w io.Writer) error {
@@ -151,6 +155,7 @@ func (m *machine) checkpointHeader() *spb.Checkpoint {
 func (m *machine) freezeMetadata() *spb.Checkpoint {
 	p := m.checkpointHeader()
 	p.LogicalClock = m.clock
+	p.Staging = m.staging.freezeMetadata()
 	p.Buckets = make(map[uint32]*spb.BucketState)
 	p.Transfer, p.Applied, p.Ready = m.transfer, m.applied, m.ready
 	if j := m.export; j != nil {
@@ -166,6 +171,13 @@ func (m *machine) freezeMetadata() *spb.Checkpoint {
 }
 
 func (m *machine) Restore(data []byte) error {
+	if bytes.HasPrefix(data, []byte(imageMagic)) {
+		img, err := m.ReadImage(context.Background(), bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			return err
+		}
+		return m.RestoreImage(img)
+	}
 	var p spb.Checkpoint
 	if len(data) < 8 || binary.BigEndian.Uint64(data) > uint64(len(data)-8) {
 		return fmt.Errorf("invalid checkpoint size")
@@ -174,6 +186,16 @@ func (m *machine) Restore(data []byte) error {
 	if err := proto.Unmarshal(data[8:end], &p); err != nil {
 		return err
 	}
+	img := &stateImage{meta: &p}
+	if err := m.prepareMetadata(img); err != nil {
+		return err
+	}
+	return m.install(img, data[end:])
+}
+
+// Transport goroutines may read only immutable identity, limits and the fixed Store pointer.
+func (m *machine) prepareMetadata(img *stateImage) error {
+	p := img.meta
 	if p.GroupId != m.group || p.Region != m.region || p.MasterRegion != m.master || p.TargetRegion != m.target {
 		return fmt.Errorf("different checkpoint topology")
 	}
@@ -195,7 +217,7 @@ func (m *machine) Restore(data []byte) error {
 		s := &next.slots[id]
 		s.epoch, s.last, s.step = state.Epoch, state.LastTransfer, state.LastStep
 		if state.Image != nil {
-			if s.epoch == 0 {
+			if s.epoch == 0 || state.Image.Stream == nil || len(state.Image.Store) != 0 {
 				return fmt.Errorf("invalid live bucket")
 			}
 			live, err := m.restoreBucket(id, state.Image)
@@ -212,13 +234,13 @@ func (m *machine) Restore(data []byte) error {
 		if p.Export != nil || p.Staging != nil || p.Ready || p.Applied != 0 {
 			return fmt.Errorf("orphaned transfer")
 		}
-	} else if t.Bucket >= count || t.Id <= next.slots[t.Bucket].last {
+	} else if t.Bucket >= count || t.Id <= next.slots[t.Bucket].last || t.From.GetEpoch() == 0 || t.To.GetEpoch() == 0 || t.To.Epoch != t.From.Epoch+1 {
 		return fmt.Errorf("invalid transfer")
 	} else if p.Staging != nil {
 		if !m.owns(t.To) || next.slots[t.Bucket].live != nil || p.Export != nil {
 			return fmt.Errorf("invalid staging")
 		}
-		b, err := m.restoreImage(t.Bucket, p.Staging)
+		b, err := m.restoreImage(t.Bucket, p.Staging, img.staging)
 		if err != nil {
 			return err
 		}
@@ -230,20 +252,35 @@ func (m *machine) Restore(data []byte) error {
 			return fmt.Errorf("invalid export")
 		}
 	}
-	var reserved *store.Store
-	if next.ready {
-		if next.staging == nil {
-			return fmt.Errorf("missing reserved bucket")
-		}
-		reserved = next.staging.data
+	if next.ready && next.staging == nil {
+		return fmt.Errorf("missing reserved bucket")
 	}
 	if next.reservedReceipts() > next.receiptLimit {
 		return fmt.Errorf("checkpoint exceeds idempotency budget")
 	}
-	if err := next.data.RestoreWithImport(data[end:], reserved, next.region == next.master); err != nil {
+	img.next, img.pending = &next, int64(pending)
+	return nil
+}
+
+func (m *machine) install(img *stateImage, legacy []byte) error {
+	next := img.next
+	var reserved *store.Store
+	if next.ready {
+		reserved = next.staging.data
+	}
+	var err error
+	if img.live != nil {
+		err = m.data.RestoreImageWithImport(img.live, reserved, m.region == m.master)
+	} else {
+		err = m.data.RestoreWithImport(legacy, reserved, m.region == m.master)
+	}
+	if err != nil {
 		return err
 	}
-	next.pendingCount.Store(int64(pending))
-	*m = next
+	// ReadImage may concurrently read the fixed Store pointer.
+	m.slots, m.transfer, m.export, m.changeBytes = next.slots, next.transfer, next.export, next.changeBytes
+	m.staging, m.applied, m.ready = next.staging, next.applied, next.ready
+	m.clock, m.receiptBytes = next.clock, next.receiptBytes
+	m.pendingCount.Store(img.pending)
 	return nil
 }

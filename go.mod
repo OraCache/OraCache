@@ -4,6 +4,7 @@ go 1.27.3
 
 require (
 	github.com/cespare/xxhash/v2 v2.3.0
+	github.com/google/btree v1.1.3
 	github.com/prometheus/client_golang v1.23.2
 	github.com/prometheus/common v0.66.1
 	go.etcd.io/etcd/api/v3 v3.6.16

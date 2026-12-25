@@ -205,7 +205,9 @@ func (n *Instance) isLearner(id uint64) bool {
 func (n *Instance) isVoter(id uint64) bool {
 	return slices.Contains(n.conf.Voters, id) || slices.Contains(n.conf.VotersOutgoing, id)
 }
-func (n *Instance) canServe() bool { return n.isVoter(n.cfg.PeerID) && !n.removed[n.cfg.PeerID] }
+func (n *Instance) canServe() bool {
+	return !n.recovering && n.isVoter(n.cfg.PeerID) && !n.removed[n.cfg.PeerID]
+}
 
 func (n *Instance) publishKnown() {
 	known := make(map[uint64]bool, len(n.peers))

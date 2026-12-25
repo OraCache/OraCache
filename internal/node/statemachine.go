@@ -66,13 +66,21 @@ func NewStateMachine(s *store.Store, replication *replication.State) *StateMachi
 }
 
 func (m *StateMachine) Get(_ context.Context, r *pb.GetRequest, _ ...grpc.CallOption) (*pb.GetResponse, error) {
+	return m.get(r, m.s.Peek)
+}
+
+func (m *StateMachine) GetBorrowed(_ context.Context, r *pb.GetRequest) (*pb.GetResponse, error) {
+	return m.get(r, m.s.PeekBorrowed)
+}
+
+func (m *StateMachine) get(r *pb.GetRequest, peek func(string, uint64) store.GetResult) (*pb.GetResponse, error) {
 	if m.importing != nil {
 		return nil, status.Error(codes.Unavailable, "replica is installing a replication snapshot")
 	}
 	if r.GetKey() == "" {
 		return nil, errEmptyKey
 	}
-	res := m.s.Peek(r.Key, r.Rev)
+	res := peek(r.Key, r.Rev)
 	switch res.Status {
 	case store.GetHit:
 		m.reads.Record(r.Key, res.Version.Rev)

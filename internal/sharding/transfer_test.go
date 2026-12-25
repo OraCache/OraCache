@@ -451,6 +451,9 @@ func TestSealChecksOwnershipFieldsOnly(t *testing.T) {
 	if _, err := src.ReadBucket(&spb.Query{Route: route, Request: &spb.Query_Get{Get: &pb.GetRequest{Key: keyIn(0)}}}); !errors.Is(err, switching) {
 		t.Fatalf("read passed seal: %v", err)
 	}
+	if _, err := src.GetBorrowed(t.Context(), &pb.GetRequest{Key: keyIn(0)}); !errors.Is(err, switching) {
+		t.Fatalf("borrowed read passed seal: %v", err)
+	}
 	after, err := src.Checkpoint()
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatalf("sealed state changed: %v", err)
