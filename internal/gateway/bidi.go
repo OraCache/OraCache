@@ -24,6 +24,7 @@ type pipeClient struct {
 	stream  bidi.Pipe_RunClient
 	mu      sync.Mutex
 	seq     uint64
+	limit   int
 	pending map[uint64]chan *bidi.Reply
 }
 
@@ -42,6 +43,7 @@ func (f *Forwarder) cacheClient(c *grpc.ClientConn) pb.CacheGatewayClient {
 	p := &pipeClient{
 		CacheGatewayClient: pb.NewCacheGatewayClient(c), client: bidi.NewPipeClient(c),
 		ctx: ctx, cancel: cancel, sending: make(chan struct{}, 1),
+		limit:   orDefault(f.BidiPending, bidi.MaxPending),
 		pending: make(map[uint64]chan *bidi.Reply),
 	}
 	f.pipes[c] = p
@@ -113,7 +115,7 @@ func (p *pipeClient) call(ctx context.Context, x *bidi.Request) (*bidi.Reply, er
 	}
 	ch := make(chan *bidi.Reply, 1)
 	p.mu.Lock()
-	if len(p.pending) >= bidi.MaxPending {
+	if len(p.pending) >= p.limit {
 		p.mu.Unlock()
 		return nil, status.Error(codes.ResourceExhausted, "storage stream full")
 	}

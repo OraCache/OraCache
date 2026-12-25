@@ -42,6 +42,7 @@ type Forwarder struct {
 	// and caches the connection.
 	Dial           func(addr string) (pb.CacheGatewayClient, error)
 	Bidi           bool          // multiplex single Get/Put on the default dialer only
+	BidiPending    int           // maximum outstanding calls per storage stream; zero selects the default
 	MaxAttempts    int           // default 12
 	Timeout        time.Duration // hard cap on one request; the caller's deadline applies too, earlier wins; default 10s
 	AttemptTimeout time.Duration // per forwarded call; default 3s

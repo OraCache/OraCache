@@ -109,7 +109,7 @@ func startShardingCluster(t *testing.T, ctx context.Context, master, secondary s
 		})
 		go poller.Run(ctx)
 		lis := raftTestListener(t)
-		_, stop := serveGateway(lis, poller, cpmetrics.NewRegistry(), log, bidi)
+		_, stop := serveGateway(lis, poller, cpmetrics.NewRegistry(), log, bidi, 0)
 		t.Cleanup(stop)
 		return raftTestClient(t, lis)
 	}

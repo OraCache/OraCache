@@ -42,6 +42,7 @@ func main() {
 		cpAddr         = flag.String("cp-addr", "127.0.0.1:50052", "Control Plane API address")
 		pollInterval   = flag.Duration("poll-interval", gateway.DefaultPollInterval, "config pull interval")
 		rpcTimeout     = flag.Duration("rpc-timeout", gateway.DefaultRPCTimeout, "single CP RPC timeout")
+		bidiPending    = flag.Int("storage-bidi-pending", 0, "maximum outstanding calls per storage stream (0: default 256)")
 		bidi           = flag.Bool("storage-bidi", false, "forward GET/PUT over internal Storage streams")
 		listen         = flag.String("listen", "", "client gRPC address (empty serves diagnostics only)")
 		statusListen   = flag.String("status-listen", defaultStatusListen, `HTTP address for /routes, /healthz and /metrics ("none" disables)`)
@@ -49,6 +50,10 @@ func main() {
 		warmupReplicas = flag.Int("warmup-replicas", defaultWarmupReplicas, "ready voters required per group when a warmup manifest is set")
 	)
 	flag.Parse()
+	if *bidiPending < 0 || (*bidiPending != 0 && !*bidi) {
+		fmt.Fprintln(os.Stderr, "-storage-bidi-pending must be nonnegative and requires -storage-bidi when nonzero")
+		os.Exit(2)
+	}
 	if *region == "" || *nodeID == "" {
 		fmt.Fprintln(os.Stderr, "-region and -node-id are required")
 		os.Exit(2)
@@ -122,7 +127,7 @@ func main() {
 			logger.Error("client gRPC listen", "address", *listen, "error", err)
 			os.Exit(1)
 		}
-		done, stopRPC := serveGateway(listener, poller, metrics, logger, *bidi)
+		done, stopRPC := serveGateway(listener, poller, metrics, logger, *bidi, *bidiPending)
 		defer stopRPC()
 		serveErr = done
 		logger.Info("api-gateway client endpoint listening", "address", listener.Addr().String())
@@ -149,8 +154,8 @@ func main() {
 	}
 }
 
-func serveGateway(listener net.Listener, poller *gateway.Poller, metrics *cpmetrics.Metrics, logger *slog.Logger, bidi bool) (<-chan error, func()) {
-	forwarder := &gateway.Forwarder{Bidi: bidi, Router: poller.Router, Logger: logger, OnRouteChange: poller.RequestRefresh, Metrics: poller.Metrics}
+func serveGateway(listener net.Listener, poller *gateway.Poller, metrics *cpmetrics.Metrics, logger *slog.Logger, bidi bool, bidiPending int) (<-chan error, func()) {
+	forwarder := &gateway.Forwarder{Bidi: bidi, BidiPending: bidiPending, Router: poller.Router, Logger: logger, OnRouteChange: poller.RequestRefresh, Metrics: poller.Metrics}
 	server := grpc.NewServer(grpc.MaxRecvMsgSize(16<<20), grpc.UnaryInterceptor(cpmetrics.CacheRPCInterceptor(metrics.Prometheus())))
 	gatewayv1.RegisterCacheGatewayServer(server, forwarder)
 	if poller.Admin != nil {

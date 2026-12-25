@@ -676,7 +676,7 @@ func (c *partitionedWarmupCluster) openGateway(t *testing.T, ctx context.Context
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = listener.Close() })
-	_, stopGateway := serveGateway(listener, poller, cpmetrics.NewRegistry(), c.logger, false)
+	_, stopGateway := serveGateway(listener, poller, cpmetrics.NewRegistry(), c.logger, false, 0)
 	t.Cleanup(stopGateway)
 	c.client = pb.NewCacheGatewayClient(raftTestClient(t, listener))
 	return poller

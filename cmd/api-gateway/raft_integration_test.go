@@ -104,7 +104,7 @@ func testGatewayRaftFailover(t *testing.T, mode shardraft.ReadMode, bidi bool) {
 	poller := gateway.NewPoller(controlplanev1.NewControlPlaneAPIClient(cpConn), router, "test-gateway")
 	poller.Logger, poller.RPCTimeout = logger, 300*time.Millisecond
 	listener := raftTestListener(t)
-	_, stopGateway := serveGateway(listener, poller, cpmetrics.NewRegistry(), logger, bidi)
+	_, stopGateway := serveGateway(listener, poller, cpmetrics.NewRegistry(), logger, bidi, 0)
 	t.Cleanup(stopGateway)
 	client := gatewayv1.NewCacheGatewayClient(raftTestClient(t, listener))
 

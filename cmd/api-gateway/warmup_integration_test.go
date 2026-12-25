@@ -254,7 +254,7 @@ func newWarmupCluster(t *testing.T, ctx context.Context, maxBytes int64, outboxL
 	cluster.poller = gateway.NewPoller(cpb.NewControlPlaneAPIClient(raftTestClient(t, cpListener)), router, "warmup")
 	cluster.poller.Logger, cluster.poller.RPCTimeout = logger, 300*time.Millisecond
 	listener := raftTestListener(t)
-	_, stopGateway := serveGateway(listener, cluster.poller, cpmetrics.NewRegistry(), logger, false)
+	_, stopGateway := serveGateway(listener, cluster.poller, cpmetrics.NewRegistry(), logger, false, 0)
 	t.Cleanup(stopGateway)
 	cluster.client = pb.NewCacheGatewayClient(raftTestClient(t, listener))
 	return cluster
