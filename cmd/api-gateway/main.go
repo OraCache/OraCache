@@ -156,7 +156,11 @@ func main() {
 
 func serveGateway(listener net.Listener, poller *gateway.Poller, metrics *cpmetrics.Metrics, logger *slog.Logger, bidi bool, bidiPending int) (<-chan error, func()) {
 	forwarder := &gateway.Forwarder{Bidi: bidi, BidiPending: bidiPending, Router: poller.Router, Logger: logger, OnRouteChange: poller.RequestRefresh, Metrics: poller.Metrics}
-	server := grpc.NewServer(grpc.MaxRecvMsgSize(16<<20), grpc.UnaryInterceptor(cpmetrics.CacheRPCInterceptor(metrics.Prometheus())))
+	opts := []grpc.ServerOption{grpc.MaxRecvMsgSize(16 << 20), grpc.UnaryInterceptor(cpmetrics.CacheRPCInterceptor(metrics.Prometheus()))}
+	if bidi {
+		opts = append(opts, grpc.StatsHandler(gateway.PayloadStats{}))
+	}
+	server := grpc.NewServer(opts...)
 	gatewayv1.RegisterCacheGatewayServer(server, forwarder)
 	if poller.Admin != nil {
 		spb.RegisterShardAdminServer(server, &gateway.ShardAdmin{Client: poller.Admin})

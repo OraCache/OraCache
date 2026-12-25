@@ -10,6 +10,7 @@ import (
 	spb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
@@ -25,7 +26,7 @@ type pipeClient struct {
 	mu      sync.Mutex
 	seq     uint64
 	limit   int
-	pending map[uint64]chan *bidi.Reply
+	pending map[uint64]chan *pipeReply
 }
 
 // Called with f.mu held. Open lazily, outside the forwarder's lock.
@@ -44,7 +45,7 @@ func (f *Forwarder) cacheClient(c *grpc.ClientConn) pb.CacheGatewayClient {
 		CacheGatewayClient: pb.NewCacheGatewayClient(c), client: bidi.NewPipeClient(c),
 		ctx: ctx, cancel: cancel, sending: make(chan struct{}, 1),
 		limit:   orDefault(f.BidiPending, bidi.MaxPending),
-		pending: make(map[uint64]chan *bidi.Reply),
+		pending: make(map[uint64]chan *pipeReply),
 	}
 	f.pipes[c] = p
 	return p
@@ -53,14 +54,17 @@ func (f *Forwarder) cacheClient(c *grpc.ClientConn) pb.CacheGatewayClient {
 func (p *pipeClient) receive() {
 	defer p.cancel()
 	for {
-		y, err := p.stream.Recv()
-		if err != nil {
+		y := new(pipeReply)
+		if err := p.stream.RecvMsg(y); err != nil {
+			y.release()
 			return
 		}
 		p.mu.Lock()
 		if ch := p.pending[y.Id]; ch != nil {
 			delete(p.pending, y.Id)
 			ch <- y
+		} else {
+			y.release()
 		}
 		p.mu.Unlock()
 	}
@@ -68,7 +72,7 @@ func (p *pipeClient) receive() {
 
 type pipeRouteKey struct{}
 
-var replyChannels = sync.Pool{New: func() any { return make(chan *bidi.Reply, 1) }}
+var replyChannels = sync.Pool{New: func() any { return make(chan *pipeReply, 1) }}
 
 var errPipeClosed = status.Error(codes.Unavailable, "storage stream interrupted")
 
@@ -88,7 +92,7 @@ func (p *pipeClient) send(ctx context.Context, x *bidi.Request) error {
 	stop := context.AfterFunc(ctx, p.cancel)
 	defer stop()
 	if p.stream == nil {
-		s, err := p.client.Run(p.ctx)
+		s, err := p.client.Run(p.ctx, grpc.ForceCodecV2(pipeCodec{encoding.GetCodecV2("proto")}))
 		if err != nil {
 			p.cancel()
 			return errPipeClosed
@@ -122,12 +126,23 @@ func (p *pipeClient) call(ctx context.Context, x *bidi.Request) (*bidi.Reply, er
 		p.mu.Unlock()
 		return nil, status.Error(codes.ResourceExhausted, "storage stream full")
 	}
-	ch := replyChannels.Get().(chan *bidi.Reply)
+	ch := replyChannels.Get().(chan *pipeReply)
 	p.seq++
 	x.Id = p.seq
 	p.pending[x.Id] = ch
 	p.mu.Unlock()
-	defer func() { p.mu.Lock(); delete(p.pending, x.Id); p.mu.Unlock() }()
+	defer func() {
+		// Stop delivery before draining a reply that raced cancellation or Send failure.
+		p.mu.Lock()
+		delete(p.pending, x.Id)
+		p.mu.Unlock()
+		select {
+		case y := <-ch:
+			y.release()
+		default:
+		}
+		replyChannels.Put(ch)
+	}()
 	if err := p.send(ctx, x); err != nil {
 		if ctx.Err() != nil {
 			return nil, status.FromContextError(ctx.Err()).Err()
@@ -143,15 +158,15 @@ func (p *pipeClient) call(ctx context.Context, x *bidi.Request) (*bidi.Reply, er
 		}
 		return nil, errPipeClosed
 	case y := <-ch:
-		// receive removed the ID before its only send. Cancellation alone cannot guarantee an empty channel.
-		replyChannels.Put(ch)
+		defer y.release()
 		if y.Code != 0 {
 			return nil, status.FromProto(&spb.Status{Code: y.Code, Message: y.Message, Details: y.Details}).Err()
 		}
 		if (x.Get == nil) != (y.Get == nil) || (x.Put == nil) != (y.Put == nil) {
 			return nil, status.Error(codes.Internal, "invalid storage reply")
 		}
-		return y, nil
+		y.handoff(ctx)
+		return &y.Reply, nil
 	}
 }
 
