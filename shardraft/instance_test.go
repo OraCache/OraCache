@@ -140,6 +140,97 @@ func put(t *testing.T, n *shardraft.Instance, key, value string) *pb.PutResponse
 	return r
 }
 
+type stalledReplication struct {
+	*shardraft.MemoryNetwork
+	target         atomic.Uint64
+	heartbeatIndex atomic.Uint64
+}
+
+func (s *stalledReplication) Send(ctx context.Context, group string, to uint64, data []byte) error {
+	if to == s.target.Load() {
+		var m raftpb.Message
+		if err := m.Unmarshal(data); err != nil {
+			return err
+		}
+		if m.Type == raftpb.MsgHeartbeat {
+			s.heartbeatIndex.Store(m.Index)
+		}
+		if m.Type == raftpb.MsgApp {
+			return nil
+		}
+	}
+	return s.MemoryNetwork.Send(ctx, group, to, data)
+}
+
+func TestFollowerReadyRequiresFreshLeaderCommit(t *testing.T) {
+	net := &stalledReplication{MemoryNetwork: shardraft.NewMemoryNetwork()}
+	c := &cluster{network: net.MemoryNetwork}
+	for id := uint64(1); id <= 3; id++ {
+		n, err := shardraft.NewInstance(testConfig(id, 3), shardraft.AdaptCache(cache.New()), net)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := net.Register(n); err != nil {
+			t.Fatal(err)
+		}
+		c.nodes = append(c.nodes, n)
+		runNode(t, n)
+	}
+	leader := c.leader(t, 0)
+	follower := c.nodes[leader.Status().PeerID%3]
+	eventually(t, "initial catchup", func() bool {
+		return follower.Status().Ready && follower.Status().AppliedIndex == leader.Status().CommitIndex
+	})
+	net.target.Store(follower.Status().PeerID)
+	put(t, leader, "key", "missing")
+	eventually(t, "leader heartbeat exposes lag", func() bool {
+		return net.heartbeatIndex.Load() == leader.Status().CommitIndex && !follower.HeartbeatStatus().Ready && !follower.Status().Ready
+	})
+	s, _ := follower.HeartbeatState()
+	if s.Ready || s.LeaderID != leader.Status().PeerID || s.AppliedIndex != s.CommitIndex || s.CommitIndex >= leader.Status().CommitIndex {
+		t.Fatalf("stranded follower ready=%v applied=%d commit=%d leader commit=%d", s.Ready, s.AppliedIndex, s.CommitIndex, leader.Status().CommitIndex)
+	}
+	net.target.Store(0)
+	eventually(t, "catchup", func() bool {
+		return follower.HeartbeatStatus().Ready && follower.Status().AppliedIndex == leader.Status().CommitIndex
+	})
+	for _, n := range c.nodes {
+		net.Cut(s.GroupID, s.PeerID, n.Status().PeerID, true)
+	}
+	eventually(t, "disconnected", func() bool { return !follower.Status().Ready && !follower.HeartbeatStatus().Ready })
+}
+
+func TestFollowerReadyRequiresCurrentTerm(t *testing.T) {
+	cfg := testConfig(1, 3)
+	n, err := shardraft.NewInstance(cfg, shardraft.AdaptCache(cache.New()), shardraft.NewMemoryNetwork())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runNode(t, n)
+	eventually(t, "bootstrap", func() bool { return n.Status().Member })
+	s := n.Status()
+	heartbeat := func(term, index uint64) {
+		t.Helper()
+		m := raftpb.Message{Type: raftpb.MsgHeartbeat, From: 2, To: 1, Term: term, Commit: s.CommitIndex, Index: index}
+		data, err := m.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.Step(context.Background(), cfg.GroupID, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	heartbeat(s.Term+1, s.CommitIndex)
+	eventually(t, "fresh heartbeat", func() bool { return n.Status().Ready })
+	heartbeat(s.Term+2, 0)
+	eventually(t, "same leader in new term", func() bool { return n.Status().Term == s.Term+2 })
+	if n.Status().Ready {
+		t.Fatal("heartbeat without leader commit reused previous term")
+	}
+	heartbeat(s.Term+2, s.CommitIndex)
+	eventually(t, "current term heartbeat", func() bool { return n.Status().Ready })
+}
+
 // TestClusterPutGetAndFailover is the executable PoC: three instances, three
 // independent caches, elections, replication, reads, failover and lost quorum.
 func TestClusterPutGetAndFailover(t *testing.T) {

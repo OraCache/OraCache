@@ -312,7 +312,8 @@ type Status struct {
 	IsLearner      bool
 	Member         bool
 	Recovering     bool `json:",omitempty"`
-	// Ready means initialized and applied through a known committed position.
+	leaderUntil    time.Time
+	// Ready requires a fresh leader commit observation on followers.
 	// It is not a promise of freshness or current quorum availability.
 	Ready              bool
 	Running            bool

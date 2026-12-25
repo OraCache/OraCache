@@ -396,7 +396,13 @@ func runStreamFailover(t *testing.T, lagCommit, stopSuccessor bool) {
 	for range 4 {
 		put(a, "early", "pad")
 	}
-	waitFor(t, "initial local checkpoint", func() bool { return c.inst.Status().SnapshotIndex >= 8 })
+	// A checkpoint can precede the last padding write. Isolating c then would
+	// cap b below a commit it may already have applied.
+	baseline := a.inst.Status().AppliedIndex
+	waitFor(t, "initial checkpoint and common applied index", func() bool {
+		cs := c.inst.Status()
+		return cs.SnapshotIndex >= 8 && cs.AppliedIndex == baseline && b.inst.Status().AppliedIndex == baseline
+	})
 	oldArena := weak.Make(&c.store.PeekBorrowed("existing", seed).Version.Data[0])
 	c.isolated.Store(true)
 	if lagCommit {
@@ -423,8 +429,10 @@ func runStreamFailover(t *testing.T, lagCommit, stopSuccessor bool) {
 		released = true
 		waitFor(t, "interrupted staged import", c.interrupted.Load)
 		runtime.GC()
-		if b.inst.Status().AppliedIndex > c.inst.Status().LastIndex || c.inst.Status().Recovering || oldArena.Value() == nil {
-			t.Fatal("expected the original arena and a successor with uncommitted entries")
+		bs, cs := b.inst.Status(), c.inst.Status()
+		arenaAlive := oldArena.Value() != nil
+		if bs.AppliedIndex > cs.LastIndex || cs.Recovering || !arenaAlive {
+			t.Fatalf("expected the original arena and a successor with uncommitted entries: baseline=%d successorApplied=%d followerLast=%d recovering=%t arenaAlive=%t", baseline, bs.AppliedIndex, cs.LastIndex, cs.Recovering, arenaAlive)
 		}
 		if string(c.store.Peek("existing", seed).Version.Data) != "before" || len(c.store.Versions("15")) != 0 {
 			t.Fatal("partial import changed the live store")
