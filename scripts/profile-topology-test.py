@@ -1,7 +1,10 @@
 """Contract checks for the cold-start demo fixture generator."""
 import importlib.util
 import json
+import os
 from pathlib import Path
+import stat
+import tempfile
 import unittest
 
 spec=importlib.util.spec_from_file_location("profile_topology",Path(__file__).with_name("profile-topology.py"))
@@ -52,6 +55,39 @@ class Topology(unittest.TestCase):
                                     self.assertEqual(services[proxy]["networks"]["sender"]["aliases"],[node])
                                     self.assertEqual(files[proxy+".json"][0]["upstream"],"real-"+node+":28091")
                         self.assertEqual([name for name,x in services.items() if x.get("ports")],["oracache-console"])
+    def test_bind_mount_permissions_under_restrictive_umask(self):
+        with tempfile.TemporaryDirectory() as work:
+            state=Path(work)/"state"
+            manifest,files,_=fixture.config(3,2,1,1,state=state)
+            # Render over old, unreadable fixtures as well as a fresh directory.
+            mask=os.umask(0o077)
+            try:
+                state.mkdir()
+                token=state/"control.token"
+                token.write_text("private token")
+                secret=state/"other.json"
+                secret.write_text("untouched")
+                for name in files:
+                    (state/name).write_text("old")
+                for private in (True,False):
+                    fixture.write_files(manifest,files,state,private=private)
+                    for name,value in files.items():
+                        with self.subTest(private=private,name=name):
+                            self.assertEqual(stat.S_IMODE((state/name).stat().st_mode),0o644)
+                            self.assertEqual(json.loads((state/name).read_text()),value)
+                    self.assertEqual(stat.S_IMODE((state/"compose.json").stat().st_mode),0o600)
+                    self.assertEqual(json.loads((state/"compose.json").read_text()),manifest)
+                    self.assertEqual(stat.S_IMODE(token.stat().st_mode),0o600)
+                    self.assertEqual(token.read_text(),"private token")
+                    self.assertEqual(stat.S_IMODE(secret.stat().st_mode),0o600)
+                    self.assertEqual(secret.read_text(),"untouched")
+                    self.assertFalse(list(state.glob(".profile-topology-*.tmp")))
+                # Unrecognised JSON must not inherit the public fixture mode.
+                fixture.write_files(manifest,{"repl-proxy-token.json":{"secret":"test"}},state,private=True)
+                self.assertEqual(stat.S_IMODE((state/"repl-proxy-token.json").stat().st_mode),0o600)
+            finally:
+                os.umask(mask)
+
     def test_requires_observed_ready_membership_and_exact_gateway_maps(self):
         _, _, regional = fixture.config(2, 1, 1, 1)
         data = {"ready": True, "routing_mode": "fixed", "partition_count": 1, "revision": 7,

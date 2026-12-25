@@ -4,7 +4,9 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
+import tempfile
 import sys
 import time
 
@@ -140,17 +142,26 @@ def shell(cmd, **kw):
     return subprocess.run(cmd, check=True, text=True, **kw)
 
 def write_files(manifest, files, state, *, private=False):
-    state.mkdir(parents=True,exist_ok=True)
+    state.mkdir(mode=0o700 if private else 0o777,parents=True,exist_ok=True)
     for name,value in {**files,"compose.json":manifest}.items():
+        # Only the generated, nonsensitive CP/proxy fixtures are bind-mounted
+        # into containers running as UID 65532. The host-only Compose document
+        # contains credentials and the manager token; never make it public.
+        mounted = name in ("cp.json", "toxiproxy.json") or re.fullmatch(
+            r"repl-proxy-region-[b-d]-s[0-3]-n[1-3]\.json", name) is not None
+        mode = 0o644 if mounted else 0o600
         target = state/name
-        temporary = target.with_suffix(".tmp")
-        if private:
-            fd=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o600)
+        fd,filename=tempfile.mkstemp(prefix=".profile-topology-",suffix=".tmp",dir=state)
+        temporary=Path(filename)
+        try:
             with os.fdopen(fd,"w") as out:
-                os.fchmod(out.fileno(),0o600)
                 out.write(json.dumps(value,indent=2)+"\n")
-        else:temporary.write_text(json.dumps(value,indent=2)+"\n")
-        temporary.replace(target)
+                out.flush()
+                # Explicit mode is needed even with umask 077 on Linux/WSL.
+                os.fchmod(out.fileno(),mode)
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 def matches_expected_topology(data, regional, partitions, replicas):
     """Check actual CP shape and every Gateway map, not just container state."""
